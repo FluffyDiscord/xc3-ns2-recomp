@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Taken from oakosb/xc3-ns2-recomp (GPL-3.0-or-later): xc3/src/xc3_prompts.h at 8d09d1d. The only change is the stop flag of the watcher thread.
+// Taken from oakosb/xc3-ns2-recomp (GPL-3.0-or-later): xc3/src/xc3_prompts.h at 8d09d1d, plus the stop flag of the watcher thread and the
+// minus / plus / L / R / ZL / ZR cells. The Menu / View / shoulder glyph shapes follow the Xenoblade 2 build (xc2_prompts.cpp).
 // Live Xbox / PlayStation / Switch button prompt icon swapping for Xenoblade Chronicles 3 (Switch 2 Edition).
 //
-// XC3 NS2 draws its face-button prompts from two HD BC7 atlases:
+// XC3 NS2 draws its button prompts from two HD BC7 atlases:
 //   - /menu/image/icon_button.wilay   (1024x512 BC7, 128x128 cells: white discs with dark cutout glyphs)
-//   - /menu/image/icon_button_y.wilay (1152x576 BC7, 144x144 cells: cream discs with brown glyphs & warm glow)
-// Row 0, columns 4..7 hold X (North), Y (West), A (East), B (South).
+//   - /menu/image/icon_button_y.wilay (1152x576 BC7, 144x144 cells: cream discs with a translucent glyph & pink-red glow)
+// Row 0: minus, plus (cols 2, 3) and X (North), Y (West), A (East), B (South) (cols 4..7). Row 1, cols 4..7: L, R, ZL, ZR.
 //
 // Each atlas is identified live in GPU texture memory by (NVN_FORMAT_BPTC_UNORM, width, height) + FNV-1a 64 hash
 // of its first 4096 bytes of tiled storage (no game data shipped). Original Switch BC7 blocks are snapshotted across
@@ -63,12 +64,17 @@ constexpr AtlasSpec kAtlases[2] = {
     {"icon_button_y.wilay", 1152, 576, 144, 0x16d7685c30d45f95ull, true},
 };
 
+// The cells of the atlas that are patched: the face buttons X, Y, A, B (row 0, cols 4..7), then minus, plus (row 0, cols 2, 3) and
+// L, R, ZL, ZR (row 1, cols 4..7).
+constexpr int kSlotCount = 10;
+constexpr int kSlotRowCol[kSlotCount][2] = {{0, 4}, {0, 5}, {0, 6}, {0, 7}, {0, 2}, {0, 3}, {1, 4}, {1, 5}, {1, 6}, {1, 7}};
+
 struct TrackedAtlas {
     uint32_t tex_id = 0;
     int applied_style = -1;
     bool applied_label_abxy = false;
     bool saved = false;
-    std::array<std::vector<uint8_t>, 4> orig_blocks{};  // row 0, cols 4..7 = X, Y, A, B
+    std::array<std::vector<uint8_t>, kSlotCount> orig_blocks{};
 };
 
 inline float clamp01(float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); }
@@ -117,8 +123,137 @@ inline float sd_ps_symbol(PsGlyph g, float px, float py) {
     return 1.0f;
 }
 
-// Render one 4x-supersampled PlayStation face-button cell matching XC3's button atlas style.
-inline std::vector<uint8_t> render_ps_cell(uint32_t cell, PsGlyph glyph, bool warm_glow) {
+// Xbox Menu / PlayStation Options (three bars), the plus cell.
+inline float sd_menu_bars(float px, float py) {
+    const float d1 = sd_segment(px, py, -0.18f, -0.12f, 0.18f, -0.12f) - 0.032f;
+    const float d2 = sd_segment(px, py, -0.18f, 0.00f, 0.18f, 0.00f) - 0.032f;
+    const float d3 = sd_segment(px, py, -0.18f, 0.12f, 0.18f, 0.12f) - 0.032f;
+    return std::min(d1, std::min(d2, d3));
+}
+
+inline float sd_round_box(float px, float py, float hx, float hy, float r) {
+    const float qx = std::fabs(px) - (hx - r);
+    const float qy = std::fabs(py) - (hy - r);
+    return std::hypot(std::max(qx, 0.0f), std::max(qy, 0.0f)) + std::min(std::max(qx, qy), 0.0f) - r;
+}
+
+// Xbox View (two overlapping windows), the minus cell.
+inline float sd_view_windows(float px, float py) {
+    const float back = std::fabs(sd_round_box(px + 0.06f, py + 0.06f, 0.13f, 0.10f, 0.015f)) - 0.024f;
+    const float front = std::fabs(sd_round_box(px - 0.06f, py - 0.06f, 0.13f, 0.10f, 0.015f)) - 0.024f;
+    const float front_fill = sd_round_box(px - 0.06f, py - 0.06f, 0.12f, 0.09f, 0.015f);
+    return std::min(std::max(back, -front_fill), front);
+}
+
+// PlayStation Create / Share (three rays), the minus cell.
+inline float sd_ps_create(float px, float py) {
+    const float d1 = sd_segment(px, py, -0.13f, 0.11f, -0.19f, -0.10f) - 0.028f;
+    const float d2 = sd_segment(px, py, 0.00f, 0.12f, 0.00f, -0.15f) - 0.028f;
+    const float d3 = sd_segment(px, py, 0.13f, 0.11f, 0.19f, -0.10f) - 0.028f;
+    return std::min(d1, std::min(d2, d3));
+}
+
+// Stroke letters for LB RB LT RT L1 R1 L2 R2 (y down), w x h box, stroke half-width t.
+inline float sd_char(char ch, float px, float py, float w, float h, float t) {
+    const float hw = w * 0.5f, hh = h * 0.5f;
+    float d = 1e9f;
+    auto seg = [&](float x0, float y0, float x1, float y1) {
+        d = std::min(d, sd_segment(px, py, x0 * hw, y0 * hh, x1 * hw, y1 * hh) - t);
+    };
+    switch (ch) {
+        case 'L':
+            seg(-0.85f, -1.f, -0.85f, 1.f);
+            seg(-0.85f, 1.f, 0.90f, 1.f);
+            break;
+        case 'R':
+            seg(-0.85f, -1.f, -0.85f, 1.f);
+            seg(-0.85f, -1.f, 0.35f, -1.f);
+            seg(0.35f, -1.f, 0.80f, -0.72f);
+            seg(0.80f, -0.72f, 0.80f, -0.22f);
+            seg(0.80f, -0.22f, 0.35f, 0.05f);
+            seg(-0.85f, 0.05f, 0.35f, 0.05f);
+            seg(0.15f, 0.05f, 0.85f, 1.f);
+            break;
+        case 'B':
+            seg(-0.85f, -1.f, -0.85f, 1.f);
+            seg(-0.85f, -1.f, 0.35f, -1.f);
+            seg(0.35f, -1.f, 0.78f, -0.74f);
+            seg(0.78f, -0.74f, 0.78f, -0.25f);
+            seg(0.78f, -0.25f, 0.35f, -0.02f);
+            seg(-0.85f, -0.02f, 0.42f, -0.02f);
+            seg(0.42f, -0.02f, 0.86f, 0.25f);
+            seg(0.86f, 0.25f, 0.86f, 0.74f);
+            seg(0.86f, 0.74f, 0.42f, 1.f);
+            seg(-0.85f, 1.f, 0.42f, 1.f);
+            break;
+        case 'T':
+            seg(-0.95f, -1.f, 0.95f, -1.f);
+            seg(0.f, -1.f, 0.f, 1.f);
+            break;
+        case '1':
+            seg(-0.45f, -0.62f, 0.10f, -1.f);
+            seg(0.10f, -1.f, 0.10f, 1.f);
+            seg(-0.55f, 1.f, 0.65f, 1.f);
+            break;
+        case '2':
+            seg(-0.78f, -0.58f, -0.42f, -0.96f);
+            seg(-0.42f, -0.96f, 0.38f, -0.96f);
+            seg(0.38f, -0.96f, 0.78f, -0.58f);
+            seg(0.78f, -0.58f, 0.78f, -0.22f);
+            seg(0.78f, -0.22f, -0.80f, 1.f);
+            seg(-0.80f, 1.f, 0.85f, 1.f);
+            break;
+        default:
+            break;
+    }
+    return d;
+}
+
+inline float sd_two_chars(const char *text, float px, float py) {
+    constexpr float w = 0.16f, h = 0.26f, gap = 0.05f, t = 0.028f;
+    const float off = (w + gap) * 0.5f;
+    return std::min(sd_char(text[0], px + off, py, w, h, t), sd_char(text[1], px - off, py, w, h, t));
+}
+
+// What a patched cell shows. shape: 0 round disc, 1 L tab, 2 R tab, 3 ZL tab, 4 ZR tab. glyph: 0..3 PsGlyph, then the system glyphs
+// (kArtMenu, kArtView, kArtCreate) or kArtText with the two letters in `text`.
+enum ArtGlyph : int { kArtMenu = 4, kArtView = 5, kArtCreate = 6, kArtText = 7 };
+struct Art {
+    int shape = 0;
+    int glyph = 0;
+    const char *text = nullptr;
+};
+
+inline float sd_art_glyph(const Art &art, float u, float v) {
+    switch (art.glyph) {
+        case kArtMenu: return sd_menu_bars(u, v);
+        case kArtView: return sd_view_windows(u, v);
+        case kArtCreate: return sd_ps_create(u, v);
+        case kArtText: return sd_two_chars(art.text, u, v);
+        default: return sd_ps_symbol(static_cast<PsGlyph>(art.glyph), u, v);
+    }
+}
+
+// Silhouettes measured on the game's cells (a 128 px cell): the discs, and the L / R / ZL / ZR tabs with one big rounded corner.
+// The warm atlas draws the same shapes about 11 % smaller and a little lower.
+inline float sd_art_shape(int shape, float u, float v, bool warm) {
+    if (shape == 0) return std::hypot(u, v) - (warm ? 0.345f : 0.395f);
+    const float s = warm ? 0.89f : 1.0f;
+    const float px = u / s, py = (v - (warm ? (shape <= 2 ? 0.024f : 0.010f) : 0.0f)) / s;
+    float hx = 0.41f, hy = shape <= 2 ? 0.355f : 0.41f;
+    float rtl = 0.02f, rtr = 0.02f;
+    if (shape == 1) rtl = 0.23f;
+    else if (shape == 2) rtr = 0.23f;
+    else if (shape == 3) { rtl = 0.40f; rtr = 0.17f; }
+    else { rtl = 0.17f; rtr = 0.40f; }
+    const float r = px > 0.0f ? (py > 0.0f ? 0.02f : rtr) : (py > 0.0f ? 0.02f : rtl);
+    const float qx = std::fabs(px) - (hx - r);
+    const float qy = std::fabs(py) - (hy - r);
+    return (std::hypot(std::max(qx, 0.0f), std::max(qy, 0.0f)) + std::min(std::max(qx, qy), 0.0f) - r) * s;
+}
+
+// Render one 4x-supersampled cell matching XC3's button atlas style.
+inline std::vector<uint8_t> render_cell(uint32_t cell, const Art &art, bool warm_glow) {
     std::vector<uint8_t> rgba(static_cast<size_t>(cell) * cell * 4, 0);
     const float inv = 1.0f / static_cast<float>(cell);
     const float disc_r = warm_glow ? 0.345f : 0.395f;
@@ -131,26 +266,27 @@ inline std::vector<uint8_t> render_ps_cell(uint32_t cell, PsGlyph glyph, bool wa
                 for (int sx = 0; sx < 2; ++sx) {
                     const float u = (static_cast<float>(x) + (sx ? 0.75f : 0.25f)) * inv - 0.5f;
                     const float v = (static_cast<float>(y) + (sy ? 0.75f : 0.25f)) * inv - 0.5f;
-                    const float r = std::hypot(u, v);
-                    const float disc = 1.0f - smoothstep(disc_r - aa, disc_r + aa, r);
-                    const float sym = 1.0f - smoothstep(-aa, aa, sd_ps_symbol(glyph, u, v));
+                    const float sd_shape = sd_art_shape(art.shape, u, v, warm_glow);
+                    const float disc = 1.0f - smoothstep(-aa, aa, sd_shape);
+                    const float sym = 1.0f - smoothstep(-aa, aa, sd_art_glyph(art, u, v));
 
                     float cr = 0.0f, cg = 0.0f, cb = 0.0f, ca = 0.0f;
                     if (!warm_glow) {
                         // icon_button.wilay: crisp white disc with dark/transparent cutout symbol.
                         const float ring = disc * (1.0f - sym * 0.92f);
-                        cr = 0.96f;
-                        cg = 0.96f;
-                        cb = 0.96f;
+                        cr = 1.0f;
+                        cg = 1.0f;
+                        cb = 1.0f;
                         ca = ring;
                     } else {
-                        // icon_button_y.wilay: warm amber outer glow + cream disc + deep brown symbol.
-                        const float glow = (1.0f - smoothstep(disc_r - 0.02f, 0.485f, r)) * 0.78f;
-                        const float bg_r = 0.95f, bg_g = 0.55f, bg_b = 0.14f;
-                        const float d_r = 0.98f * (1.0f - sym) + 0.28f * sym;
-                        const float d_g = 0.95f * (1.0f - sym) + 0.16f * sym;
-                        const float d_b = 0.85f * (1.0f - sym) + 0.07f * sym;
-                        ca = std::max(glow, disc);
+                        // icon_button_y.wilay: pink-red outer glow + cream disc + a symbol drawn in the glow colour, 58 % opaque
+                        // (the game's own cells do the same, measured on its A button).
+                        const float glow = (1.0f - smoothstep(-0.02f, 0.485f - disc_r, sd_shape)) * 0.78f;
+                        const float bg_r = 1.0f, bg_g = 0.486f, bg_b = 0.384f;
+                        const float d_r = 1.0f * (1.0f - sym) + bg_r * sym;
+                        const float d_g = 0.976f * (1.0f - sym) + bg_g * sym;
+                        const float d_b = 0.906f * (1.0f - sym) + bg_b * sym;
+                        ca = disc * (1.0f - 0.42f * sym) + (1.0f - disc) * glow;
                         if (ca > 1e-4f) {
                             const float w = disc;
                             cr = d_r * w + bg_r * (1.0f - w);
@@ -194,6 +330,15 @@ inline Style resolve_style(const nxrt::play::LivePadConfig &pcfg) {
         if (k == nxrt::input::PadKind::Xbox || k == nxrt::input::PadKind::Other) return kStyleXbox;
     }
     return kStyleSwitch;
+}
+
+// True when a Xbox / PlayStation pad confirms with its bottom button ([prompts] confirm = south): the pad's labels then match the game's
+// letters. The pad mapping in xc3_boot.cpp and the icons below read this one answer. A Switch pad keeps the console's diamond.
+inline bool confirm_swap(const nxrt::play::LivePadConfig &pcfg) {
+    if (pcfg.prompt_confirm != 0) return false;
+    if (pcfg.prompt_style == 0) return false;
+    if (pcfg.prompt_style == 1 || pcfg.prompt_style == 2 || pcfg.prompt_style == 3) return true;
+    return resolve_style(pcfg) != kStyleSwitch;
 }
 
 inline const char *style_name(Style s) {
@@ -314,11 +459,27 @@ inline std::vector<uint8_t> encode_bc7_mip_chain(const std::vector<uint8_t> &rgb
     return blocks;
 }
 
+inline bool write_slot(const AtlasSpec &spec, TrackedAtlas &tr, int slot, const uint8_t *blocks, size_t size) {
+    return nxrt::gfx::texture_write_bc7_mip_blocks(tr.tex_id, static_cast<uint32_t>(kSlotRowCol[slot][1]) * spec.cell,
+                                                   static_cast<uint32_t>(kSlotRowCol[slot][0]) * spec.cell, spec.cell, spec.cell,
+                                                   blocks, size);
+}
+
+inline bool write_art(const AtlasSpec &spec, TrackedAtlas &tr, int slot, const Art &art) {
+    const std::vector<uint8_t> blocks = encode_bc7_mip_chain(render_cell(spec.cell, art, spec.warm_glow), spec.cell);
+    return write_slot(spec, tr, slot, blocks.data(), blocks.size());
+}
+
+inline bool write_original(const AtlasSpec &spec, TrackedAtlas &tr, int slot, int from) {
+    return write_slot(spec, tr, slot, tr.orig_blocks[from].data(), tr.orig_blocks[from].size());
+}
+
 inline void apply_atlas(const AtlasSpec &spec, TrackedAtlas &tr, Style style, bool label_abxy) {
     if (!tr.saved) {
-        for (int k = 0; k < 4; ++k) {
-            const uint32_t cx = static_cast<uint32_t>(4 + k) * spec.cell;
-            if (!nxrt::gfx::texture_read_bc7_mip_blocks(tr.tex_id, cx, 0, spec.cell, spec.cell, &tr.orig_blocks[k])) {
+        for (int k = 0; k < kSlotCount; ++k) {
+            const uint32_t cx = static_cast<uint32_t>(kSlotRowCol[k][1]) * spec.cell;
+            const uint32_t cy = static_cast<uint32_t>(kSlotRowCol[k][0]) * spec.cell;
+            if (!nxrt::gfx::texture_read_bc7_mip_blocks(tr.tex_id, cx, cy, spec.cell, spec.cell, &tr.orig_blocks[k])) {
                 return;
             }
         }
@@ -328,30 +489,34 @@ inline void apply_atlas(const AtlasSpec &spec, TrackedAtlas &tr, Style style, bo
     bool ok = true;
     if (style == kStyleSwitch || (style == kStyleXbox && label_abxy)) {
         // Restore native Switch letters (X, Y, A, B): also matches Xbox when label_abxy=true.
-        for (int k = 0; k < 4 && ok; ++k) {
-            const uint32_t cx = static_cast<uint32_t>(4 + k) * spec.cell;
-            ok = nxrt::gfx::texture_write_bc7_mip_blocks(tr.tex_id, cx, 0, spec.cell, spec.cell,
-                                                         tr.orig_blocks[k].data(), tr.orig_blocks[k].size());
-        }
+        for (int k = 0; k < 4 && ok; ++k) ok = write_original(spec, tr, k, k);
     } else if (style == kStyleXbox) {
         // Positional Xbox swap: col4(North X)->Y(1), col5(West Y)->X(0), col6(East A)->B(3), col7(South B)->A(2).
         constexpr int kSwap[4] = {1, 0, 3, 2};
-        for (int k = 0; k < 4 && ok; ++k) {
-            const uint32_t cx = static_cast<uint32_t>(4 + k) * spec.cell;
-            const auto &src = tr.orig_blocks[kSwap[k]];
-            ok = nxrt::gfx::texture_write_bc7_mip_blocks(tr.tex_id, cx, 0, spec.cell, spec.cell, src.data(), src.size());
-        }
+        for (int k = 0; k < 4 && ok; ++k) ok = write_original(spec, tr, k, kSwap[k]);
     } else {
         // PlayStation glyphs: positional [Triangle, Square, Circle, Cross], or label-matched [Square, Triangle, Cross, Circle].
         constexpr PsGlyph kPos[4] = {kPsTriangle, kPsSquare, kPsCircle, kPsCross};
         constexpr PsGlyph kLab[4] = {kPsSquare, kPsTriangle, kPsCross, kPsCircle};
         const PsGlyph *map = label_abxy ? kLab : kPos;
-        for (int k = 0; k < 4 && ok; ++k) {
-            const uint32_t cx = static_cast<uint32_t>(4 + k) * spec.cell;
-            const std::vector<uint8_t> rgba = render_ps_cell(spec.cell, map[k], spec.warm_glow);
-            const std::vector<uint8_t> blocks = encode_bc7_mip_chain(rgba, spec.cell);
-            ok = nxrt::gfx::texture_write_bc7_mip_blocks(tr.tex_id, cx, 0, spec.cell, spec.cell, blocks.data(), blocks.size());
-        }
+        for (int k = 0; k < 4 && ok; ++k) ok = write_art(spec, tr, k, Art{0, static_cast<int>(map[k]), nullptr});
+    }
+
+    // Minus, plus and the shoulder / trigger cells: the console's own for Switch, the pad's names otherwise (Xbox Menu / View and
+    // LB RB LT RT, PlayStation Options / Create and L1 R1 L2 R2).
+    if (style == kStyleSwitch) {
+        for (int k = 4; k < kSlotCount && ok; ++k) ok = write_original(spec, tr, k, k);
+    } else {
+        const bool xbox = style == kStyleXbox;
+        const Art arts[kSlotCount - 4] = {
+            {0, xbox ? kArtView : kArtCreate, nullptr},
+            {0, kArtMenu, nullptr},
+            {1, kArtText, xbox ? "LB" : "L1"},
+            {2, kArtText, xbox ? "RB" : "R1"},
+            {3, kArtText, xbox ? "LT" : "L2"},
+            {4, kArtText, xbox ? "RT" : "R2"},
+        };
+        for (int k = 4; k < kSlotCount && ok; ++k) ok = write_art(spec, tr, k, arts[k - 4]);
     }
 
     if (ok) {
@@ -378,7 +543,7 @@ inline void start_watcher() {
             ++tick;
             const nxrt::play::LivePadConfig pcfg = nxrt::play::live_pad_config();
             const detail::Style style = detail::resolve_style(pcfg);
-            const bool label_abxy = pcfg.label_abxy;
+            const bool label_abxy = detail::confirm_swap(pcfg);
             if (static_cast<int>(style) != last_logged_style) {
                 last_logged_style = static_cast<int>(style);
                 NXLOG_I(detail::kTag, "active prompt style -> %s (req=%d, label_abxy=%d)",

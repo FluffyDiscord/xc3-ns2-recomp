@@ -797,6 +797,7 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
     // gamepad: play mode pumps SDL's event queue on the window-owning main thread (play.cpp keyboard_service),
     // which keeps pad discovery and state fresh without cross-thread SDL_PollEvent races.
     const nxrt::play::LivePadConfig pcfg = nxrt::play::live_pad_config();
+    const bool confirm_swap = xc3::prompts::swap_confirm_active();
     int px = 0, py = 0, prx = 0, pry = 0;
     uint64_t pb = 0;
     uint8_t phys_face = 0;   // physical face positions: bit0=south(Xbox A/Sw B), bit1=east(Xbox B/Sw A), bit2=west(Xbox X/Sw Y), bit3=north(Xbox Y/Sw X)
@@ -840,16 +841,11 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
             if (pad_active) { last_active_kind = cur_kind; last_present = true; }
             auto has = [&](int bit) { return (m >> bit) & 1u; };
             auto hasr = [&](int bit) { return (raw.raw_buttons >> bit) & 1u; };
-            // Context-aware face mapping synchronized with xc3::prompts:
-            // - Outside battle on Xbox/PlayStation: South=Confirm(A), East=Cancel(B), North=X, West=Y.
-            // - In battle (and always on Switch): positional diamond (East=A/Special, South=B/Bottom Art/QTE, North=X, West=Y).
-            // - Legacy [pad] label_abxy = 1 fallback: preserved whenever prompts::tick() is inactive (e.g. headless)
-            //   or [prompts] style = switch is explicitly combined with label_abxy = 1, so existing configs never silently lose A=A.
-            // Per-button rising-edge latch prevents accidental misfire while holding South/East across battle entry/exit.
-            // F1 > Controls > "Confirm button": South (the default) makes the pad's bottom button confirm (Xbox A,
-            // PlayStation Cross) and the east one cancel; East gives the Switch layout, where the right button
-            // confirms. The choice applies to every pad style.
-            const bool legacy_label_fallback = pcfg.prompt_confirm == 0;
+            // Face mapping, the same answer the button icons use (xc3::prompts::swap_confirm_active):
+            // - Xbox/PlayStation with [prompts] confirm = south (the default): South=A (confirm), East=B (cancel), West=X, North=Y.
+            // - [prompts] confirm = east, or a Switch pad / Switch style: the console's diamond (East=A, South=B, North=X, West=Y).
+            // Per-button rising-edge latch prevents accidental misfire while the setting changes with a button held.
+            const bool legacy_label_fallback = confirm_swap;
             auto map_face = [&](bool south, bool east, bool west, bool north) {
                 if (south) phys_face |= 0x1u;
                 if (east)  phys_face |= 0x2u;
@@ -893,7 +889,7 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
             if (raw.axes[2] * raw.axes[2] > prx * prx) prx = raw.axes[2];
             { const int v = -raw.axes[3]; if (v * v > pry * pry) pry = v; }
         }
-        const bool want_swap_ab = pcfg.prompt_confirm == 0;
+        const bool want_swap_ab = confirm_swap;
         if (any_south) {
             if (!prev_south) south_swap_latch = want_swap_ab;
             pb |= btn(south_swap_latch ? kBtnA : kBtnB);
