@@ -74,6 +74,7 @@ struct TrackedAtlas {
     int applied_style = -1;
     bool applied_label_abxy = false;
     bool saved = false;
+    int fails = 0;   // consecutive failed writes: the game freed the texture and loaded the atlas again under a new id
     std::array<std::vector<uint8_t>, kSlotCount> orig_blocks{};
 };
 
@@ -474,13 +475,13 @@ inline bool write_original(const AtlasSpec &spec, TrackedAtlas &tr, int slot, in
     return write_slot(spec, tr, slot, tr.orig_blocks[from].data(), tr.orig_blocks[from].size());
 }
 
-inline void apply_atlas(const AtlasSpec &spec, TrackedAtlas &tr, Style style, bool label_abxy) {
+inline bool apply_atlas(const AtlasSpec &spec, TrackedAtlas &tr, Style style, bool label_abxy) {
     if (!tr.saved) {
         for (int k = 0; k < kSlotCount; ++k) {
             const uint32_t cx = static_cast<uint32_t>(kSlotRowCol[k][1]) * spec.cell;
             const uint32_t cy = static_cast<uint32_t>(kSlotRowCol[k][0]) * spec.cell;
             if (!nxrt::gfx::texture_read_bc7_mip_blocks(tr.tex_id, cx, cy, spec.cell, spec.cell, &tr.orig_blocks[k])) {
-                return;
+                return false;
             }
         }
         tr.saved = true;
@@ -525,6 +526,7 @@ inline void apply_atlas(const AtlasSpec &spec, TrackedAtlas &tr, Style style, bo
         NXLOG_I(kTag, "patched %s (tex %u) -> %s%s", spec.name, tr.tex_id, style_name(style),
                 label_abxy ? " (label_abxy)" : "");
     }
+    return ok;
 }
 
 }  // namespace detail
@@ -549,12 +551,12 @@ inline void start_watcher() {
                 NXLOG_I(detail::kTag, "active prompt style -> %s (req=%d, label_abxy=%d)",
                         detail::style_name(style), pcfg.prompt_style, label_abxy ? 1 : 0);
             }
-            // Only scan the NVN texture registry until each atlas is found (every 1 s); once tracked,
-            // never hold the texture registry lock during gameplay or cutscenes.
+            // Look for atlases not seen before once a second: the game frees its UI textures when a screen goes away and loads them again under a
+            // new id, and the copy it draws from is then the unpatched one.
             const bool do_scan = (tick % 4u == 0u);
             for (size_t i = 0; i < 2; ++i) {
                 const auto &spec = detail::kAtlases[i];
-                if (tracked[i].empty() && do_scan) {
+                if (do_scan) {
                     const std::vector<uint32_t> found = nxrt::gfx::texture_find_by_hash(
                         detail::kNvnFormatBptcUnorm, spec.width, spec.height, spec.prefix_hash, 4096, &seen_ids[i]);
                     for (uint32_t id : found) {
@@ -573,8 +575,13 @@ inline void start_watcher() {
                         tr.applied_label_abxy = label_abxy;
                         continue;
                     }
-                    detail::apply_atlas(spec, tr, style, label_abxy);
+                    if (detail::apply_atlas(spec, tr, style, label_abxy)) tr.fails = 0;
+                    else ++tr.fails;
                 }
+                const size_t before = tracked[i].size();
+                tracked[i].erase(std::remove_if(tracked[i].begin(), tracked[i].end(), [](const detail::TrackedAtlas &a) { return a.fails >= 3; }),
+                                 tracked[i].end());
+                if (tracked[i].size() != before) NXLOG_I(detail::kTag, "dropped %zu freed copy(ies) of %s", before - tracked[i].size(), spec.name);
             }
         }
     }).detach();
