@@ -1409,21 +1409,38 @@ NXTEST(attachment_scale_ladder_lock) {
     auto sc = [&](int w, int h, float scene, float out, bool qset, int qh, bool lock, int min_w = 0) {
         return gpu::compute_attachment_scale(w, h, T2D, 0, false, 1, 1, scene, out, 1920, min_w, qset, qh, lock);
     };
-    // Native at 1080p: scene 1.5. Every rung ends at 1920x1080, its half-size companions at 960x540.
+    // Native at 1080p: scene 1.5. Every rung ends at 1080 lines (1920x1080 for the 16:9 ones), its half-size companions at 540.
     CHECK(near_f(sc(1280, 720, 1.5f, 1.0f, true, 1080, true), 1.5f));
     CHECK(near_f(sc(1216, 684, 1.5f, 1.0f, true, 1080, true) * 1216.0f, 1920.0f));
-    CHECK(near_f(sc(1120, 632, 1.5f, 1.0f, true, 1080, true) * 1120.0f, 1920.0f));
+    CHECK(near_f(sc(1120, 632, 1.5f, 1.0f, true, 1080, true) * 632.0f, 1080.0f));   // not 16:9: the height gives the scale (1914x1080)
     CHECK(near_f(sc(1024, 576, 1.5f, 1.0f, true, 1080, true) * 1024.0f, 1920.0f));
-    CHECK(near_f(sc(560, 316, 1.5f, 1.0f, true, 1080, true) * 560.0f, 960.0f));
+    CHECK(near_f(sc(560, 316, 1.5f, 1.0f, true, 1080, true) * 316.0f, 540.0f));
     // Without the lock the same sizes get the plain scene scale (the game's ladder shows through).
     CHECK(near_f(sc(1216, 684, 1.5f, 1.0f, true, 1080, false), 1.5f));
     // No render quality, scene and output scale 1: only the rungs scale, everything else stays 1x; with the lock off nothing does.
     CHECK(near_f(sc(1216, 684, 1.0f, 1.0f, false, 0, true) * 1216.0f, 1280.0f));
     CHECK(near_f(sc(1920, 1080, 1.0f, 1.0f, false, 0, true), 1.0f));
     CHECK(near_f(sc(1216, 684, 1.0f, 1.0f, false, 0, false), 1.0f));
-    // 1440p and 4K Native: every rung ends at the output size.
-    CHECK(near_f(sc(1120, 632, 2.0f, 1.3333f, true, 1440, true) * 1120.0f, 2560.0f));
-    CHECK(near_f(sc(1120, 632, 3.0f, 2.0f, true, 2160, true) * 1120.0f, 3840.0f));
+    // 1440p, 4K and 1080p: no rung or half rung passes the top rung's size on either side. 1120x632 is not 16:9; scaled by its
+    // width alone it was 3840x2167 at 2160p, in no DLSS mode's input range (a re-created feature on every change to or from it).
+    static const int kRungs[][2] = {{1216, 684}, {1120, 632}, {1024, 576}};
+    for (const float scene : {3.0f, 2.0f, 1.5f}) {
+        const float out = scene / 1.5f;
+        const long top_w = std::lround(1280 * scene), top_h = std::lround(720 * scene);
+        for (const auto& r : kRungs) {
+            for (const int half : {1, 2}) {
+                const int w = r[0] / half, h = r[1] / half;
+                const float s = sc(w, h, scene, out, true, static_cast<int>(top_h), true);
+                CHECK(std::lround(w * s) <= top_w / half);
+                CHECK(std::lround(h * s) <= top_h / half);
+                CHECK(std::lround(w * s) >= top_w / half - 16);   // still within a few pixels of the top rung's width
+            }
+        }
+    }
+    CHECK_EQ(std::lround(1120 * sc(1120, 632, 3.0f, 2.0f, true, 2160, true)), 3828L);
+    CHECK_EQ(std::lround(632 * sc(1120, 632, 3.0f, 2.0f, true, 2160, true)), 2160L);
+    CHECK_EQ(std::lround(1216 * sc(1216, 684, 3.0f, 2.0f, true, 2160, true)), 3840L);
+    CHECK_EQ(std::lround(576 * sc(1024, 576, 3.0f, 2.0f, true, 2160, true)), 2160L);
     // 960x540 is also the 1080p half-resolution path: the lock leaves it to the usual rules.
     CHECK(near_f(sc(960, 540, 3.0f, 2.0f, true, 2160, true), 2.0f));
     // Compressed textures of a rung's size are never scaled.
