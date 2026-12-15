@@ -1774,7 +1774,7 @@ GameViewportInfo scale_viewport_info(const GameViewportInfo& gvi, float scene_sc
         const float r_sc = be::gpu::compute_attachment_scale(
             static_cast<int>(gvi.render_w), static_cast<int>(gvi.render_h),
             NVN_TEXTURE_TARGET_2D, 0, false, 1, 1,
-            scene_scale, out_scale, out_min, 0, quality_out_h > 0, static_cast<int>(quality_out_h));
+            scene_scale, out_scale, out_min, 0, quality_out_h > 0, static_cast<int>(quality_out_h), be::gpu::ladder_lock_active());
         out.render_w = static_cast<uint32_t>(std::max(1L, std::lround(static_cast<double>(gvi.render_w) * r_sc)));
         out.render_h = static_cast<uint32_t>(std::max(1L, std::lround(static_cast<double>(gvi.render_h) * r_sc)));
     }
@@ -1782,7 +1782,7 @@ GameViewportInfo scale_viewport_info(const GameViewportInfo& gvi, float scene_sc
         const float b_sc = be::gpu::compute_attachment_scale(
             static_cast<int>(gvi.base_w), static_cast<int>(gvi.base_h),
             NVN_TEXTURE_TARGET_2D, 0, false, 1, 1,
-            scene_scale, out_scale, out_min, 0, quality_out_h > 0, static_cast<int>(quality_out_h));
+            scene_scale, out_scale, out_min, 0, quality_out_h > 0, static_cast<int>(quality_out_h), be::gpu::ladder_lock_active());
         out.base_w = static_cast<uint32_t>(std::max(1L, std::lround(static_cast<double>(gvi.base_w) * b_sc)));
         out.base_h = static_cast<uint32_t>(std::max(1L, std::lround(static_cast<double>(gvi.base_h) * b_sc)));
     }

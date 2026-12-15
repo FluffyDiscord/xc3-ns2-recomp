@@ -264,8 +264,12 @@ float render_scale_live();                              // active scene-side sca
 float output_scale_live();                              // active output-side scale (1 until known)
 uint32_t quality_output_height_live();                  // [upscale] render_quality output height (0 if unset/console)
 // Pure helper shared by attachment_scale() and unit tests to decide the resolution scale of a target texture.
+// lock_ladder: the game's dynamic-resolution rungs (1216x684, 1120x632, 1024x576 and their half-size companions) are given the scale that
+// makes them the size of the top rung (1280x720 times the scene scale), so the upscaler's input never changes (ladder_lock_active()).
 float compute_attachment_scale(int width, int height, int target, int flags, bool compressed, int block_w, int block_h,
-                               float scene, float out, int out_min, int min_w, bool quality_set, int quality_out_h);
+                               float scene, float out, int out_min, int min_w, bool quality_set, int quality_out_h,
+                               bool lock_ladder = false);
+bool ladder_lock_active();
 float tex_scale(Texture* t);                            // the image size over the NVN size (1 for most textures)
 VkExtent3D tex_image_extent(Texture* t, uint32_t level = 0);   // the image's own size (tex_extent times tex_scale)
 // The scale a render target should have: its own when it was brought back to 1 for good, else the render scale when it qualifies.

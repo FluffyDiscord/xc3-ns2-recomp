@@ -1402,6 +1402,33 @@ NXTEST(cpu_readable_rt_rule) {
 
 // Regression guards for #55 and #56: attachment scaling must never bloat intermediate 1080p-family targets past output
 // height (e.g. 1536x864 -> 4608x2592 at 4K or 3072x1728 at 1440p) and must downscale 3840x2160 targets even at 1080p.
+// The dynamic-resolution lock: a lower rung is scaled to the size of the top one, so the upscaler's input is the same whatever rung the game picks.
+NXTEST(attachment_scale_ladder_lock) {
+    constexpr int T2D = NVN_TEXTURE_TARGET_2D;
+    auto near_f = [](float got, float want) { return std::fabs(got - want) < 1e-2f; };   // products with a width reach 3840: a float's last digits
+    auto sc = [&](int w, int h, float scene, float out, bool qset, int qh, bool lock, int min_w = 0) {
+        return gpu::compute_attachment_scale(w, h, T2D, 0, false, 1, 1, scene, out, 1920, min_w, qset, qh, lock);
+    };
+    // Native at 1080p: scene 1.5. Every rung ends at 1920x1080, its half-size companions at 960x540.
+    CHECK(near_f(sc(1280, 720, 1.5f, 1.0f, true, 1080, true), 1.5f));
+    CHECK(near_f(sc(1216, 684, 1.5f, 1.0f, true, 1080, true) * 1216.0f, 1920.0f));
+    CHECK(near_f(sc(1120, 632, 1.5f, 1.0f, true, 1080, true) * 1120.0f, 1920.0f));
+    CHECK(near_f(sc(1024, 576, 1.5f, 1.0f, true, 1080, true) * 1024.0f, 1920.0f));
+    CHECK(near_f(sc(560, 316, 1.5f, 1.0f, true, 1080, true) * 560.0f, 960.0f));
+    // Without the lock the same sizes get the plain scene scale (the game's ladder shows through).
+    CHECK(near_f(sc(1216, 684, 1.5f, 1.0f, true, 1080, false), 1.5f));
+    // No render quality, scene and output scale 1: only the rungs scale, everything else stays 1x; with the lock off nothing does.
+    CHECK(near_f(sc(1216, 684, 1.0f, 1.0f, false, 0, true) * 1216.0f, 1280.0f));
+    CHECK(near_f(sc(1920, 1080, 1.0f, 1.0f, false, 0, true), 1.0f));
+    CHECK(near_f(sc(1216, 684, 1.0f, 1.0f, false, 0, false), 1.0f));
+    // 1440p and 4K Native: every rung ends at the output size.
+    CHECK(near_f(sc(1120, 632, 2.0f, 1.3333f, true, 1440, true) * 1120.0f, 2560.0f));
+    CHECK(near_f(sc(1120, 632, 3.0f, 2.0f, true, 2160, true) * 1120.0f, 3840.0f));
+    // 960x540 is also the 1080p half-resolution path: the lock leaves it to the usual rules.
+    CHECK(near_f(sc(960, 540, 3.0f, 2.0f, true, 2160, true), 2.0f));
+    // Compressed textures of a rung's size are never scaled.
+    CHECK(near_f(gpu::compute_attachment_scale(1216, 684, T2D, 0, true, 4, 4, 1.5f, 1.0f, 1920, 0, true, 1080, true), 1.0f));
+}
 NXTEST(attachment_scale_xc3_targets) {
     constexpr int T2D = NVN_TEXTURE_TARGET_2D;
     auto near_f = [](float got, float want) { return std::fabs(got - want) < 1e-4f; };

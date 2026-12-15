@@ -819,11 +819,25 @@ float output_scale_now() {
 // maps, LUTs). Everything else, and every texture first used another way, keeps the NVN size.
 }  // namespace
 
+// The width of the top rung a dynamic-resolution rung belongs to: 1280 for a 3D set, 640 for its half-size companions; 0 for any other
+// size. 960x540 is both the lowest rung and the 1080p half-resolution path, so it is left to the rules below. Same rungs as XC1 DE's.
+static int ladder_rung_top_width(int w, int h) {
+    static const int kRungs[][2] = {{1216, 684}, {1120, 632}, {1024, 576}};
+    for (const auto& r : kRungs) {
+        if (w == r[0] && h == r[1]) return 1280;
+        if (w == r[0] / 2 && h == r[1] / 2) return 640;
+    }
+    return 0;
+}
+
 float compute_attachment_scale(int w, int h, int target, int flags, bool compressed, int block_w, int block_h,
-                               float scene, float out, int out_min, int min_w, bool quality_set, int quality_out_h) {
-    if (scene == 1.0f && out == 1.0f && !quality_set) return 1.0f;
+                               float scene, float out, int out_min, int min_w, bool quality_set, int quality_out_h,
+                               bool lock_ladder) {
+    const int rung_top = lock_ladder ? ladder_rung_top_width(w, h) : 0;
+    if (scene == 1.0f && out == 1.0f && !quality_set && !rung_top) return 1.0f;
     float sc = w >= out_min ? out : scene;
-    // Output-side derivative targets (e.g. XC3's 1536x864 = 0.8 * 1080p) must not inherit `scene` (which assumes 720p base),
+    // A lower rung is drawn at the size of the top one, so DLSS / FSR see the same input whatever the game's dynamic resolution does.
+    if (rung_top) sc = scene * static_cast<float>(rung_top) / static_cast<float>(w);    // Output-side derivative targets (e.g. XC3's 1536x864 = 0.8 * 1080p) must not inherit `scene` (which assumes 720p base),
     // otherwise 4K native scales 1536x864 -> 4608x2592 and 1440p native scales it -> 3072x1728.
     if (w > 1280 && w < out_min && h > 720) sc = std::min(sc, out);
     // When [upscale] render_quality locks the 3D ladder at 1280x720, 960x540 belongs to the 1080p half-res path; cap it at `out`.
@@ -880,7 +894,7 @@ float attachment_scale(const Texture& t) {
     const int blk_w = t.fmt ? t.fmt->block_w : 1;
     const int blk_h = t.fmt ? t.fmt->block_h : 1;
     return compute_attachment_scale(b.width, b.height, b.target, b.flags, compressed, blk_w, blk_h,
-                                    scene, out, out_min, min_w, qs.set, qs.out_h);
+                                    scene, out, out_min, min_w, qs.set, qs.out_h, ladder_lock_active());
 }
 
 // ---- barriers and copies ----------------------------------------------------------------------------------------------------
@@ -1585,10 +1599,25 @@ TexGpu* tex_gpu_attachment(Texture* t) {
 
 TexGpu* tex_gpu_scaled(Texture* t, float scale) { return tex_or_null(t, scale); }
 
-// Not 1 while any target scales (the scene set or, with [gfx] output_scale, only the output side): the callers ask "is scaling on".
+bool ladder_lock_active() {
+    static const bool on = [] {
+        if (nxrt::gfx::tuning().game_handles_render_quality.load(std::memory_order_relaxed)) return false;   // the game module sizes the 3D pass
+        const nxrt::RenderQualityMode* m = nxrt::render_quality_mode(nxrt::config_get_str("upscale", "render_quality", "").c_str());
+        const bool lock = m ? m->share > 0.0 : nxrt::config_get_bool("upscale", "lock_render_size", false);
+        if (lock) NXLOG_I(kTag, "dynamic-resolution lock on (%s)", m ? "[upscale] render_quality" : "[upscale] lock_render_size");
+        return lock;
+    }();
+    return on;
+}
+
+// Not 1 while any target scales: the callers ask "is scaling on". The ladder lock scales the lower rungs even when both scales are 1, so
+// that case answers with a value just off 1.
 float render_scale() {
     const float s = render_scale_now();
-    return s != 1.0f ? s : output_scale_now();
+    if (s != 1.0f) return s;
+    const float o = output_scale_now();
+    if (o != 1.0f) return o;
+    return ladder_lock_active() ? 1.0001f : 1.0f;
 }
 
 float render_scale_live() { return render_scale_now(); }
