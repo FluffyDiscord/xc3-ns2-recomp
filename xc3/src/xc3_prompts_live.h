@@ -19,6 +19,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <thread>
 #include <vector>
 
@@ -314,6 +315,11 @@ inline std::vector<uint8_t> render_cell(uint32_t cell, const Art &art, bool warm
     return rgba;
 }
 
+inline bool is_switch_pad_name(const char *name) {
+    if (!name) return false;
+    return std::strstr(name, "Joy-Con") != nullptr || std::strstr(name, "Pro Controller") != nullptr;
+}
+
 inline Style resolve_style(const nxrt::play::LivePadConfig &pcfg) {
     switch (pcfg.prompt_style) {
         case 0: return kStyleSwitch;
@@ -322,13 +328,18 @@ inline Style resolve_style(const nxrt::play::LivePadConfig &pcfg) {
         case 3: return kStyleSwitch;  // Keyboard: keep Switch face icons on atlas
         default: break;               // Auto (4)
     }
-    // Auto: match the first connected gamepad (PlayStation -> PlayStation, Switch -> Switch, Xbox/Other -> Xbox).
-    const uint32_t n = nxrt::input::gamepad_count();
-    for (uint32_t i = 0; i < n; ++i) {
-        const nxrt::input::PadKind k = nxrt::input::gamepad_kind_of(i);
+    // Auto: follow the connected pads, the first one that answers. gamepad_kind_of() matches the SDL instance id (always > 0),
+    // never the list index: asking for index 0 is "no pad", so every pad resolved to Xbox and a Switch pad kept the Xbox layout
+    // and icons. Read the list and use each pad's own kind and name.
+    nxrt::input::GamepadInfo infos[8];
+    const size_t n = nxrt::input::gamepad_list(infos, 8);
+    for (size_t i = 0; i < n; ++i) {
+        const nxrt::input::PadKind k = infos[i].kind;
         if (k == nxrt::input::PadKind::PlayStation) return kStylePlayStation;
         if (k == nxrt::input::PadKind::Switch) return kStyleSwitch;
-        if (k == nxrt::input::PadKind::Xbox || k == nxrt::input::PadKind::Other) return kStyleXbox;
+        if (k == nxrt::input::PadKind::Xbox) return kStyleXbox;
+        if (is_switch_pad_name(infos[i].name)) return kStyleSwitch;   // Other, but a Nintendo pad by name
+        return kStyleXbox;                                            // the first pad decides, as before
     }
     return kStyleSwitch;
 }
