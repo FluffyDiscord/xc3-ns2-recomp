@@ -1,6 +1,38 @@
-# XC1 DE hook sites for main (program 0400FF500E34A001, build id BB7B2F62...). Intentionally EMPTY.
+# Hook sites for XC3 Switch 2 Edition 3.0.0's `main` (program 040074F013262001, main build id
+# D93B70BCB9347C11C815F29B6F18BDA0C4ACBEF1, the one `xc3/recomp/xc3/config.py` targets).
 #
-# XC3's main-relative sites were found in a different binary and are archived in xc3/reference-xc3-only/sites-main-xc3.txt.
-# Do not copy them here: those addresses point at unrelated code in XC1 DE's main. Re-find each one in XC1 DE
-# (tools\analysis\symat.py names an address) and add it as "entryhook <address>" or "midhook <address>".
+# The lifter turns each line into a hook; no game bytes are here. Addresses are facts about the binary, so the file can
+# be shipped (docs/INVARIANTS.md, "the hook tables").
+#
+# Verified in oakosb/xc3-ns2-recomp, which arms them and plays with them (docs/XC3-MAIN-SITES.md has the method and the
+# evidence per line).
+
+# main+0x148d400 is the per-frame loop body (called in `while (f_710148d400())` inside f_7101481500 <- f_7100013260 <-
+# nnMain). It runs once per frame on the main thread: suspend polling, the frame dt clamp to 1/30 s, framework/input/
+# render sync, and post-frame listeners. The frame boundary, the fps counter and the game's own frame pacing come from it.
+entryhook 710148d400
+
+# Pin the primary scene size during target creation and reassignment.
+inline 7100fec414
+inline 7100fed068
+inline 7100fed098
+inline 7100fed180
+entryhook 7101079770
+entryhook 710107a170  # use the same scene-size effects for allocation and drawing
+inline 71010749ac     # allocate the reconstruction output when its size changes
+
+# Gameplay stability and CPU performance hooks (XC3 3.0.0)
+entryhook 7100f71b60  # tutorial queue type 8: guard null +0x100 when fired before type 2
+entryhook 7100fa36e0  # game spinlock: yielding host atomic exchange instead of busy-spin
+
+# PC-port features: unlocked frame rate (real wall-clock dt with fixed-step cutscene pacing) and the ultrawide / 16:10
+# camera aspect ratio.
+inline 7100010d08     # frame-step update: real wall-clock dt above 60 fps and fixed-step cutscene pacing
+entryhook 71011f8950  # ScnObjCam perspective params setter: patch 16:9 aspect for ultrawide / 16:10
+entryhook 71011fec50  # ScnObjCam projection updater: patch 16:9 aspect for ultrawide / 16:10
+
+# Notes
 #  - ASCII only: the lifter reads this file with the locale encoding, and a non-ASCII byte breaks the lift.
+#  - Add your own with "entryhook <address>" (called on entry) or "midhook <address>" (called mid-function).
+#  - The hooks need a handler registered at that address in the runtime (an unregistered site is a no-op); the runtime
+#    side for the two PC-port features above is in xc3/src/xc3_boot.cpp.
