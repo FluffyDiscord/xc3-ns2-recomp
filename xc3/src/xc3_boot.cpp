@@ -48,7 +48,9 @@
 #include "nxrt/nvn_backend.h"
 #include "nxrt/platform.h"
 #include "nxrt/play.h"
+#include "nxrt/services.h"
 
+#include <filesystem>
 #include <memory>
 #include <atomic>
 #include <chrono>
@@ -3889,6 +3891,48 @@ static bool run_shader_prepare(bool interactive, bool force, const std::string& 
     return !res.cancelled && res.failed == 0;
 }
 
+// A save written by the Switch 1 version (header format 9 or 10) is read in place: the game upgrades a save only when it
+// *writes* one, which happens when the game is saved, never at boot. Its Event Theater then waits forever on "Loading..."
+// for replay data that only a save written by this version carries (2026-12-12: a 100% Switch 1 save in the slot the
+// title loads stalled the theater, while the same save re-saved once in game played; the runtime, the ini and the mods
+// were all innocent). Say it at start-up instead of letting a player meet an endless spinner.
+static void warn_legacy_saves() {
+    namespace stdfs = std::filesystem;
+    std::error_code ec;
+    const stdfs::path base = stdfs::u8path(nxrt::services::save_dir());
+    if (!stdfs::is_directory(base, ec)) return;
+    // Account saves live in <save_dir>/account/<id>/; older layouts put <id>/ directly under <save_dir>.
+    std::vector<stdfs::path> dirs;
+    const stdfs::path account = base / "account";
+    if (stdfs::is_directory(account, ec))
+        for (const auto& de : stdfs::directory_iterator(account, ec))
+            if (de.is_directory(ec)) dirs.push_back(de.path());
+    for (const auto& de : stdfs::directory_iterator(base, ec))
+        if (de.is_directory(ec) && de.path().filename() != "account") dirs.push_back(de.path());
+    unsigned warned = 0;
+    for (const stdfs::path& dir : dirs) {
+        for (const auto& de : stdfs::directory_iterator(dir, ec)) {
+            const std::string name = de.path().filename().string();
+            if (name.size() < 12 || name.compare(0, 7, "bf3game") != 0 || name.compare(name.size() - 4, 4, ".sav") != 0) continue;
+            std::FILE* f = std::fopen(de.path().string().c_str(), "rb");
+            if (!f) continue;
+            unsigned char h[8] = {};
+            const size_t got = std::fread(h, 1, sizeof h, f);
+            std::fclose(f);
+            if (got != sizeof h) continue;
+            // "6afa68b3" on disk, then the format as a little-endian u32.
+            const bool magic = h[0] == 0x6a && h[1] == 0xfa && h[2] == 0x68 && h[3] == 0xb3;
+            const uint32_t version = h[4] | (h[5] << 8) | (h[6] << 16) | (uint32_t(h[7]) << 24);
+            if (!magic || version >= 11) continue;
+            NXLOG_W("xc3", "save %s is format %u (written by the Switch 1 version). The game reads it in place and only "
+                    "upgrades a save when it writes one, and the Event Theater of a save this version has not written yet "
+                    "can wait on \"Loading...\" forever. Load that slot in game and save once to upgrade it",
+                    de.path().filename().string().c_str(), version);
+            if (++warned >= 6) return;
+        }
+    }
+}
+
 #ifdef XC3_RT_DLL
 // The exe half (xc3_stub.cpp) carries the lifted game code and this DLL carries the runtime, so a pair from two builds
 // crashes inside the guest with a break and no explanation (issue #71: a v0.2.7-10-g8105737-dirty exe beside a newer
@@ -3930,6 +3974,7 @@ int main(int argc, char **argv) {
     nxrt::InitOptions opt;
     opt.log_path = logp;
     if (!nxrt::init(opt)) die("runtime start-up failed (address-space layout)");
+    warn_legacy_saves();
     // Load play settings BEFORE creating the window, Vulkan device/renderer and NVN back end (nxrt/play.h start-up order),
     // so controls.ini's HDR, low latency, keep_aspect, ASTC quality and windowed size all take effect at boot.
     nxrt::play::load();
