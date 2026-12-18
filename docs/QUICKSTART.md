@@ -47,6 +47,7 @@ If a step stops, read `<install>/setup/setup.log`.
 <install>/shader_cache/spirv         translated shaders
 <install>/launch.env                 switches the game needs, written by setup
 <install>/nxrt.ini                   runtime settings
+<install>/mods/<mod>                 mod folders (see MODS.md)
 ```
 
 Saves go to `save/` next to the launcher. The folder can be moved or renamed; paths inside it are relative.
