@@ -29,7 +29,10 @@ from pathlib import Path
 
 NSO_MAGIC = b"NSO0"
 NSO_HDR_SIZE = 0x100
-APP_ID_DEFAULT = "0100FF500E34A000"
+# The application id the emulator-style mod folders are filed under. This is Xenoblade Chronicles 3 (Switch 2
+# Edition), as xc3/recomp/xc3/config.py files it; 0100FF500E34A000 was the Xenoblade: Definitive Edition id the tool
+# was carried over with, so a mod laid out for this game was never found unless --app-id was passed by hand.
+APP_ID_DEFAULT = "010074F013262000"
 MODULES = ("main", "sdk", "subsdk0", "subsdk1", "subsdk2", "subsdk3", "rtld")
 _HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
 
