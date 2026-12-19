@@ -1,5 +1,18 @@
 # Release notes
 
+## 0.0.4
+
+- **DLSS** (#58, #63, #62): in Performance mode the game uses model K once it also gets a native-size input, because NVIDIA's default model M draws rows of black lines there. A model forced in the NVIDIA app (Latest, M or L) overrides it and brings the lines back: see [TROUBLESHOOTING.md](TROUBLESHOOTING.md). When Streamline warns that the video-memory budget is exceeded (4K on an 8 GB card), DLSS now stays on instead of falling back to the built-in upscaler for the rest of the session. Frame generation has one depth and motion slot per frame in flight.
+- **Fixed render size** (#31, #55): `lock_render_size` works on game version 3.0.0, and a locked dynamic-resolution rung stays inside the top rung's 16:9 size. At 4K Performance the 960x540 rung still switches between DLSS and the built-in upscaler when the game drops that far.
+- **Cutscenes** (#44, #59): the small effect textures (ambient occlusion masks, small bloom) stay at 1x when the 3D scene is scaled, and when the hardware movie decoder hands over to the CPU the packets since the last key frame are replayed instead of leaving a broken picture.
+- **Button prompts** (#40): the icons follow the confirm button, the pad buttons are named, the atlases are patched again when the game reloads them, and `auto` follows the connected pad instead of always picking Xbox.
+- **Pipelines**: the shipped list grows from 2,298 to 20,192 keys and is built ahead at start-up, so fewer effects stutter the first time they appear. **Run Set up again** after updating: that is the step that adds the new keys to your own list (yours is kept, the missing ones are appended). The first start after that takes longer while they are built.
+- **The preload pack is kept** (#60): the launcher no longer deletes the shader preload pack the game wrote at every start.
+- **Flat-interpolated values** (#49): they come from the last vertex of the primitive, as on the console. Reported as wireframe-like lines on AMD, not confirmed fixed: if you still see them, tell us with `[nvn] provoking_vertex` set to `first` and `last`.
+- **Mods** (#57, #64): [MODS.md](MODS.md) explains how to install mods and re-translations, and the mod application id defaults to Xenoblade 3's title id.
+
+Update note: your saves, settings and the extracted game stay.
+
 ## 0.0.3
 
 - **More of the game's shaders are found at Set up.** The shader extractor reads the game's groups through exact tables, Firehawk archives and zstd records: 28,797 blocks instead of 20,428 (18,111 programs), and the two auto-exposure shaders now translate. Fewer parts of a scene are missing and fewer pipelines are built while you play. **Run Set up again** after updating.

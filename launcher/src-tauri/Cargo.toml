@@ -1,6 +1,6 @@
 [package]
 name = "xc3-launcher"
-version = "0.0.3"
+version = "0.0.4"
 description = "Launcher for the Xenoblade Chronicles: Definitive Edition (Switch 2 Edition) static recompilation: set up from your own .nup, configure and play"
 edition = "2021"
 license = "GPL-3.0-or-later"
