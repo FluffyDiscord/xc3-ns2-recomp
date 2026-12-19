@@ -57,6 +57,7 @@
 #include "nxrt/module.h"
 #include "nxrt/video_codec.h"
 #include "nv12_convert.h"
+#include "video_keyframe.h"
 #include "video_nvdec.h"
 #include "video_ffmpeg.h"
 
@@ -300,6 +301,12 @@ struct Decoder {
     bool nv_tried = false;
     FfDec* ff = nullptr;      // FFmpeg's libavcodec + D3D11VA: the path the emulators use
     bool ff_tried = false;
+    // The packets since the last stream start, kept while the hardware decoder runs: when it fails mid-stream (Vulkan Video out of
+    // device memory on a full 8 GB card), the CPU decoder is fed them first, since it cannot start on an inter frame.
+    std::vector<Pending> gop;
+    size_t gop_bytes = 0;
+    bool gop_lost = false;
+    int64_t hw_last_pts = INT64_MIN;
     uint32_t id = 0;
     int codec = 9;   // 8 VP8, 9 VP9, 10 AV1 (dav1d; the SDK 3.0.1 movie library decodes AV1)
     std::mutex mu;
@@ -758,6 +765,12 @@ void decode_into(Decoder& d, const uint8_t* data, size_t size, int64_t pts, std:
             else NXLOG_I("vcodec", "decoder %u: no FFmpeg hardware decoder (%s)", d.id, why.c_str());
         }
         if (d.ff) {
+            constexpr size_t kGopMaxPackets = 600, kGopMaxBytes = size_t(128) << 20;
+            if (packet_starts_stream(d.codec, data, size)) { d.gop.clear(); d.gop_bytes = 0; d.gop_lost = false; }
+            if (!d.gop_lost) {
+                if (d.gop.size() >= kGopMaxPackets || d.gop_bytes + size > kGopMaxBytes) { d.gop.clear(); d.gop_bytes = 0; d.gop_lost = true; }
+                else { d.gop.push_back(Pending{std::vector<uint8_t>(data, data + size), pts, false}); d.gop_bytes += size; }
+            }
             std::vector<FfDecPicture> pics;
             if (ffdec_decode(d.ff, data, size, pts, &pics)) {
                 for (FfDecPicture& q : pics) {
@@ -766,6 +779,7 @@ void decode_into(Decoder& d, const uint8_t* data, size_t size, int64_t pts, std:
                     pic.h = static_cast<uint16_t>(q.h);
                     pic.pts = q.pts;
                     pic.nv12 = std::move(q.nv12);
+                    d.hw_last_pts = (std::max)(d.hw_last_pts, pic.pts);
                     out.push_back(std::move(pic));
                 }
                 return;
@@ -773,6 +787,21 @@ void decode_into(Decoder& d, const uint8_t* data, size_t size, int64_t pts, std:
             NXLOG_W("vcodec", "decoder %u: FFmpeg hardware decode failed; falling back", d.id);
             ffdec_destroy(d.ff);
             d.ff = nullptr;
+            // Catch the CPU decoder up from the last key frame, dropping what the hardware path already delivered.
+            std::vector<Pending> replay;
+            replay.swap(d.gop);
+            d.gop_bytes = 0;
+            if (!d.gop_lost && replay.size() > 1) {
+                NXLOG_I("vcodec", "decoder %u: replaying %zu packet(s) from the last key frame on the CPU decoder", d.id, replay.size() - 1);
+                for (size_t i = 0; i + 1 < replay.size(); ++i) {
+                    std::vector<Picture> caught;
+                    decode_into(d, replay[i].data.data(), replay[i].data.size(), replay[i].pts, caught);
+                    for (Picture& p : caught)
+                        if (p.pts > d.hw_last_pts) out.push_back(std::move(p));
+                }
+            } else if (d.gop_lost) {
+                NXLOG_W("vcodec", "decoder %u: no key frame to restart from (the stream is too long since it); the CPU decoder starts on the next one", d.id);
+            }
         }
     }
     // NVDEC is off by default (handover 63 §232): the driver's parser rejects one-temporal-unit packets and a crash there

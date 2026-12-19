@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "../src/media/nv12_convert.h"
+#include "../src/media/video_keyframe.h"
 #include "../src/media/video_ffmpeg.h"
 #include "nxrt/dispatch.h"
 #include "nxrt/game.h"
@@ -460,4 +461,25 @@ NXTEST(flush_rebuilds_queues_and_resets_the_end_of_stream) {
     call_hle("_ZN2nn5codec18FinalizeAv1DecoderEPNS0_14Av1DecoderTypeE", {reinterpret_cast<uint64_t>(vdec_obj)});
     call_hle("_ZN2nn5codec24FinalizeDecoderImagePoolEPNS0_25VideoDecoderImagePoolTypeE", {reinterpret_cast<uint64_t>(pool_obj)});
     game::set_current(saved_info);
+}
+
+// What the CPU decoder is replayed from when the hardware one fails mid-stream: packet headers taken from real encoder output.
+NXTEST(packet_starts_stream_vp8_vp9_av1) {
+    using nxrt::media::packet_starts_stream;
+    const uint8_t vp9_key[] = {0xa2, 0x49, 0x83, 0x42}, vp9_inter[] = {0xa6, 0x00, 0x40, 0x92};
+    const uint8_t vp9_p2_key[] = {0x92, 0x49, 0x83, 0x42}, vp9_p2_inter[] = {0x96, 0x00, 0x40, 0x92};
+    const uint8_t vp9_show_existing[] = {0x88, 0x00};
+    CHECK(packet_starts_stream(9, vp9_key, sizeof vp9_key));
+    CHECK(!packet_starts_stream(9, vp9_inter, sizeof vp9_inter));
+    CHECK(packet_starts_stream(9, vp9_p2_key, sizeof vp9_p2_key));
+    CHECK(!packet_starts_stream(9, vp9_p2_inter, sizeof vp9_p2_inter));
+    CHECK(!packet_starts_stream(9, vp9_show_existing, sizeof vp9_show_existing));
+    const uint8_t vp8_key[] = {0x70, 0x51, 0x00, 0x9d}, vp8_inter[] = {0x91, 0x06, 0x00, 0x0f};
+    CHECK(packet_starts_stream(8, vp8_key, sizeof vp8_key));
+    CHECK(!packet_starts_stream(8, vp8_inter, sizeof vp8_inter));
+    const uint8_t av1_key[] = {0x12, 0x00, 0x0a, 0x0b, 0x02, 0x00, 0x00, 0x05, 0x61, 0xe7, 0xf6, 0x63};
+    const uint8_t av1_inter[] = {0x12, 0x00, 0x32, 0x8c, 0x02, 0x28, 0x04, 0x00, 0x40, 0x00, 0x00, 0x3d};
+    CHECK(packet_starts_stream(10, av1_key, sizeof av1_key));
+    CHECK(!packet_starts_stream(10, av1_inter, sizeof av1_inter));
+    CHECK(!packet_starts_stream(9, nullptr, 0));
 }
