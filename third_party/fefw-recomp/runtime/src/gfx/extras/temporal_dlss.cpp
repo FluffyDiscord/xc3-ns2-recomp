@@ -275,8 +275,11 @@ private:
     struct Range {
         uint32_t min_w = 0, min_h = 0, max_w = 0, max_h = 0;
     };
+    // The locked ladder's 16:9 clamp (1120x632 -> 1914x1080 at 2160p, 1276x720 for Ultra Performance) lands a few px under the mode's smallest input; NGX takes it.
+    static constexpr uint32_t kRangeSlack = 8;
     static bool in_range(const Range& r, VkExtent2D e) {
-        return e.width >= r.min_w && e.height >= r.min_h && e.width <= r.max_w && e.height <= r.max_h && r.max_w;
+        return e.width + kRangeSlack >= r.min_w && e.height + kRangeSlack >= r.min_h && e.width <= r.max_w + kRangeSlack &&
+               e.height <= r.max_h + kRangeSlack && r.max_w;
     }
     static sl::DLSSOptions options(sl::DLSSMode m, VkExtent2D out, bool hdr, bool auto_exposure, bool native_input = false) {
         sl::DLSSOptions o;
