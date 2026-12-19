@@ -243,13 +243,11 @@ fn package_command(app: &Path, dir: &Path, exe: &Path) -> Command {
     let _ = std::fs::create_dir_all(&logs);
     let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let log = logs.join(format!("play-{stamp}.log"));
-    // The preload pack is read before the loose .spv files, so a pack older than a replaced shader hides the
-    // replacement: the project deletes it on every launch for that reason (tools/run/play.ps1 does the same). The .new
-    // file is a prefill that was killed before it finished (0.3.1 installs carry a 48.8 MB one): it is never read, and the
-    // engine deletes it too, but a player who only presses Play would keep it forever.
-    for pack in ["spirv.preload.pack", "spirv.preload.pack.new"] {
-        let _ = std::fs::remove_file(dir.join("shader_cache").join(pack));
-    }
+    // The runtime writes the preload pack in the background (spirv.preload.pack.tmp, renamed to .new when complete) and
+    // promotes it to spirv.preload.pack at the next start. Deleting the pack or the .new here made every start rewrite it
+    // and never use it (XC3 #60). A pack older than a replaced shader is dropped by setup (drop_preload_pack); only a
+    // write killed in the middle (.tmp) is cleared.
+    let _ = std::fs::remove_file(dir.join("shader_cache").join("spirv.preload.pack.tmp"));
     let patched_exefs = dir.join("build").join("exefs-patched");
     let exefs = if patched_exefs.join("m3_state.json").is_file() && patched_exefs.join("main").is_file() {
         patched_exefs
@@ -683,16 +681,18 @@ mod tests {
     }
 
     #[test]
-    fn package_command_drops_a_stale_preload_pack() {
+    fn package_command_keeps_the_preload_pack_the_runtime_wrote() {
         let root = std::env::temp_dir().join(format!("xc3-play-pack-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("shader_cache")).unwrap();
         std::fs::write(root.join("shader_cache/spirv.preload.pack"), b"pack").unwrap();
-        std::fs::write(root.join("shader_cache/spirv.preload.pack.new"), b"a killed prefill").unwrap();
+        std::fs::write(root.join("shader_cache/spirv.preload.pack.new"), b"the next pack").unwrap();
+        std::fs::write(root.join("shader_cache/spirv.preload.pack.tmp"), b"a write killed half way").unwrap();
         let app = root.join("app");
         let _ = package_command(&app, &root, &root.join("xc3_boot.exe"));
-        assert!(!root.join("shader_cache/spirv.preload.pack").exists(), "a pack older than a replaced shader hides it");
-        assert!(!root.join("shader_cache/spirv.preload.pack.new").exists(), "a killed prefill leaves a 48 MB half file");
+        assert!(root.join("shader_cache/spirv.preload.pack").exists(), "the pack is what the runtime reads at start");
+        assert!(root.join("shader_cache/spirv.preload.pack.new").exists(), "the runtime promotes it to the pack at start");
+        assert!(!root.join("shader_cache/spirv.preload.pack.tmp").exists(), "a half-written file is never read");
         let _ = std::fs::remove_dir_all(&root);
     }
     #[test]
