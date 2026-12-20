@@ -278,7 +278,7 @@ if ($cxxfilt) {
 # --- 5. licences -------------------------------------------------------------------------------------------------
 $lic = Join-Path $Out 'licenses'
 New-Item -ItemType Directory -Force $lic | Out-Null
-foreach ($f in @('LICENSE', 'THIRD_PARTY_NOTICES.md', 'licenses\OFL-1.1.txt', 'LICENSE.xc3-recomp.MIT')) {
+foreach ($f in @('LICENSE', 'THIRD_PARTY_NOTICES.md', 'licenses\OFL-1.1.txt')) {
     $src = Join-Path $root $f
     if (Test-Path $src) { Copy-Item $src $lic -Force }
 }

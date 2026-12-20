@@ -3,7 +3,7 @@
 // local contrast adaptation, threshold 0.07 of display-referred [0, 1] colour) and copies the source into the destination; pass 2 blends
 // along Z-shaped stair steps (arms up to 16 pixels) and L-shaped corners into per-pixel lists; pass 3 writes each listed pixel as the mean
 // of its blends. Pixels away from edges keep the source colour exactly.
-// Ported from jmars125's xc3-recomp PR #151 (MIT, see THIRD_PARTY_NOTICES.md). Shaders: scripts/gen_cmaa2_shaders.py -> cmaa2_shaders.inc.
+// Ported from jmars125's xc3-recomp PR #151. Shaders: scripts/gen_cmaa2_shaders.py -> cmaa2_shaders.inc.
 #pragma once
 #include <volk.h>
 

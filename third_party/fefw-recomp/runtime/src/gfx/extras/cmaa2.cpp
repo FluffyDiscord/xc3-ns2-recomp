@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// CMAA2 spatial anti-aliasing (cmaa2.h). Resources and dispatch ported from jmars125's xc3-recomp PR #151, runtime/vk_tup.c (MIT, see
-// THIRD_PARTY_NOTICES.md).
+// CMAA2 spatial anti-aliasing (cmaa2.h). Resources and dispatch ported from jmars125's xc3-recomp PR #151, runtime/vk_tup.c.
 #include "extras/cmaa2.h"
 
 #include <algorithm>
