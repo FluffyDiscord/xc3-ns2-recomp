@@ -869,12 +869,12 @@ float compute_attachment_scale(int w, int h, int target, int flags, bool compres
     // not the IMAGE flag: the game sets it on every render target; storage use brings a scaled image back instead (tex_rescale)
     if (flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_VIDEO_DECODE)) return 1.0f;
     if (w < 32 || h < 32) return 1.0f;
-    // [gfx] render_scale_min_width (default 330): textures narrower than this keep their size. XC3 NS2 draws its 3D scene into a
+    // [gfx] render_scale_min_width (default 0): textures narrower than this keep their size. XC3 NS2 draws its 3D scene into a
     // 1280x720 set (G-buffer, depth, 640x360 effect masks) one of which is a storage image, so the whole set falls back to 1x and
     // the effects that mix it with scaled masks read every other pixel (a dot grid over the shadows). 1920 keeps that set together
     // at 1x and scales the 1920x1080 post chain and the 3840x2160 targets: the upscaler then writes the 4K output directly.
-    // 330 is lower: textures narrower than that stay at 1x, the 320x180 ambient occlusion masks and the bloom chain below them. Scaled by
-    // 1.5 the occlusion masks put fine lines on rock and distant ground (RX 9070 XT, issue #44; the same on NVIDIA).
+    // 330 keeps the 320x180 ambient occlusion masks at 1x: no stair-step lines on rock, but the lighting and shadows changed as you moved and shadowed areas went black in some runs
+    // (RX 9070 XT, Ribbi plain). Only that pair matters; the smaller textures change nothing.
     if (w < min_w) return 1.0f;
     // Power-of-two render targets (square shadow/probe maps and rectangular LUTs such as XC3's 512x256 toon ramps
     // t158/t159) are never screen-aspect scene targets. Scaling 512x256 by a non-integer render_scale (e.g. 1.333x ->
@@ -891,7 +891,7 @@ float attachment_scale(const Texture& t) {
     if (readable_rt && texture_is_cpu_readable_rt(t)) return 1.0f;   // the game reads its texels: they stay the NVN size
     const float scene = render_scale_now(), out = output_scale_now();
     static const int out_min = static_cast<int>(nxrt::config_get_int("gfx", "output_min_width", 1920));
-    static const int min_w = static_cast<int>(nxrt::config_get_int("gfx", "render_scale_min_width", 330));
+    static const int min_w = static_cast<int>(nxrt::config_get_int("gfx", "render_scale_min_width", 0));
     const QualityScales& qs = quality_scales();
     const TextureBuilderInfo& b = t.b;
     const bool compressed = !t.fmt || t.fmt->compressed;
