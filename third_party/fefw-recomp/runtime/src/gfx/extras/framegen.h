@@ -12,7 +12,7 @@ namespace nxrt::extras {
 // [dlss] frame_gen (read once): 0 off; 1 (or dlss) DLSS-G, Streamline then also loads DLSS-G, Reflex and PCL; 2 DLSS-G loaded but kept
 // off (A/B test aid); 3 (or fsr3) FSR 3 frame generation (framegen_ffx.h)
 int framegen_mode();
-bool framegen_requested();   // mode != 0
+bool framegen_requested();   // a frame generation mode (1, 2, 3); not Frame Warp (4, framewarp.h)
 bool framegen_dlss();        // mode 1 or 2: Streamline is needed
 bool framegen_running();     // the chosen backend works (DLSS-G supported, or the FSR 3 swapchain made)
 

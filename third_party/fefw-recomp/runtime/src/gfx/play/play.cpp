@@ -424,6 +424,7 @@ Game3dSettings hydrate_game3d_from_config() {
         for (char& c : fg) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         if (fg == "3" || fg == "fsr3" || fg == "fsr") r.frame_gen = "fsr3";
         else if (fg == "1" || fg == "dlss" || fg == "dlssg" || fg == "on") r.frame_gen = "dlss";
+        else if (fg == "framewarp" || fg == "warp") r.frame_gen = "framewarp";
         else r.frame_gen = "0";
     }
 

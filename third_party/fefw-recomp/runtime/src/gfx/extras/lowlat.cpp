@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Low-latency modes (include/nxrt/lowlat.h): NVIDIA Reflex (VK_NV_low_latency2) and AMD Anti-Lag 2 (VK_AMD_anti_lag).
 #include "nxrt/lowlat.h"
+#include "extras/framewarp.h"
 #include "extras/temporal.h"
 
 #include <algorithm>
@@ -188,6 +189,10 @@ LowLatency::LowLatency(gfx::Device& dev) : impl_(new Impl) {
         if (s.cfg.mode != LatencyMode::Off)
             NXLOG_I(kTag, "DLSS-G owns Reflex: disabling the runtime latency backend");
         s.cfg.mode = LatencyMode::Off;
+    }
+    if (extras::framewarp_requested() && s.cfg.mode == LatencyMode::Off) {   // NVIDIA pairs Frame Warp with Reflex (The Finals)
+        NXLOG_I(kTag, "Frame Warp: Reflex on");
+        s.cfg.mode = LatencyMode::On;
     }
     const gfx::DeviceFeatures& f = dev.features();
     if (s.cfg.mode != LatencyMode::Off) {

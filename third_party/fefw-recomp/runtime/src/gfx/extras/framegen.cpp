@@ -2,6 +2,7 @@
 // Frame generation (framegen.h, notes/framegen.md): DLSS-G through Streamline, or FSR 3 (framegen_ffx.cpp).
 #include "extras/framegen.h"
 #include "extras/framegen_ffx.h"
+#include "extras/framewarp.h"
 #include "extras/temporal.h"
 
 #include <windows.h>
@@ -40,6 +41,7 @@ int fg_setting() {
         if (m == "1" || m == "dlss" || m == "dlssg" || m == "on") return 1;
         if (m == "2") return 2;
         if (m == "3" || m == "fsr3" || m == "fsr") return 3;
+        if (m == "framewarp" || m == "warp") return 4;   // NVIDIA Frame Warp instead of frame generation (framewarp.cpp)
         if (m != "0" && m != "off" && !m.empty()) NXLOG_W(kTag, "[dlss] frame_gen = %s is not known: off", m.c_str());
         return 0;
     }();
@@ -359,14 +361,15 @@ void report(State& s) {
 }  // namespace
 
 int framegen_mode() { return fg_setting(); }
-bool framegen_requested() { return fg_setting() != 0; }
+bool framegen_requested() { return fg_setting() != 0 && fg_setting() != 4; }
+bool framewarp_requested() { return fg_setting() == 4; }
 bool framegen_dlss() { return dlss_fg(); }
 bool framegen_running() { return fg_setting() == 3 ? ffx_fg_present_count() > 0 || st().fg : st().fg; }
 FramegenTelemetry framegen_telemetry() {
     const TelemetryAtomic& a = tel();
     FramegenTelemetry r;
     r.mode = fg_setting();
-    r.requested = r.mode != 0;
+    r.requested = framegen_requested();
     r.available = a.available.load(std::memory_order_relaxed);
     r.active = a.active.load(std::memory_order_relaxed);
     r.game_fps = a.game_fps.load(std::memory_order_relaxed);
