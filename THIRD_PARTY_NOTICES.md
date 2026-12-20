@@ -26,6 +26,7 @@ their path; components fetched at build time by CMake (`FetchContent`, see
 | Source Han Sans SC Regular (the HUD and overlay text face, shipped as `fonts\SourceHanSansSC-Regular.otf`) | `third_party/fefw-recomp/runtime/assets/fonts` | SIL OFL-1.1 (see `licenses/OFL-1.1.txt`); unmodified |
 | Kenney input prompts | `third_party/fefw-recomp/runtime/assets/prompts` | CC0 |
 | nxnative Opus HLE (ported into `opus301.cpp`) | `xc3/src/opus301.cpp` | **MIT** (see `LICENSE.nxnative.MIT`) |
+| jmars125/xc3-recomp ultrawide UI fit (`ui_fit`, `ui_rect`, `ui_shift`, ported into the ultrawide section) | `xc3/src/xc3_boot.cpp` | **MIT** (see `LICENSE.xc3-recomp.MIT`) |
 | miniz (zlib inflate) | `third_party/miniz` | MIT (see its `LICENSE`) |
 
 ## Shipped in the release package

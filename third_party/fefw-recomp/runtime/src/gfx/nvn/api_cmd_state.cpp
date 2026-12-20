@@ -19,6 +19,7 @@
 #include <atomic>
 #include <cstring>
 
+#include "nxrt/nvn_backend.h"
 #include "nvn_cmd.h"
 #include "nvn_gpu.h"
 #include "nvn_impl.h"
@@ -26,6 +27,20 @@
 namespace nxrt::nvn::be { extern std::atomic<bool> g_tex_prep_on; }
 
 namespace nxrt::nvn {
+
+// Record-time hooks (nvn_backend.h set_uw_ui_hooks): the XC3 NS2 ultrawide UI fit narrows flat 2D UI as it is recorded.
+TargetHook g_target_hook = nullptr;
+UboBindHook g_ubo_bind_hook = nullptr;
+RectHook g_rect_hook = nullptr;
+void set_uw_ui_hooks(TargetHook th, UboBindHook uh, RectHook rh) {
+    g_target_hook = th;
+    g_ubo_bind_hook = uh;
+    g_rect_hook = rh;
+}
+static std::atomic<uint32_t> g_guest_presents{0};
+uint32_t guest_present_count() { return g_guest_presents.load(std::memory_order_relaxed); }
+void note_guest_present() { g_guest_presents.fetch_add(1, std::memory_order_relaxed); }
+
 using namespace be;
 namespace {
 
@@ -70,6 +85,8 @@ void emit_f32(NVNcommandBuffer* c, Op op, float v) {
 // Buffer bindings: kind and stage, then `count` ranges (address, size) as blob.
 void emit_buffers(NVNcommandBuffer* c, uint32_t kind, uint32_t stage, int first, int count, const NVNbufferRange* ranges) {
     if (count <= 0 || !ranges) return;
+    if (kind == kBufUniform && g_ubo_bind_hook)
+        for (int i = 0; i < count; ++i) g_ubo_bind_hook(stage, first + i, ranges[i].address, ranges[i].size);
     const P_BindBuffers p{kind, stage, static_cast<uint32_t>(first), static_cast<uint32_t>(count)};
     const uint32_t bytes = static_cast<uint32_t>(count) * static_cast<uint32_t>(sizeof(NVNbufferRange));
     with_rec(c, [&](CmdList& l) { l.emit(Op::BindBuffers, p, ranges, bytes); });
@@ -208,7 +225,8 @@ void nvnCommandBufferSetSamplerPool(NVNcommandBuffer* c, const NVNsamplerPool* p
 
 // ---- viewports, scissors, depth ranges ----------------------------------------------------------------------------------------
 void nvnCommandBufferSetViewport(NVNcommandBuffer* c, int x, int y, int w, int h) {
-    const float r[4] = {static_cast<float>(x), static_cast<float>(y), static_cast<float>(w), static_cast<float>(h)};
+    float r[4] = {static_cast<float>(x), static_cast<float>(y), static_cast<float>(w), static_cast<float>(h)};
+    if (g_rect_hook) g_rect_hook(r, true);
     const P_Rects p{0, 1};
     with_rec(c, [&](CmdList& l) { l.emit(Op::SetViewports, p, r, static_cast<uint32_t>(sizeof r)); });
 }
@@ -216,12 +234,27 @@ void nvnCommandBufferSetViewports(NVNcommandBuffer* c, int first, int count, con
     if (count <= 0 || !rects) return;
     const P_Rects p{static_cast<uint32_t>(first), static_cast<uint32_t>(count)};
     const uint32_t bytes = static_cast<uint32_t>(count) * 16u;
+    if (g_rect_hook && count <= 16) {
+        float tmp[64];
+        std::memcpy(tmp, rects, bytes);
+        for (int i = 0; i < count; ++i) g_rect_hook(tmp + i * 4, true);
+        with_rec(c, [&](CmdList& l) { l.emit(Op::SetViewports, p, tmp, bytes); });
+        return;
+    }
     with_rec(c, [&](CmdList& l) { l.emit(Op::SetViewports, p, rects, bytes); });
 }
 void nvnCommandBufferSetViewportSwizzles(NVNcommandBuffer*, int, int, const NVNviewportSwizzle*) {}   // not recorded
 
 void nvnCommandBufferSetScissor(NVNcommandBuffer* c, int x, int y, int w, int h) {
-    const int32_t r[4] = {x, y, w, h};
+    int32_t r[4] = {x, y, w, h};
+    if (g_rect_hook) {
+        float f[4] = {static_cast<float>(x), static_cast<float>(y), static_cast<float>(w), static_cast<float>(h)};
+        g_rect_hook(f, false);
+        r[0] = static_cast<int32_t>(f[0]);
+        r[1] = static_cast<int32_t>(f[1]);
+        r[2] = static_cast<int32_t>(f[2]);
+        r[3] = static_cast<int32_t>(f[3]);
+    }
     const P_Rects p{0, 1};
     with_rec(c, [&](CmdList& l) { l.emit(Op::SetScissors, p, r, static_cast<uint32_t>(sizeof r)); });
 }
@@ -229,6 +262,20 @@ void nvnCommandBufferSetScissors(NVNcommandBuffer* c, int first, int count, cons
     if (count <= 0 || !rects) return;
     const P_Rects p{static_cast<uint32_t>(first), static_cast<uint32_t>(count)};
     const uint32_t bytes = static_cast<uint32_t>(count) * 16u;
+    if (g_rect_hook && count <= 16) {
+        int32_t tmp[64];
+        for (int i = 0; i < count; ++i) {
+            float f[4] = {static_cast<float>(rects[i * 4 + 0]), static_cast<float>(rects[i * 4 + 1]),
+                          static_cast<float>(rects[i * 4 + 2]), static_cast<float>(rects[i * 4 + 3])};
+            g_rect_hook(f, false);
+            tmp[i * 4 + 0] = static_cast<int32_t>(f[0]);
+            tmp[i * 4 + 1] = static_cast<int32_t>(f[1]);
+            tmp[i * 4 + 2] = static_cast<int32_t>(f[2]);
+            tmp[i * 4 + 3] = static_cast<int32_t>(f[3]);
+        }
+        with_rec(c, [&](CmdList& l) { l.emit(Op::SetScissors, p, tmp, bytes); });
+        return;
+    }
     with_rec(c, [&](CmdList& l) { l.emit(Op::SetScissors, p, rects, bytes); });
 }
 
@@ -325,6 +372,10 @@ void nvnCommandBufferSetRenderTargets(NVNcommandBuffer* c, int count, const NVNt
     }
     p.depth.tex = host_of<Texture>(depth);
     set_view(p.depth, depth_view);
+    if (g_target_hook) {
+        const Texture* c0 = (p.count > 0) ? p.color[0].tex : nullptr;
+        g_target_hook(c0 ? c0->b.width : 0, c0 ? c0->b.height : 0, c0 ? c0->is_display : false);
+    }
     with_rec(c, [&](CmdList& l) {
         for (uint32_t i = 0; i < p.count; ++i) l.hold(p.color[i].tex);
         l.hold(p.depth.tex);

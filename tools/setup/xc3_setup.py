@@ -404,7 +404,7 @@ def prepare_patched_exefs(r, repo, install):
     patch_mod = repo / "tools" / "mods" / "exefs_patch.py"
     patched_dir = install / "build" / "exefs-patched"
     applied_file = install / "build" / "m3_applied.json"
-    if not vanilla.is_dir() or not mods_dir.is_dir() or not patch_mod.is_file():
+    if not vanilla.is_dir() or not patch_mod.is_file():
         return vanilla
 
     import importlib.util
@@ -414,8 +414,24 @@ def prepare_patched_exefs(r, repo, install):
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
 
+    # The game's own patches (the ultrawide UI fit, issue #7): under every mod, and with or without a mods folder.
+    builtin = []
+    builtin_mod = repo / "tools" / "mods" / "xc3_builtin_patches.py"
+    main_nso = vanilla / "main"
+    bspec = importlib.util.spec_from_file_location("xc3_builtin_patches", builtin_mod) if builtin_mod.is_file() else None
+    if bspec is not None and bspec.loader is not None and main_nso.is_file():
+        bmod = importlib.util.module_from_spec(bspec)
+        bspec.loader.exec_module(bmod)
+        try:
+            image = mod.nso_image(main_nso.read_bytes())
+        except (OSError, ValueError):
+            image = None
+        builtin, note = bmod.builtin_patches(mod.read_nso_build_id(main_nso), image)
+        r.log("  m3: " + note)
+
     ini_path = install / "nxrt.ini"
-    state = mod.apply_exefs_patches(vanilla, patched_dir, mods_dir, ini_path=ini_path if ini_path.is_file() else None, dry_run=r.dry)
+    state = mod.apply_exefs_patches(vanilla, patched_dir, mods_dir, ini_path=ini_path if ini_path.is_file() else None, dry_run=r.dry,
+                                    builtin=builtin)
     prev = {}
     if applied_file.is_file():
         try:

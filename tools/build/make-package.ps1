@@ -245,7 +245,9 @@ New-Item -ItemType Directory -Force (Join-Path $Out 'tools\analysis') | Out-Null
 Copy-Item (Join-Path $root 'tools\analysis\nup_extract.py') (Join-Path $Out 'tools\analysis') -Force
 New-Item -ItemType Directory -Force (Join-Path $Out 'tools\mods') | Out-Null
 Copy-Item (Join-Path $root 'tools\mods\exefs_patch.py') (Join-Path $Out 'tools\mods') -Force
-Say 'engine        xc3_setup.py + the shader chain + nup_extract.py + exefs_patch.py'
+# The game's own code patches (the ultrawide UI fit): the setup applies them to main beside the mods.
+Copy-Item (Join-Path $root 'tools\mods\xc3_builtin_patches.py') (Join-Path $Out 'tools\mods') -Force
+Say 'engine        xc3_setup.py + the shader chain + nup_extract.py + exefs_patch.py + xc3_builtin_patches.py'
 New-Item -ItemType Directory -Force (Join-Path $Out 'xc3\sites') | Out-Null
 Copy-Item (Join-Path $root 'xc3\sites\*.txt') (Join-Path $Out 'xc3\sites') -Force
 New-Item -ItemType Directory -Force (Join-Path $Out 'xc3\src') | Out-Null
@@ -276,7 +278,7 @@ if ($cxxfilt) {
 # --- 5. licences -------------------------------------------------------------------------------------------------
 $lic = Join-Path $Out 'licenses'
 New-Item -ItemType Directory -Force $lic | Out-Null
-foreach ($f in @('LICENSE', 'THIRD_PARTY_NOTICES.md', 'licenses\OFL-1.1.txt')) {
+foreach ($f in @('LICENSE', 'THIRD_PARTY_NOTICES.md', 'licenses\OFL-1.1.txt', 'LICENSE.xc3-recomp.MIT')) {
     $src = Join-Path $root $f
     if (Test-Path $src) { Copy-Item $src $lic -Force }
 }

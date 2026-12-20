@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1710,9 +1711,9 @@ static Xc3RenderIntent resolve_xc3_render_intent() {
             if (asp > 1.85 || asp < 1.72) {
                 double tw = static_cast<double>(g_boot_win_w);
                 double th = static_cast<double>(g_boot_win_h);
-                if (tw > 3840.0) { th *= 3840.0 / tw; tw = 3840.0; }
+                if (tw > 7680.0) { th *= 7680.0 / tw; tw = 7680.0; }
                 if (th > 2160.0) { tw *= 2160.0 / th; th = 2160.0; }
-                int32_t uw_w = std::clamp<int32_t>((static_cast<int32_t>(std::llround(tw)) + 8) & ~15, 640, 3840);
+                int32_t uw_w = std::clamp<int32_t>((static_cast<int32_t>(std::llround(tw)) + 8) & ~15, 640, 7680);
                 int32_t uw_h = std::clamp<int32_t>((static_cast<int32_t>(std::llround(th)) + 4) & ~7, 360, 2160);
                 r.ultrawide = true;
                 r.uw_base_w = uw_w;
@@ -1869,6 +1870,406 @@ static bool obj_is_main_view(uint64_t main_base, uint64_t obj) {
         if (slot0 && obj != slot0) return false;
     }
     return true;
+}
+
+// ---- ultrawide UI fit (XC3 NS2 3.0.0) ----------------------------------------------------------------------------------------
+// The record-time approach of jmars125/xc3-recomp (MIT, runtime/nvn_api_cmd.c: ui_note_target, ui_note_cam, ui_fit, ui_rect,
+// ui_node, ui_shift), moved to this game's 3.0.0 main. Issue #7 has the addresses and how they were found.
+//
+// On a window wider than 16:9 the game's resolution table is widened (ns2_patch_resolution_table), so the 3D scene widens Hor+,
+// while the 2D UI layouts still draw onto a 16:9 clip space. Shrinking the Vulkan viewport in nvn_replay instead double-squishes
+// the 3D-tilted menus, cuts off clipping panes and gauges, leaves bright strips beside full-screen dims and races on UBO address
+// reuse. So each flat 2D UI element's clip-space transform (UBO 0: f[0], f[1], f[3]) and each clipping pane's viewport/scissor is
+// narrowed as it is recorded, on the guest thread:
+// - 3D-tilted menus (UBO 1 perspective camera, p[12..14] != 0) already use the real frame aspect and are left alone.
+// - Full-canvas fades, dims and vignettes keep the full width.
+// - Offscreen UI targets and draws inside an already narrowed clipping viewport are left alone.
+// - Layouts that sit clearly on one side of the 16:9 canvas move to that screen edge ([xc3] uw_ui_edges, default on).
+// The world-to-screen projections that place markers, name plates and talk bubbles are spread by 1/k to match: the built-in code
+// patches of tools/mods/xc3_builtin_patches.py (applied by Set up) read 1/k from the patch page below.
+#define UW_BIND_RET   0xfb80a0ull   // x30 in nvnCommandBufferBindUniformBuffer(s) from the UI wrapper (main+0xfb7fe0)
+#define UW_BIND_LR    0x1175ae8ull  // wrapper's caller return address saved in its frame
+#define UW_CLIP_LR    0x1175474ull  // clipping pane viewport/scissor setter's return address (bl 0xfbbaa0)
+#define UW_ROOT_LR    0x1171130ull  // layout draw loop return address (main+0x1171100; list entry saved at fp+0x58)
+#define UW_LAYOUT_POS 0x3a0ull      // layout root transform x,y from list entry (layout = entry - 0x20; pos at layout+0x3c0)
+#define UW_FULL_WIDTH 1.9f
+#define UW_EDGE_SIDE  0.33f
+#define UW_EDGE_REACH 0.85f
+#define UW_EDGE_STAY  0.25f
+#define UW_EDGE_BAND  0.2f
+#define UW_NODE_STALE 30
+#define UW_NODE_SETTLED 60
+#define UW_SIDE_HOLD  60
+#define UW_NODE_CENTRES 64
+#define UW_NODE_MOVE  0.004f
+#define UW_MOVE_HOLD  120
+
+static unsigned g_uw_w = 0, g_uw_h = 0;
+static float g_uw_k = 1.0f;
+static bool g_uw_edges = true;
+static int g_uw_trace = 0;
+
+static thread_local int t_ui_on_output = 0;
+static thread_local int t_ui_in_rect = 0;
+static thread_local uint64_t t_ui_cam = 0;
+static thread_local uint32_t t_ui_frame = 0;
+
+static bool uw_stack_ok(uint64_t sp, uint64_t a, uint64_t len) {
+    static thread_local uint64_t lo = 0, hi = 0;
+    if (sp < lo || sp >= hi) {
+        MEMORY_BASIC_INFORMATION mi{};
+        if (!VirtualQuery(reinterpret_cast<void *>(sp), &mi, sizeof mi) || mi.State != MEM_COMMIT) { lo = hi = 0; return false; }
+        lo = reinterpret_cast<uint64_t>(mi.BaseAddress);
+        hi = lo + mi.RegionSize;
+    }
+    return a >= sp && a >= lo && a + len <= hi;
+}
+
+static bool uw_mem_ok(uint64_t a, uint64_t len) {
+    MEMORY_BASIC_INFORMATION mi{};
+    if (!VirtualQuery(reinterpret_cast<void *>(a), &mi, sizeof mi) || mi.State != MEM_COMMIT) return false;
+    return a + len <= reinterpret_cast<uint64_t>(mi.BaseAddress) + mi.RegionSize;
+}
+
+static uint64_t uw_frame_lr(uint64_t sp, uint64_t fp) {
+    if (!fp || (fp & 7) || !uw_stack_ok(sp, fp, 16)) return 0;
+    return *reinterpret_cast<const uint64_t *>(fp + 8);
+}
+
+static uint64_t uw_node(const ::Ctx *c) {
+    const uint64_t sp = c->x[31], root_lr = g_main_base + UW_ROOT_LR;
+    uint64_t fp = c->x[29];
+    for (int d = 0; d < 32 && fp; ++d) {
+        if ((fp & 7) || !uw_stack_ok(sp, fp, 0x60)) return 0;
+        const uint64_t *f = reinterpret_cast<const uint64_t *>(fp);
+        if (f[1] == root_lr) return f[11];   // caller's x19 (layout list entry) saved at fp + 0x58
+        if (f[0] <= fp) return 0;
+        fp = f[0];
+    }
+    return 0;
+}
+
+static float uw_median(const float *v, int n) {
+    float s[UW_NODE_CENTRES];
+    for (int i = 0; i < n; ++i) {
+        int j = i;
+        for (; j > 0 && s[j - 1] > v[i]; --j) s[j] = s[j - 1];
+        s[j] = v[i];
+    }
+    return (n & 1) ? s[n / 2] : (s[n / 2 - 1] + s[n / 2]) * 0.5f;
+}
+
+static int uw_spans(float lw, float rw) { return lw >= UW_EDGE_BAND && rw >= UW_EDGE_BAND; }
+
+static int uw_side_for(int side, float mid, float lo, float hi, int moving) {
+    int want = side && mid * side > UW_EDGE_STAY ? side : mid < -UW_EDGE_SIDE ? -1 : mid > UW_EDGE_SIDE ? 1 : 0;
+    if ((want < 0 && lo > -UW_EDGE_REACH) || (want > 0 && hi < UW_EDGE_REACH)) return 0;
+    if (want && want != side && moving) return 0;
+    return want;
+}
+
+static float uw_shift(uint64_t node, float lo, float hi, float k) {
+    static thread_local struct {
+        uint64_t node;
+        uint32_t frame, centred, moved;
+        float c[UW_NODE_CENTRES], lw, rw, lo, hi;
+        float plo, phi, pmid;
+        int n, pn, have, side, hold, posok;
+    } seen[64];
+    static thread_local unsigned next;
+    if (!g_uw_edges || !node) return 0.0f;
+    const uint32_t frame = t_ui_frame;
+    int i = 0;
+    while (i < 64 && seen[i].node != node) ++i;
+    if (i == 64) {
+        i = next++ % 64;
+        std::memset(&seen[i], 0, sizeof seen[i]);
+        seen[i].node = node;
+        seen[i].frame = seen[i].centred = frame;
+        seen[i].lo = seen[i].plo = 1.0f;
+        seen[i].hi = seen[i].phi = -1.0f;
+        seen[i].moved = frame - UW_MOVE_HOLD;
+        seen[i].posok = uw_mem_ok(node + UW_LAYOUT_POS, 8) ? 1 : 0;
+        if (g_uw_trace) {
+            const float *pos = seen[i].posok ? reinterpret_cast<const float *>(node + UW_LAYOUT_POS) : nullptr;
+            NXLOG_I("xc3", "uw: new layout %llx pos %s (%.2f, %.2f) first %.3f..%.3f",
+                    static_cast<unsigned long long>(node), pos ? "ok" : "bad",
+                    pos ? pos[0] : 0.0f, pos ? pos[1] : 0.0f, lo, hi);
+        }
+    }
+    if (seen[i].posok) {   // layout placed as a whole at a world/root position: stays where placed
+        const float *pos = reinterpret_cast<const float *>(node + UW_LAYOUT_POS);
+        if (std::isfinite(pos[0]) && std::isfinite(pos[1]) && (pos[0] != 0.0f || pos[1] != 0.0f)) return 0.0f;
+    }
+    if (seen[i].frame != frame) {
+        const int old_side = seen[i].side;
+        const int stale = (frame - seen[i].frame) > UW_NODE_STALE;
+        seen[i].have = (!stale && seen[i].n > 0) ? 1 : 0;
+        if (stale) seen[i].side = seen[i].hold = 0, seen[i].centred = frame, seen[i].pn = 0;
+        if (seen[i].have) {
+            const float mid = uw_median(seen[i].c, seen[i].n);
+            if (seen[i].pn == seen[i].n && std::fabs(mid - seen[i].pmid) > UW_NODE_MOVE) seen[i].moved = frame;
+            const float rlo = seen[i].pn ? (std::max)(seen[i].lo, seen[i].plo) : seen[i].lo;
+            const float rhi = seen[i].pn ? (std::min)(seen[i].hi, seen[i].phi) : seen[i].hi;
+            const int want = uw_spans(seen[i].lw, seen[i].rw) ? 0
+                           : uw_side_for(seen[i].side, mid, rlo, rhi, (frame - seen[i].moved) < UW_MOVE_HOLD);
+            if (want == seen[i].side) seen[i].hold = 0;
+            else if (seen[i].side || (frame - seen[i].centred) < UW_NODE_SETTLED || ++seen[i].hold >= UW_SIDE_HOLD)
+                seen[i].side = want, seen[i].hold = 0;
+            if (seen[i].side) seen[i].centred = frame;
+            seen[i].pmid = mid;
+            seen[i].pn = seen[i].n;
+            seen[i].plo = seen[i].lo;
+            seen[i].phi = seen[i].hi;
+            if (g_uw_trace && seen[i].side != old_side) {
+                NXLOG_I("xc3", "uw: layout %llx -> side %d (mid %.3f, ends %.3f..%.3f, lw %.2f rw %.2f, n %d)",
+                        static_cast<unsigned long long>(node), seen[i].side, mid, rlo, rhi,
+                        seen[i].lw, seen[i].rw, seen[i].n);
+            }
+        }
+        seen[i].frame = frame;
+        seen[i].n = 0;
+        seen[i].lw = seen[i].rw = 0.0f;
+        seen[i].lo = 1.0f;
+        seen[i].hi = -1.0f;
+    }
+    const float centre = (lo + hi) * 0.5f;
+    if (seen[i].n < UW_NODE_CENTRES) seen[i].c[seen[i].n++] = centre;
+    if (centre < -UW_EDGE_SIDE && hi - lo > seen[i].lw) seen[i].lw = hi - lo;
+    if (centre > UW_EDGE_SIDE && hi - lo > seen[i].rw) seen[i].rw = hi - lo;
+    if (lo < seen[i].lo) seen[i].lo = lo;
+    if (hi > seen[i].hi) seen[i].hi = hi;
+    if (!seen[i].have) {
+        const int old_side = seen[i].side;
+        seen[i].side = uw_spans(seen[i].lw, seen[i].rw) ? 0
+                     : uw_side_for(seen[i].side, uw_median(seen[i].c, seen[i].n), seen[i].lo, seen[i].hi, 0);
+        if (g_uw_trace && seen[i].side != old_side) {
+            NXLOG_I("xc3", "uw: layout %llx -> side %d first sight (n %d, ends %.3f..%.3f)",
+                    static_cast<unsigned long long>(node), seen[i].side, seen[i].n, seen[i].lo, seen[i].hi);
+        }
+    }
+    return seen[i].side < 0 ? (k - 1.0f) : seen[i].side > 0 ? (1.0f - k) : 0.0f;
+}
+
+static void uw_note_target(int w, int h, bool is_display) {
+    (void)is_display;
+    const int on = (w == static_cast<int>(g_uw_w) && h == static_cast<int>(g_uw_h)) ? 1 : 0;
+    if (on) t_ui_frame = nxrt::nvn::guest_present_count();
+    t_ui_on_output = on;
+    t_ui_in_rect = 0;
+    t_ui_cam = 0;
+}
+
+static void uw_ubo_bind(uint32_t stage, int index, uint64_t addr, uint64_t size) {
+    if (g_uw_k >= 1.0f || !t_ui_on_output || stage != 0 || !addr) return;
+    ::Ctx *c = nxrt::kernel::current_ctx();
+    if (!c || c->x[30] != g_main_base + UW_BIND_RET) return;
+    if (index == 1) {
+        t_ui_cam = (size >= 0x40) ? addr : 0;
+        return;
+    }
+    if (index != 0 || t_ui_in_rect || size < 0x80 || size > 0x400) return;
+    if (uw_frame_lr(c->x[31], c->x[29]) != g_main_base + UW_BIND_LR) return;
+    if (t_ui_cam) {   // perspective camera (3D-tilted X menu, etc.): game already projected for real aspect
+        const float *p = reinterpret_cast<const float *>(t_ui_cam);
+        if (p[12] != 0.0f || p[13] != 0.0f || p[14] != 0.0f) return;
+    }
+    float *f = reinterpret_cast<float *>(addr);
+    if (f[2] != 0.0f || f[6] != 0.0f || f[8] != 0.0f || f[9] != 0.0f || f[10] != 0.0f || f[11] != 0.0f) return;
+    static thread_local struct { uint64_t addr; float x, t; } done[256];
+    const unsigned slot = static_cast<unsigned>(addr >> 4) & 255u;
+    if (done[slot].addr == addr && done[slot].x == f[0] && done[slot].t == f[3]) return;
+    const float a = f[3], b = f[3] + f[0];
+    float lo = a < b ? a : b, hi = a < b ? b : a;
+    // Full-canvas fades, dim layers, and vignettes keep full width; canvas-unit shapes (minimap ring/compass, and
+    // non-uniformly scaled canvas-unit meshes such as the Objective backdrop with |f[0]| > 2.05) narrow by origin.
+    if (std::fabs(f[0]) >= UW_FULL_WIDTH || (hi - lo >= 1.0f && (lo <= -0.99f || hi >= 0.99f))) {
+        if (f[1] == 0.0f && f[4] == 0.0f && f[0] > 0.0f && f[5] < 0.0f &&
+            std::fabs(f[3] + 1.0f) < 0.001f && std::fabs(f[7] - 1.0f) < 0.001f) return;
+        const float rx = std::hypot(f[0], f[1]), ry = std::hypot(f[4], f[5]);
+        const bool is_canvas_mesh = (rx > 0.0f && std::fabs(ry / rx - 16.0f / 9.0f) <= 0.02f) ||
+                                    (std::fabs(f[0]) > 2.05f && (lo > -0.99f || hi < 0.99f));
+        if (!is_canvas_mesh) return;
+        lo = hi = f[3];
+    }
+    const float k = g_uw_k;
+    const float shift = uw_shift(uw_node(c), lo, hi, k);
+    f[0] *= k;
+    f[1] *= k;
+    f[3] = f[3] * k + shift;
+    done[slot].addr = addr;
+    done[slot].x = f[0];
+    done[slot].t = f[3];
+}
+
+static void uw_rect(float r[4], bool viewport) {
+    if (g_uw_k >= 1.0f || !t_ui_on_output) return;
+    if (r[0] <= 0.0f && r[2] >= static_cast<float>(g_uw_w)) {
+        if (viewport) t_ui_in_rect = 0;
+        return;
+    }
+    ::Ctx *c = nxrt::kernel::current_ctx();
+    if (!c || uw_frame_lr(c->x[31], c->x[29]) != g_main_base + UW_CLIP_LR) return;
+    const float k = g_uw_k;
+    const float mid = static_cast<float>(g_uw_w) * 0.5f;
+    const float lo = r[0] / mid - 1.0f, hi = (r[0] + r[2]) / mid - 1.0f;
+    const float x = mid + (r[0] - mid) * k + uw_shift(uw_node(c), lo, hi, k) * mid;
+    const float w = r[2] * k;
+    r[0] = std::floor(x + 0.5f);
+    r[2] = std::floor(x + w + 0.5f) - r[0];
+    if (viewport) t_ui_in_rect = 1;
+}
+
+// ---- 3.0.0 patch page and built-in code patches ------------------------------------------------------------------------------
+// A writable page at main_base + 0x07f00000: 127 MiB past main (which ends near 0x2300000 with its .bss), far below kRemoteBase, so main's .text
+// reaches it with adrp (+-4 GiB) and a direct bl (+-128 MiB). The built-in code patches of tools/mods/xc3_builtin_patches.py read
+// it, and their calls to kNs2UiFitHookOff (outside .text) lift to call_indirect and land in a host function through
+// nxrt::fn_register. The offsets here and in that file have to agree.
+static constexpr uint64_t kNs2PatchPageOff  = 0x07f00000ull;
+static constexpr uint64_t kNs2UiFitHookOff  = kNs2PatchPageOff + 0xf30ull;   // the three marker projections (bl from main)
+static constexpr uint64_t kNs2UiFitSite0    = 0x649274ull;                   // the first of them: `fsub s9, s8, s0` before
+static constexpr uint64_t kNs2ResTableOff   = 0x14eab3cull;                  // 7 (w, h) u32 pairs in .rodata
+
+struct alignas(64) Ns2PatchPage {
+    uint8_t            reserved[0x68];   // +0x00..0x67: free for other 3.0.0 hooks
+    std::atomic<float> ui_inv_fit;       // +0x68: 1 / k (1.0 at 16:9, 1.34375 at 3440x1440); read by main+0x1467970
+};
+static_assert(offsetof(Ns2PatchPage, ui_inv_fit) == 0x68);
+static_assert(sizeof(std::atomic<float>) == 4);
+
+static Ns2PatchPage* g_ns2_page = nullptr;
+
+// `bl` from `pc` to `target`, as the built-in patch writes it.
+static constexpr uint32_t ns2_enc_bl(uint64_t pc, uint64_t target) {
+    return 0x94000000u | (static_cast<uint32_t>(static_cast<int64_t>(target - pc) / 4) & 0x03ffffffu);
+}
+
+// Set up applies tools/mods/xc3_builtin_patches.py to main before the lift; an older setup (or another build of the game) did
+// not, and then none of this may arm: the patched projections read the page, and a widened table without the canvas fix shrinks
+// the whole UI.
+static bool ns2_builtin_patches_present(uint64_t main_base) {
+    const uint64_t a = main_base + kNs2UiFitSite0;
+    if (!nxrt::mem::is_mapped(a, 4)) return false;
+    uint32_t w = 0;
+    std::memcpy(&w, reinterpret_cast<const void*>(a), 4);
+    return w == ns2_enc_bl(kNs2UiFitSite0, kNs2UiFitHookOff);
+}
+
+// Replaces `fsub s9, s8, s0` at main+0x649274, +0x7be244 and +0x8c2544 (the screen x of a quest marker, enemy label or name
+// plate, right before the layout getter main+0x1146700): s9 = s8 - s0 / k, the same fused multiply the in-place patch at
+// main+0x146798c does. At 16:9, 1 / k = 1 and the result is the game's.
+static void ns2_uifit_hook(::Ctx* c) {
+    const float inv = g_ns2_page ? g_ns2_page->ui_inv_fit.load(std::memory_order_relaxed) : 1.0f;
+    const float r = std::fmaf(-c->v[0].f[0], inv, c->v[8].f[0]);
+    c->v[9] = V128{};
+    c->v[9].f[0] = r;
+}
+
+// Widens pairs 1..6 of the resolution table to the frame (pair 1, the full-size tier) and its steps down, each a multiple of 4
+// so the game's quarter-resolution TSSAO gather never lands between depth texels (black splotches on the ground). Pair 0 stays.
+// Refuses anything but the vanilla 3.0.0 table.
+static bool ns2_patch_resolution_table(uint64_t main_base, unsigned w, unsigned h) {
+    static constexpr uint32_t kVanilla[14] = {2560, 1440, 3840, 2160, 3072, 1728, 2560, 1440, 1920, 1080, 1536, 864, 1280, 720};
+    auto r4 = [](double v) -> uint32_t {
+        const uint32_t u = static_cast<uint32_t>(v + 2.0) & ~3u;
+        return u < 4u ? 4u : u;
+    };
+    const uint64_t table_addr = main_base + kNs2ResTableOff;
+    if (!nxrt::mem::is_mapped(table_addr, sizeof kVanilla)) return false;
+    if (std::memcmp(reinterpret_cast<const void*>(table_addr), kVanilla, sizeof kVanilla) != 0) {
+        NXLOG_W("xc3", "ultrawide: the resolution table at main+0x%llx is not 3.0.0's; left alone",
+                static_cast<unsigned long long>(kNs2ResTableOff));
+        return false;
+    }
+    const uint32_t want[14] = {
+        2560, 1440,
+        w, h,
+        r4(w * 0.8),       r4(h * 0.8),
+        r4(w * 2.0 / 3.0), r4(h * 2.0 / 3.0),
+        r4(w * 0.5),       r4(h * 0.5),
+        r4(w * 0.4),       r4(h * 0.4),
+        r4(w / 3.0),       r4(h / 3.0),
+    };
+    if (!nxrt::mem::protect(table_addr, sizeof want, nxrt::mem::Prot::RW)) {
+        NXLOG_W("xc3", "ultrawide: cannot make the resolution table writable");
+        return false;
+    }
+    std::memcpy(reinterpret_cast<void*>(table_addr), want, sizeof want);
+    nxrt::mem::protect(table_addr, sizeof want, nxrt::mem::Prot::R);
+    NXLOG_I("xc3", "ultrawide: resolution table widened to %ux%u (steps down to %ux%u)", w, h, want[12], want[13]);
+    return true;
+}
+
+// The frame the UI fits: [xc3] uw_frame when set, else [am] resolution when it is wider than 16:9 (the F1 output resolution),
+// else the window the game started in. Capped at 7680 wide and 2160 high (keeping the aspect) and rounded to multiples of 4, the
+// size the widened table hands the game, which is what uw_note_target compares render targets against.
+static bool ns2_uw_frame(unsigned* out_w, unsigned* out_h, const char** src) {
+    const std::string mode = nxrt::config_get_str("xc3", "ultrawide", "auto");
+    if (mode == "off" || mode == "0" || mode == "false" || mode == "OFF" || mode == "FALSE") return false;
+    auto parse = [](const std::string& s, double* w, double* h) {
+        unsigned a = 0, b = 0;
+        if (s.empty() || std::sscanf(s.c_str(), "%u%*[xX]%u", &a, &b) != 2 || a < 640 || b < 360) return false;
+        *w = a;
+        *h = b;
+        return true;
+    };
+    double w = 0, h = 0;
+    if (parse(nxrt::config_get_str("xc3", "uw_frame", ""), &w, &h)) {
+        *src = "[xc3] uw_frame";
+    } else if (parse(nxrt::config_get_str("am", "resolution", ""), &w, &h) && w / h > 1.80) {
+        *src = "[am] resolution";
+    } else if (g_boot_win_w >= 640 && g_boot_win_h >= 360) {
+        w = g_boot_win_w;
+        h = g_boot_win_h;
+        *src = "window";
+    } else {
+        return false;
+    }
+    if (w > 7680.0) { h *= 7680.0 / w; w = 7680.0; }
+    if (h > 2160.0) { w *= 2160.0 / h; h = 2160.0; }
+    *out_w = static_cast<unsigned>(w + 2.0) & ~3u;
+    *out_h = static_cast<unsigned>(h + 2.0) & ~3u;
+    return true;
+}
+
+static void arm_xc3_ns2_ultrawide(uint64_t main_base) {
+    if (!ns2_builtin_patches_present(main_base)) {
+        NXLOG_I("xc3", "ultrawide: main has no built-in patches (Set up applies them to 3.0.0); UI fit off");
+        return;
+    }
+    const uint64_t page_addr = main_base + kNs2PatchPageOff;
+    if (!nxrt::mem::reserve_fixed(page_addr, 0x10000, "xc3_ns2_patch") || !nxrt::mem::commit(page_addr, 0x1000, nxrt::mem::Prot::RW)) {
+        // The patched projection at main+0x146798c reads this page: without it the game cannot run.
+        die("ultrawide: cannot map the patch page at 0x%llx", static_cast<unsigned long long>(page_addr));
+    }
+    g_ns2_page = reinterpret_cast<Ns2PatchPage*>(page_addr);
+    std::memset(static_cast<void*>(g_ns2_page), 0, sizeof(Ns2PatchPage));
+    g_ns2_page->ui_inv_fit.store(1.0f, std::memory_order_relaxed);
+    nxrt::fn_register(main_base + kNs2UiFitHookOff, ns2_uifit_hook);
+
+    unsigned w = 0, h = 0;
+    const char* src = "";
+    if (!ns2_uw_frame(&w, &h, &src)) {
+        NXLOG_I("xc3", "ultrawide: off ([xc3] ultrawide = %s)", nxrt::config_get_str("xc3", "ultrawide", "auto").c_str());
+        return;
+    }
+    const float k = (16.0f / 9.0f) * static_cast<float>(h) / static_cast<float>(w);
+    if (k >= 0.99f) {
+        NXLOG_I("xc3", "ultrawide: %ux%u (%s) is not wider than 16:9; UI fit off", w, h, src);
+        return;
+    }
+    if (!ns2_patch_resolution_table(main_base, w, h)) return;
+    nxrt::gfx::tuning().uw_base_w.store(static_cast<int>(w), std::memory_order_relaxed);
+    nxrt::gfx::tuning().uw_base_h.store(static_cast<int>(h), std::memory_order_relaxed);
+    g_uw_w = w;
+    g_uw_h = h;
+    g_uw_k = k;
+    g_uw_edges = nxrt::config_get_bool("xc3", "uw_ui_edges", true);
+    g_uw_trace = std::getenv("XC3_UW_TRACE") != nullptr ? 1 : 0;
+    g_ns2_page->ui_inv_fit.store(1.0f / k, std::memory_order_relaxed);
+    nxrt::nvn::set_uw_ui_hooks(uw_note_target, uw_ubo_bind, uw_rect);
+    NXLOG_I("xc3", "ultrawide: UI fit armed for %ux%u from the %s (k %.4f, 1/k %.4f, HUD to the edges %s)", w, h, src, k, 1.0f / k,
+            g_uw_edges ? "on" : "off");
 }
 
 // ---- native resolution override (3.0.1) -------------------------------------------------------------------------------------
@@ -3649,7 +4050,7 @@ int main(int argc, char **argv) {
         nxrt::FrameLimiter *frame_limiter = nxrt::play::limiter();
         g_frame_limiter = frame_limiter;
         const Xc3RenderIntent ri = resolve_xc3_render_intent();
-        if (ri.mode > 0 && !nxrt::config_has("gfx", "render_scale") && !nxrt::config_has("gfx", "output_scale")) {
+        if (ri.mode > 0 && xc3_main_sites_enabled() && !nxrt::config_has("gfx", "render_scale") && !nxrt::config_has("gfx", "output_scale")) {
             nxrt::gfx::tuning().game_handles_render_quality.store(true, std::memory_order_relaxed);
         }
         nxrt::nvn::BackendDesc bd;
@@ -3872,6 +4273,9 @@ int main(int argc, char **argv) {
     g_main_base = main_base;
     g_sdk_base = module_base("sdk");
     g_rtld_base = module_base("rtld");
+
+    // XC3 NS2 3.0.0 ultrawide: the patch page the built-in code patches read, the widened resolution table and the UI fit.
+    arm_xc3_ns2_ultrawide(main_base);
 
     // Model-spawn probe (XC3_MODEL_PROBE=1): "did the engine ever create this model?", logged with its arguments. Works
     // without a re-lift: both site addresses are already in build\sites-main.txt (HANDOVER 19.9, step P3).

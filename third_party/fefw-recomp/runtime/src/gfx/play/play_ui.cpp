@@ -120,17 +120,17 @@ constexpr const char* kWindowModeEn[kWindowModeCount] = {"Windowed", "Borderless
 
 constexpr int kSizePresets[][2] = {
     {0, 0},       {1280, 720},  {1600, 900},  {1920, 1080}, {2560, 1440}, {3840, 2160},
-    {1920, 1200}, {2560, 1600}, {2560, 1080}, {3440, 1440}, {3840, 1600},
+    {1920, 1200}, {2560, 1600}, {2560, 1080}, {3440, 1440}, {3840, 1600}, {5120, 1440},
 };
 constexpr const char* kSizeLabelsZh[] = {
     "自动 (显示器 / 上限 1440p)", "1280 x 720 (16:9)",  "1600 x 900 (16:9)",  "1920 x 1080 (16:9)",
     "2560 x 1440 (16:9)",         "3840 x 2160 (16:9)",  "1920 x 1200 (16:10)", "2560 x 1600 (16:10)",
-    "2560 x 1080 (21:9)",         "3440 x 1440 (21:9)",  "3840 x 1600 (24:10)",
+    "2560 x 1080 (21:9)",         "3440 x 1440 (21:9)",  "3840 x 1600 (24:10)", "5120 x 1440 (32:9)",
 };
 constexpr const char* kSizeLabelsEn[] = {
     "Auto (Display / max 1440p)", "1280 x 720 (16:9)",  "1600 x 900 (16:9)",  "1920 x 1080 (16:9)",
     "2560 x 1440 (16:9)",         "3840 x 2160 (16:9)",  "1920 x 1200 (16:10)", "2560 x 1600 (16:10)",
-    "2560 x 1080 (21:9)",         "3440 x 1440 (21:9)",  "3840 x 1600 (24:10)",
+    "2560 x 1080 (21:9)",         "3440 x 1440 (21:9)",  "3840 x 1600 (24:10)", "5120 x 1440 (32:9)",
 };
 constexpr int kSizePresetCount = static_cast<int>(sizeof kSizePresets / sizeof kSizePresets[0]);
 
@@ -1006,12 +1006,12 @@ void tab_display(const LiveStatus& live, Page& p, float bottom_h) {
     }
 
     {
-        static constexpr const char* kUwZh[] = {"自动 (超宽 / 16:10 自适应)", "关闭 (锁定 16:9)"};
-        static constexpr const char* kUwEn[] = {"Auto (Ultrawide / 16:10 adaptive)", "Off (Lock 16:9)"};
+        static constexpr const char* kUwZh[] = {"自动 (适配超宽屏)", "关闭 (锁定 16:9)"};
+        static constexpr const char* kUwEn[] = {"Auto (fit ultrawide)", "Off (Lock 16:9)"};
         int uwi = (p.edit.game3d.ultrawide == "off") ? 1 : 0;
         if (card_choice("uw_mode", "超宽屏 / 非 16:9 自适应", "Ultrawide / non-16:9 adaptive",
-                        "当屏幕或窗口宽于/窄于 16:9（如 21:9、32:9 或 16:10）时，3D 场景按实际视野比例铺满，2D 界面、HUD、菜单与 CG 影片保持居中 16:9 并在两侧或上下留黑边。关闭则始终按 16:9 渲染。重启后生效。",
-                        "When the display or window is wider or taller than 16:9 (e.g. 21:9, 32:9 or 16:10), 3D scenes fill the active aspect ratio while 2D UI, HUD, menus and CG movies stay centered at 16:9 with black bars. Off forces 16:9. Takes effect after a restart.",
+                        "当屏幕或窗口宽于 16:9（如 21:9 或 32:9）时，3D 场景铺满整个宽度，界面、菜单与标记随之适配，HUD 元素贴靠屏幕两侧。窄于 16:9（如 16:10）时保持 16:9 并留黑边。关闭则始终按 16:9 渲染。重启后生效。",
+                        "When the display or window is wider than 16:9 (e.g. 21:9 or 32:9), 3D scenes fill the width, the UI, menus and markers fit it and HUD elements move to the screen edges. Narrower shapes (e.g. 16:10) keep 16:9 with bars. Off forces 16:9. Takes effect after a restart.",
                         &uwi, kUwZh, kUwEn, 2, true)) {
             p.edit.game3d.ultrawide = (uwi == 1) ? "off" : "auto";
             mark(p);

@@ -28,6 +28,8 @@ struct Tuning {
     std::atomic<bool> game_handles_render_quality{false};   // true when the game module implements [upscale] render_quality in-engine; NVN stays 1.0x
 std::atomic<uint64_t> engine_3d_pc_lo{0}, engine_3d_pc_hi{0};   // guest code range whose texture creations are the game's own 3D targets (see engine_scene_scaled)
 std::atomic<bool> engine_scene_scaled{false};   // true when the game module has scaled the game's own 3D ladder: the scene scale of [upscale] render_quality is then 1.0x here (the output scale stays)
+    std::atomic<int> uw_base_w{0};                          // when > 0, game table slot [1] width (e.g. 3440) for ultrawide [upscale] render_quality scaling
+    std::atomic<int> uw_base_h{0};                          // when > 0, game table slot [1] height (e.g. 1440) for ultrawide [upscale] render_quality scaling
     // A game's live scale on some floats of one fragment shader's uniform block (Pokopia: the fog strength on its height-fog pass). When the
     // scale is not 1, that block is bound from a copy in the upload ring with the chosen floats multiplied; the game's memory is left alone.
     std::atomic<uint64_t> ufs_hash{0};     // the fragment shader's hash (its 16 hex digits as a number); 0 = off

@@ -39,6 +39,7 @@
 #include "nvn_impl.h"
 #include "nxrt/gauge.h"
 #include "nxrt/log.h"
+#include "nxrt/nvn_backend.h"
 
 namespace nxrt::nvn {
 namespace be::gpu { bool mirror_capture_on(); }
@@ -373,6 +374,7 @@ void nvnQueuePresentTexture(NVNqueue* queue, NVNwindow* window, int index) {
     // A movie's pictures are handed over here, on the presenting guest thread, so the player's events are signalled from guest code
     // as the console does (media::movie_tick_guest).
     media::movie_tick_guest(abi::current_ctx());
+    note_guest_present();
     be::gpu::present(w, index);
     const auto t1 = GuestNvnProf::clk::now();
     t_gprof.present_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();

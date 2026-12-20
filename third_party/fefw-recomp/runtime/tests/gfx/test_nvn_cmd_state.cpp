@@ -2,9 +2,11 @@
 // State and bind commands recorded into a command list (api_cmd_state.cpp). Each test records through abi::proc, ends the
 // recording and walks the list with RecordReader, checking op, payload fields, blob bytes and record size.
 #include <cstring>
+#include <vector>
 
 #include "nvn_cmd.h"
 #include "nvn_impl.h"
+#include "nxrt/nvn_backend.h"
 #include "test_framework.h"
 NXTEST_GROUP(gfx_nvn_cmd_state)
 
@@ -628,4 +630,84 @@ NXTEST(handles_outlive_their_finalized_command_buffer) {
         CHECK(handle_lookup(over));
         CHECK(!handle_lookup(backed));
     }
+}
+
+// The record-time hooks a game module sets (set_uw_ui_hooks; xc3_boot.cpp's ultrawide UI fit): the rect hook rewrites what is
+// recorded for single and array viewports and scissors, the uniform hook sees each uniform range (and no other kind) before it
+// is recorded, the target hook sees every SetRenderTargets; with the hooks cleared nothing is rewritten.
+namespace {
+struct UboSeen { uint32_t stage; int index; uint64_t addr, size; };
+std::vector<UboSeen> g_ubo_seen;
+int g_targets_seen = 0;
+void test_target_hook(int w, int h, bool is_display) {
+    CHECK_EQ(w, 0);
+    CHECK_EQ(h, 0);
+    CHECK(!is_display);
+    ++g_targets_seen;
+}
+void test_ubo_hook(uint32_t stage, int index, uint64_t addr, uint64_t size) { g_ubo_seen.push_back({stage, index, addr, size}); }
+void test_rect_hook(float r[4], bool is_viewport) {   // x + 10, half the width; a scissor also moves down by 1
+    r[0] += 10.0f;
+    r[2] *= 0.5f;
+    if (!is_viewport) r[1] += 1.0f;
+}
+struct HookScope {
+    HookScope() { set_uw_ui_hooks(test_target_hook, test_ubo_hook, test_rect_hook); }
+    ~HookScope() { set_uw_ui_hooks(nullptr, nullptr, nullptr); }
+};
+}  // namespace
+
+NXTEST(ui_hooks_rewrite_rects_and_see_uniform_binds) {
+    setup();
+    g_ubo_seen.clear();
+    g_targets_seen = 0;
+    const NVNbufferRange ranges[2] = {{0x1000, 0x100}, {0x2000, 0x40}};
+    {
+        HookScope hooks;
+        Recorder r;
+        abi::proc<PFNNVNCOMMANDBUFFERSETRENDERTARGETSPROC>("nvnCommandBufferSetRenderTargets")(&r.cb, 0, nullptr, nullptr, nullptr, nullptr);
+        abi::proc<PFNNVNCOMMANDBUFFERSETVIEWPORTPROC>("nvnCommandBufferSetViewport")(&r.cb, 0, 0, 100, 50);
+        const float vps[8] = {0.f, 0.f, 40.f, 20.f, 2.f, 4.f, 6.f, 8.f};
+        abi::proc<PFNNVNCOMMANDBUFFERSETVIEWPORTSPROC>("nvnCommandBufferSetViewports")(&r.cb, 0, 2, vps);
+        abi::proc<PFNNVNCOMMANDBUFFERSETSCISSORPROC>("nvnCommandBufferSetScissor")(&r.cb, 4, 6, 8, 10);
+        const int sc[8] = {0, 0, 20, 30, 1, 2, 4, 6};
+        abi::proc<PFNNVNCOMMANDBUFFERSETSCISSORSPROC>("nvnCommandBufferSetScissors")(&r.cb, 1, 2, sc);
+        abi::proc<PFNNVNCOMMANDBUFFERBINDUNIFORMBUFFERSPROC>("nvnCommandBufferBindUniformBuffers")(&r.cb, NVN_SHADER_STAGE_VERTEX, 3, 2, ranges);
+        abi::proc<PFNNVNCOMMANDBUFFERBINDSTORAGEBUFFERPROC>("nvnCommandBufferBindStorageBuffer")(&r.cb, NVN_SHADER_STAGE_VERTEX, 0, 0x5000, 0x80);
+        const Ref<CmdList> list = r.end();
+        expect_count(list, 7);
+        if (!list) return;
+        RecordReader rd(*list);
+        CHECK(rd.next());   // the render targets
+        const float one_vp[4] = {10.f, 0.f, 50.f, 50.f};
+        if (expect_op(rd, Op::SetViewports, 8 + 8 + 16)) expect_bytes(rd.blob<P_Rects>(), one_vp, sizeof one_vp);
+        const float two_vp[8] = {10.f, 0.f, 20.f, 20.f, 12.f, 4.f, 3.f, 8.f};
+        if (expect_op(rd, Op::SetViewports, 8 + 8 + 32)) expect_bytes(rd.blob<P_Rects>(), two_vp, sizeof two_vp);
+        const int one_sc[4] = {14, 7, 4, 10};
+        if (expect_op(rd, Op::SetScissors, 8 + 8 + 16)) expect_bytes(rd.blob<P_Rects>(), one_sc, sizeof one_sc);
+        const int two_sc[8] = {10, 1, 10, 30, 11, 3, 2, 6};
+        if (expect_op(rd, Op::SetScissors, 8 + 8 + 32)) {
+            CHECK_EQ(rd.payload<P_Rects>().first, 1u);
+            expect_bytes(rd.blob<P_Rects>(), two_sc, sizeof two_sc);
+        }
+        expect_buffers(rd, kBufUniform, static_cast<uint32_t>(NVN_SHADER_STAGE_VERTEX), 3, ranges, 2);
+    }
+    CHECK_EQ(g_targets_seen, 1);
+    CHECK_EQ(g_ubo_seen.size(), 2u);   // the storage bind is not a uniform: not seen
+    if (g_ubo_seen.size() == 2) {
+        CHECK_EQ(g_ubo_seen[0].stage, static_cast<uint32_t>(NVN_SHADER_STAGE_VERTEX));
+        CHECK_EQ(g_ubo_seen[0].index, 3);
+        CHECK_EQ(g_ubo_seen[0].addr, 0x1000ull);
+        CHECK_EQ(g_ubo_seen[1].index, 4);
+        CHECK_EQ(g_ubo_seen[1].size, 0x40ull);
+    }
+    Recorder r;   // hooks cleared: recorded as given
+    abi::proc<PFNNVNCOMMANDBUFFERSETSCISSORPROC>("nvnCommandBufferSetScissor")(&r.cb, 4, 6, 8, 10);
+    const Ref<CmdList> list = r.end();
+    expect_count(list, 1);
+    if (!list) return;
+    RecordReader rd(*list);
+    const int plain[4] = {4, 6, 8, 10};
+    if (expect_op(rd, Op::SetScissors, 8 + 8 + 16)) expect_bytes(rd.blob<P_Rects>(), plain, sizeof plain);
+    CHECK_EQ(g_targets_seen, 1);
 }

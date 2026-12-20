@@ -741,7 +741,14 @@ TexGpu* tex_or_null(Texture* t, float want_scale = 1.0f) {
 // gfx::tuning) or, for tests, [gfx] render_scale (a number, NXRT_GFX_RENDER_SCALE), which wins. Fixed once known: images keep their size.
 // Stays 1 (not fixed) until one of them is there.
 // [upscale] render_quality, when set, decides both scales from [am] resolution's height.
-struct QualityScales { bool set = false; float scene = 1.0f, out = 1.0f; const char* key = ""; int out_h = 0; };
+struct QualityScales {
+    bool set = false;
+    float scene = 1.0f, out = 1.0f;
+    const char* key = "";
+    int out_h = 0;
+    int base_out_w = 1920, base_out_h = 1080;
+    int base_scene_w = 1280, base_scene_h = 720;
+};
 const QualityScales& quality_scales() {
     static const QualityScales q = [] {
         QualityScales r;
@@ -754,6 +761,29 @@ const QualityScales& quality_scales() {
         if (!m) return r;
         r.set = true;
         r.key = m->key;
+        const int uw_w = nxrt::gfx::tuning().uw_base_w.load(std::memory_order_relaxed);
+        const int uw_h = nxrt::gfx::tuning().uw_base_h.load(std::memory_order_relaxed);
+        if (uw_w >= 640 && uw_h >= 360) {
+            auto r4 = [](double v) -> int {
+                int u = static_cast<int>(v + 2.0) & ~3;
+                return u < 4 ? 4 : u;
+            };
+            r.out_h = uw_h;
+            r.base_out_w = r4(uw_w * 0.5);
+            r.base_out_h = r4(uw_h * 0.5);
+            r.base_scene_w = r4(uw_w / 3.0);
+            r.base_scene_h = r4(uw_h / 3.0);
+            if (m->share > 0.0) {
+                const double sh = static_cast<double>(r.out_h) * m->share / static_cast<double>(r.base_scene_h);
+                const double sw = static_cast<double>(uw_w) * m->share / static_cast<double>(r.base_scene_w);
+                r.scene = static_cast<float>(std::min(sh, sw));
+                r.out = static_cast<float>(static_cast<double>(r.out_h) / static_cast<double>(r.base_out_h));
+            }
+            NXLOG_I(kTag, "render quality %s at ultrawide %dx%d (dlss base %dx%d, scene base %dx%d): scene scale %.3f, output scale %.3f ([upscale] render_quality)",
+                    r.key, uw_w, uw_h, r.base_out_w, r.base_out_h, r.base_scene_w, r.base_scene_h,
+                    static_cast<double>(r.scene), static_cast<double>(r.out));
+            return r;
+        }
         const std::string am = nxrt::config_get_str("am", "resolution", "");
         const size_t x = am.find_first_of("xX");
         const int h = x == std::string::npos ? 0 : std::atoi(am.c_str() + x + 1);
@@ -837,7 +867,7 @@ static int ladder_rung_top_width(int w, int h) {
 
 float compute_attachment_scale(int w, int h, int target, int flags, bool compressed, int block_w, int block_h,
                                float scene, float out, int out_min, int min_w, bool quality_set, int quality_out_h,
-                               bool lock_ladder) {
+                               bool lock_ladder, int base_out_h, int base_scene_w, int base_scene_h) {
     const int rung_top = lock_ladder ? ladder_rung_top_width(w, h) : 0;
     if (scene == 1.0f && out == 1.0f && !quality_set && !rung_top) return 1.0f;
     float sc = w >= out_min ? out : scene;
@@ -848,11 +878,11 @@ float compute_attachment_scale(int w, int h, int target, int flags, bool compres
         sc = scene * std::min(static_cast<float>(rung_top) / static_cast<float>(w), static_cast<float>(rung_top) * 9.0f / 16.0f / static_cast<float>(h));
     // Output-side derivative targets (e.g. XC3's 1536x864 = 0.8 * 1080p) must not inherit `scene` (which assumes 720p base),
     // otherwise 4K native scales 1536x864 -> 4608x2592 and 1440p native scales it -> 3072x1728.
-    if (w > 1280 && w < out_min && h > 720) sc = std::min(sc, out);
-    // When [upscale] render_quality locks the 3D ladder at 1280x720, 960x540 belongs to the 1080p half-res path; cap it at `out`.
-    if (quality_set && w == 960 && h == 540) sc = std::min(sc, out);
-    // Output-side targets taller than 1080 lines (XC3's own 4K set) are drawn at the output height, not scaled past it.
-    if (w >= out_min && h > 1080) {
+    if (w > base_scene_w && w < out_min && h > base_scene_h) sc = std::min(sc, out);
+    // Half-res of the output-side tier (960x540 on 16:9, 860x360 on 3440x1440) belongs to the post/output chain; cap it at `out`.
+    if (quality_set && w == out_min / 2 && h == base_out_h / 2) sc = std::min(sc, out);
+    // Output-side targets taller than base_out_h (XC3's window/UI set: 3840x2160 on 16:9, 3440x1440 on 21:9) stay at output height.
+    if (w >= out_min && h > base_out_h) {
         const float hf = static_cast<float>(h);
         if (quality_set && quality_out_h > 0) {
             sc = static_cast<float>(quality_out_h) / hf;
@@ -863,7 +893,7 @@ float compute_attachment_scale(int w, int h, int target, int flags, bool compres
             if (sc < 1.0f && out > 1.0f) sc = 1.0f;
         }
         else if (sc > 1.0f)
-            sc = std::max(1.0f, std::min(sc, std::round(out * 1080.0f) / hf));
+            sc = std::max(1.0f, std::min(sc, std::round(out * static_cast<float>(base_out_h)) / hf));
         if (std::fabs(sc - 1.0f) < 0.01f) sc = 1.0f;
     }
     if (sc == 1.0f) return 1.0f;
@@ -896,15 +926,18 @@ float attachment_scale(const Texture& t) {
     if (readable_rt && texture_is_cpu_readable_rt(t)) return 1.0f;   // the game reads its texels: they stay the NVN size
     if (t.engine_3d) return 1.0f;   // [xc3] engine_scale: the game made it at its size already (not a 1920-wide output-side target)
     const float scene = render_scale_now(), out = output_scale_now();
-    static const int out_min = static_cast<int>(nxrt::config_get_int("gfx", "output_min_width", 1920));
+    static const int cfg_out_min = static_cast<int>(nxrt::config_get_int("gfx", "output_min_width", 1920));
+    static const bool has_cfg_out_min = nxrt::config_has("gfx", "output_min_width");
     static const int min_w = static_cast<int>(nxrt::config_get_int("gfx", "render_scale_min_width", 0));
     const QualityScales& qs = quality_scales();
+    const int out_min = (!has_cfg_out_min && qs.set) ? qs.base_out_w : cfg_out_min;
     const TextureBuilderInfo& b = t.b;
     const bool compressed = !t.fmt || t.fmt->compressed;
     const int blk_w = t.fmt ? t.fmt->block_w : 1;
     const int blk_h = t.fmt ? t.fmt->block_h : 1;
     return compute_attachment_scale(b.width, b.height, b.target, b.flags, compressed, blk_w, blk_h,
-                                    scene, out, out_min, min_w, qs.set, qs.out_h, ladder_lock_active());
+                                    scene, out, out_min, min_w, qs.set, qs.out_h, ladder_lock_active(),
+                                    qs.base_out_h, qs.base_scene_w, qs.base_scene_h);
 }
 
 // ---- barriers and copies ----------------------------------------------------------------------------------------------------

@@ -1470,6 +1470,17 @@ NXTEST(attachment_scale_xc3_targets) {
     // Power-of-two LUT targets (both square 256x256 and rectangular 512x256 toon ramps, issue #115) stay at 1x.
     CHECK(near_f(gpu::compute_attachment_scale(256, 256, T2D, 0, false, 1, 1, o1440, o1440, 1920, 0, true, 1440), 1.0f));
     CHECK(near_f(gpu::compute_attachment_scale(512, 256, T2D, 0, false, 1, 1, o1440, o1440, 1920, 0, true, 1440), 1.0f));
+    // Ultrawide 3440x1440 Native: dlss base 1720x720, scene base 1148x480 -> scene=3440/1148, out=2.0
+    const float uw_sc = 3440.0f / 1148.0f;
+    CHECK(near_f(gpu::compute_attachment_scale(1148, 480, T2D, 0, false, 1, 1, uw_sc, 2.0f, 1720, 0, true, 1440, false, 720, 1148, 480), uw_sc));
+    CHECK(near_f(gpu::compute_attachment_scale(1720, 720, T2D, 0, false, 1, 1, uw_sc, 2.0f, 1720, 0, true, 1440, false, 720, 1148, 480), 2.0f));
+    CHECK(near_f(gpu::compute_attachment_scale(860, 360, T2D, 0, false, 1, 1, uw_sc, 2.0f, 1720, 0, true, 1440, false, 720, 1148, 480), 2.0f));
+    CHECK(near_f(gpu::compute_attachment_scale(3440, 1440, T2D, 0, false, 1, 1, uw_sc, 2.0f, 1720, 0, true, 1440, false, 720, 1148, 480), 1.0f));
+    // Ultrawide 2560x1080 Native: dlss base 1280x540, scene base 852x360 -> scene=3.0, out=2.0
+    CHECK(near_f(gpu::compute_attachment_scale(852, 360, T2D, 0, false, 1, 1, 3.0f, 2.0f, 1280, 0, true, 1080, false, 540, 852, 360), 3.0f));
+    CHECK(near_f(gpu::compute_attachment_scale(1280, 540, T2D, 0, false, 1, 1, 3.0f, 2.0f, 1280, 0, true, 1080, false, 540, 852, 360), 2.0f));
+    CHECK(near_f(gpu::compute_attachment_scale(640, 270, T2D, 0, false, 1, 1, 3.0f, 2.0f, 1280, 0, true, 1080, false, 540, 852, 360), 2.0f));
+    CHECK(near_f(gpu::compute_attachment_scale(2560, 1080, T2D, 0, false, 1, 1, 3.0f, 2.0f, 1280, 0, true, 1080, false, 540, 852, 360), 1.0f));
 }
 
 NXTEST(scale_viewport_info_for_overlay) {

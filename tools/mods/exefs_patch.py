@@ -520,6 +520,23 @@ def patch_nso_bytes(nso_bytes: bytes, records: list[tuple[int, bytes]], mod_name
     return bytes(out)
 
 
+def nso_image(nso_bytes: bytes) -> bytes:
+    """The memory image of an NSO0 module: its three segments, decompressed, at their memory offsets (gaps zero)."""
+    if len(nso_bytes) < NSO_HDR_SIZE or nso_bytes[:4] != NSO_MAGIC:
+        raise ValueError("not an NSO0 module")
+    flags = struct.unpack_from("<I", nso_bytes, 0x0C)[0]
+    img = bytearray()
+    for i, (ho, cso) in enumerate(((0x10, 0x60), (0x20, 0x64), (0x30, 0x68))):
+        foff, moff, dsize = struct.unpack_from("<III", nso_bytes, ho)
+        csize = struct.unpack_from("<I", nso_bytes, cso)[0]
+        raw = nso_bytes[foff : foff + csize]
+        raw = lz4_decompress(raw, dsize) if flags & (1 << i) else raw[:dsize]
+        if len(img) < moff:
+            img.extend(b"\0" * (moff - len(img)))
+        img[moff : moff + len(raw)] = raw
+    return bytes(img)
+
+
 def _mirror_vanilla(src: Path, dst: Path):
     try:
         if dst.exists():
@@ -536,8 +553,12 @@ def apply_exefs_patches(
     ini_path: Path | None = None,
     app_id: str = APP_ID_DEFAULT,
     dry_run: bool = False,
+    builtin: list[dict] | None = None,
 ) -> dict:
     """Apply all active matching patches from `mods_dir` onto a copy at `out_exefs`.
+
+    `builtin` are the game's own patches (tools/mods/xc3_builtin_patches.py), in the form discover_mod_patches returns; they
+    go first, under every mod, and are applied with or without a mods folder.
 
     If zero patches match any module in `vanilla_exefs`, cleans `out_exefs` (when not dry_run) so callers fall back
     to `vanilla_exefs` without lifting or loading duplicate files. Returns a JSON-serializable state dict.
@@ -552,7 +573,7 @@ def apply_exefs_patches(
             if m == "main":
                 main_text_end = text_end
 
-    patches = discover_mod_patches(
+    patches = list(builtin or []) + discover_mod_patches(
         mods_dir,
         ini_path=ini_path,
         app_id=app_id,
