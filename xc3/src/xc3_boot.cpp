@@ -1761,7 +1761,59 @@ static bool xc3_lock_render_size() {
     return on;
 }
 
-// True when the upscaler the runtime is actually running keeps no temporal history. Only a spatial upscaler
+// [xc3] engine_scale = 1: the game builds its own 3D targets at the size [upscale] render_quality asks for, instead of the runtime scaling
+// them afterwards. The game derives the 3D size from the output (3840x2160 docked) times 0.5 times a per-level factor of one table of
+// six floats in rodata (0.6667 0.6333 0.5833 0.5333 0.5 0.5 = 1280x720 ... 960x540; main+0x14ed0a4, and twice that at main+0x14ed08c).
+// Multiplying both by the scene scale gives 1920x1080 for native at a 1080p output, and every target of the 3D set (the half-size
+// ambient occlusion included) comes out at its own size, not at a fractional multiple of it. A locked render size makes every level the
+// first (all six entries are the top one scaled once: a level above the top one is a set bigger than the game's 1920x1080 output set, which
+// it draws without its upscaler, a black scene). The runtime keeps the targets made by the 3D set's code (recognised by the guest call
+// stack) at 1x, so any output size works. Only for game version 3.0.0: the tables are checked against the values above and left alone when they differ.
+static void arm_engine_scale(uint64_t main_base) {
+    if (!nxrt::config_get_bool("xc3", "engine_scale", false)) return;
+    const nxrt::RenderQualityMode* m = nxrt::render_quality_mode(nxrt::config_get_str("upscale", "render_quality", "").c_str());
+    double scene = 1.0, out = 1.0;
+    int out_h = 1080;
+    {
+        const std::string am = nxrt::config_get_str("am", "resolution", "");
+        const size_t x = am.find_first_of("xX");
+        const int h = x == std::string::npos ? 0 : std::atoi(am.c_str() + x + 1);
+        if (h >= 720 && h <= 4320) out_h = h;
+    }
+    if (m) nxrt::render_quality_scales(*m, out_h, &scene, &out);
+    const bool lock = xc3_lock_render_size();
+    if (scene == 1.0 && !lock) return;
+    // The game's DLSS output is 1920x1080 whatever the real output (the runtime scales that set up), and a 3D set above its output is not drawn.
+    if (scene > 1.5 + 1e-3) {
+        NXLOG_W("xc3", "engine_scale: render quality %s asks for a 3D size above the game's own 1920x1080 output set (scene scale %.3f): left to the runtime", m ? m->key : "?", scene);
+        return;
+    }
+    static const float kLadder[6] = {2.0f / 3.0f, 0.6333333f, 0.5833333f, 0.5333333f, 0.5f, 0.5f};
+    struct Table { uint64_t off; float mul; };
+    static const Table kTables[] = {{0x14ed0a4ull, 1.0f}, {0x14ed08cull, 2.0f}};
+    for (const Table& t : kTables) {
+        float v[6];
+        const uint64_t at = main_base + t.off;
+        if (!nxrt::mem::is_mapped(at, sizeof v)) { NXLOG_W("xc3", "engine_scale: no resolution table (game version?): left alone"); return; }
+        std::memcpy(v, reinterpret_cast<const void*>(at), sizeof v);
+        for (int i = 0; i < 6; ++i)
+            if (std::fabs(v[i] - kLadder[i] * t.mul) > 0.002f) { NXLOG_W("xc3", "engine_scale: the resolution table at main+%llx is not the 3.0.0 one: left alone", static_cast<unsigned long long>(t.off)); return; }
+    }
+    for (const Table& t : kTables) {
+        float v[6];
+        const uint64_t at = main_base + t.off;
+        std::memcpy(v, reinterpret_cast<const void*>(at), sizeof v);
+        const double top = v[0];
+        for (int i = 0; i < 6; ++i) v[i] = static_cast<float>((lock ? top : static_cast<double>(v[i])) * scene);
+        nxrt::mem::protect(at, sizeof v, nxrt::mem::Prot::RW);
+        std::memcpy(reinterpret_cast<void*>(at), v, sizeof v);
+    }
+    nxrt::gfx::tuning().engine_3d_pc_lo.store(main_base + 0x1080d00ull, std::memory_order_relaxed);   // f_7101080d00: makes the 3D set
+    nxrt::gfx::tuning().engine_3d_pc_hi.store(main_base + 0x1081a00ull, std::memory_order_relaxed);
+    nxrt::gfx::tuning().engine_scene_scaled.store(true, std::memory_order_relaxed);
+    NXLOG_I("xc3", "engine_scale: the game's 3D ladder is scaled by %.3f%s: top level %.0fx%.0f", scene, lock ? " and locked to its top level" : "",
+            3840.0 * 0.5 * kLadder[0] * scene, 2160.0 * 0.5 * kLadder[0] * scene);
+}// True when the upscaler the runtime is actually running keeps no temporal history. Only a spatial upscaler
 // needs the game's Halton(2,3) sub-pixel jitter removed: with no accumulation every frame is a resample at a
 // different sub-pixel offset, which is the wobbling moire in #94. TAAU / FSR / DLSS consume the jitter and must
 // keep it. The answer comes from the runtime's live setting (F1 hot-switches it mid-session), not from the raw
@@ -3824,6 +3876,7 @@ int main(int argc, char **argv) {
     // Model-spawn probe (XC3_MODEL_PROBE=1): "did the engine ever create this model?", logged with its arguments. Works
     // without a re-lift: both site addresses are already in build\sites-main.txt (HANDOVER 19.9, step P3).
     arm_xc3_nvn_defaults();
+    arm_engine_scale(main_base);
     if (!xc3_main_sites_enabled()) {
         NXLOG_W("boot", "XC3 main-relative hooks and probes are NOT armed (XC1 DE main differs; set XC3_ARM_XC3_MAIN_SITES to force)");
     } else {   // closed after the XC3_TRACE_LAUNCHER block below; body left unindented to keep the diff against XC3 readable

@@ -10,6 +10,7 @@
 - **The preload pack is kept** (#60): the launcher no longer deletes the shader preload pack the game wrote at every start.
 - **Flat-interpolated values** (#49): they come from the last vertex of the primitive, as on the console. Reported as wireframe-like lines on AMD, not confirmed fixed: if you still see them, tell us with `[nvn] provoking_vertex` set to `first` and `last`.
 - **Mods** (#57, #64): [MODS.md](MODS.md) explains how to install mods and re-translations, and the mod application id defaults to Xenoblade 3's title id.
+- **Experimental, off by default: `[xc3] engine_scale = 1`** (#44, #50, #58): the game builds its 3D targets at the size `[upscale] render_quality` asks for instead of the runtime scaling them afterwards. On the RX 9070 XT of #44 it removed the stair-step lines and shimmer on rock at native 1080p, and at 4K Performance it keeps the upscaler's input at a constant 1920x1080. It needs game version 3.0.0 and a 3D size of at most 1920x1080: 4K Quality or Balanced and 1440p native keep the runtime scaling. Add it to `nxrt.ini` under `[xc3]` (`engine_scale = 1`), and tell us how it looks.
 
 Update note: your saves, settings and the extracted game stay.
 

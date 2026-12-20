@@ -762,6 +762,11 @@ const QualityScales& quality_scales() {
         if (nxrt::render_quality_scales(*m, r.out_h, &scene, &out)) {
             r.scene = static_cast<float>(scene);
             r.out = static_cast<float>(out);
+            // The game module scaled the game's own 3D ladder by the scene scale: the targets come out at that size already.
+            if (nxrt::gfx::tuning().engine_scene_scaled.load(std::memory_order_relaxed)) {
+                NXLOG_I(kTag, "render quality %s: the game builds its 3D targets at scene scale %.3f itself, NVN keeps them at 1.000", r.key, scene);
+                r.scene = 1.0f;
+            }
         }
         NXLOG_I(kTag, "render quality %s at a %dp output: scene scale %.3f, output scale %.3f ([upscale] render_quality)", r.key, r.out_h,
                 static_cast<double>(r.scene), static_cast<double>(r.out));
@@ -889,6 +894,7 @@ namespace {
 float attachment_scale(const Texture& t) {
     static const bool readable_rt = nxrt::config_get_bool("nvn", "cpu_readable_rt", true);
     if (readable_rt && texture_is_cpu_readable_rt(t)) return 1.0f;   // the game reads its texels: they stay the NVN size
+    if (t.engine_3d) return 1.0f;   // [xc3] engine_scale: the game made it at its size already (not a 1920-wide output-side target)
     const float scene = render_scale_now(), out = output_scale_now();
     static const int out_min = static_cast<int>(nxrt::config_get_int("gfx", "output_min_width", 1920));
     static const int min_w = static_cast<int>(nxrt::config_get_int("gfx", "render_scale_min_width", 0));

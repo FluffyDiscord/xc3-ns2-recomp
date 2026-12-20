@@ -14,6 +14,7 @@
 #include <set>
 
 #include "nxrt/config.h"
+#include "nxrt/gfx_tuning.h"
 #include "nxrt/kernel.h"
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
@@ -47,6 +48,23 @@ nxrt::GaugeCounter g_textures("nvn.textures");
 nxrt::GaugeCounter g_textures_created("nvn.textures_created");
 
 Texture* tex_of(const void* guest) { return be::host_of<Texture>(guest); }
+
+// True when the guest code that creates the texture was called from the range [lo, hi): the return address in x30 or one of the frame-pointer
+// chain's (the game's 3D targets are all made by one function, [xc3] engine_scale).
+bool created_from(::Ctx* c, uint64_t lo, uint64_t hi) {
+    if (!c || !lo) return false;
+    if (c->x[30] >= lo && c->x[30] < hi) return true;
+    uint64_t fp = c->x[29];
+    for (int i = 0; i < 12 && fp && (fp & 7) == 0 && nxrt::mem::is_mapped(fp, 16); ++i) {
+        uint64_t next = 0, lr = 0;
+        std::memcpy(&next, reinterpret_cast<const void*>(fp), 8);
+        std::memcpy(&lr, reinterpret_cast<const void*>(fp + 8), 8);
+        if (lr >= lo && lr < hi) return true;
+        if (next <= fp) break;
+        fp = next;
+    }
+    return false;
+}
 
 // [nvn] rt_size_bt = 1 (debug): log the guest frame-pointer backtrace of the texture the game creates at one of its
 // dynamic-resolution ladder sizes (1280x720 -> 1216x684 -> 1120x632 -> 1024x576 -> 960x540). These are the sizes the
@@ -341,6 +359,8 @@ NVNboolean nvnTextureInitialize(NVNtexture* texture, const NVNtextureBuilder* bu
     t->block_linear = L.block_linear;
     t->block_height_gobs = L.block_linear ? L.layout.levels[0].gob_blocks_y : 0;
     t->is_display = (info.flags & NVN_TEXTURE_FLAGS_DISPLAY) != 0;
+    if (nxrt::gfx::tuning().engine_scene_scaled.load(std::memory_order_relaxed))
+        t->engine_3d = created_from(nxrt::kernel::current_ctx(), nxrt::gfx::tuning().engine_3d_pc_lo.load(), nxrt::gfx::tuning().engine_3d_pc_hi.load());
     t->cpu_coherent = t->mem && (pool->flags & NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED) && !(pool->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS);
     t->pool_flags = t->mem ? static_cast<uint32_t>(pool->flags) : 0u;
     t->levels = L.levels;
