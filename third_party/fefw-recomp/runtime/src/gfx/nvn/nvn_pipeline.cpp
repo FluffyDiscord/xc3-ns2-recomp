@@ -288,8 +288,33 @@ bool early_fragment_tests_patched(const std::string& fs_hash) {
     return g_early_ft_hashes.find(fs_hash) != g_early_ft_hashes.end();
 }
 
+// GLSL.std.450 FMin/FMax/FClamp (37/40/43) leave a NaN operand undefined; Maxwell's FMNMX returns the other operand, which NMin/NMax/NClamp
+// (79/80/81) define (ported from oakosb/xc3-ns2-recomp cfecfd3).
+static void fix_glsl_nan_minmax(std::vector<uint32_t>& w) {
+    constexpr uint32_t kOpExtInstImport = 11, kOpExtInst = 12;
+    if (w.size() < 5 || w[0] != 0x07230203u) return;
+    uint32_t glsl_id = 0;
+    size_t i = 5;
+    while (i < w.size()) {
+        const uint32_t word_count = w[i] >> 16, op = w[i] & 0xffffu;
+        if (word_count == 0 || i + word_count > w.size()) return;
+        if (op == kOpExtInstImport && word_count >= 3) {
+            const char* name = reinterpret_cast<const char*>(&w[i + 2]);
+            if ((word_count - 2) * 4 >= 13 && std::memcmp(name, "GLSL.std.450\0", 13) == 0) glsl_id = w[i + 1];
+        } else if (op == kOpExtInst && word_count >= 5 && glsl_id && w[i + 3] == glsl_id) {
+            uint32_t& ext_op = w[i + 4];
+            if (ext_op == 37u) ext_op = 79u;
+            else if (ext_op == 40u) ext_op = 80u;
+            else if (ext_op == 43u) ext_op = 81u;
+        }
+        i += word_count;
+    }
+}
+
 // A module for SPIR-V words. The translator declares OpCapability Float64 in every module although no module uses a 64-bit float;
 // devices without shaderFloat64 (Intel iGPUs) reject that, so the capability is dropped when no OpTypeFloat 64 exists.
+// On other vendors than NVIDIA, min / max / clamp take the console's NaN rule (fix_glsl_nan_minmax): NVIDIA's driver already returns the
+// non-NaN operand, and rewriting there would only change every module's bytes and miss the whole driver pipeline cache once.
 static VkShaderModule create_module(const std::vector<uint32_t>& words, const char* what) {
     std::vector<uint32_t> fixed;
     const std::vector<uint32_t>* code = &words;
@@ -309,6 +334,12 @@ static VkShaderModule create_module(const std::vector<uint32_t>& words, const ch
             fixed.erase(fixed.begin() + static_cast<std::ptrdiff_t>(cap_at), fixed.begin() + static_cast<std::ptrdiff_t>(cap_at) + 2);
             code = &fixed;
         }
+    }
+    static const bool nan_minmax = device().gpu().vendor_id != 0x10deu;
+    if (nan_minmax) {
+        if (code != &fixed) fixed = *code;
+        fix_glsl_nan_minmax(fixed);
+        code = &fixed;
     }
     // Every Location output of a vertex / tessellation evaluation / geometry shader starts at (0,0,0,1) as on the console: a component the
     // shader never writes is undefined in Vulkan, and RADV hands NaN where AMD's Windows driver hands 0 (spirv_init_outputs). Every
@@ -481,11 +512,12 @@ static VkShaderModule no_output_module(const ShaderInfo* fs) {
     return e.first;
 }
 
-// The tone-map fragment shader runs as its HDR variant while the HDR scene is active (extras/hdr_nvn.h); every other fragment shader is the translated one.
+// The tone-map fragment shader runs as its variant (extras/hdr_nvn.h: HDR while the HDR scene is active, else the SDR deband); every other
+// fragment shader is the translated one.
 std::unordered_map<const ShaderInfo*, VkShaderModule> g_hdr_mod;   // file scope: pipeline_hot_shader_changed drops it ([nvn] spv_hot)
 
 static VkShaderModule hdr_fragment_module(const ShaderInfo* fs) {
-    if (!extras::hdr_scene_active() || fs->spirv.size() > 65536) return shader_module(fs);   // Pokopia's composite tone map is about 24.5k words
+    if (!extras::tonemap_variant_wanted() || fs->spirv.size() > 65536) return shader_module(fs);   // Pokopia's composite tone map is about 24.5k words
     std::lock_guard<std::recursive_mutex> lk(g_module_mu);
     auto it = g_hdr_mod.find(fs);
     if (it != g_hdr_mod.end()) return it->second;
@@ -966,8 +998,10 @@ static VkShaderModule fragment_module(const GraphicsKey& key) {
     const bool want_prune = !key.no_out && key.color_count > 0 && !key.dual_src &&
                             fs_has_unattached_outputs(fs, keep_mask);
     const bool want_uint_smp = key.uint_samplers != 0;
+    // the HDR scene shown as SDR: the game's own tone map, with the SDR deband
+    const bool sdr_deband = key.sdr_tone_map && extras::sdr_deband_on() && fs->spirv.size() <= 65536;
 
-    if (!want_prune && !want_uint_smp) {
+    if (!want_prune && !want_uint_smp && !sdr_deband) {
         if (key.no_out) return no_output_module(fs);
         if (key.sdr_tone_map) return shader_module(fs);
         if (want_int_out) return fs_int_output_module(fs);
@@ -978,7 +1012,8 @@ static VkShaderModule fragment_module(const GraphicsKey& key) {
     std::vector<SpvSamplerSlot> slots;
     std::vector<uint32_t> id;
     const uint32_t flags = (key.no_out ? 1u : 0u) | (want_int_out ? 2u : 0u) | (key.dual_src ? 4u : 0u) |
-                           (extras::hdr_scene_active() && !key.sdr_tone_map && fs->spirv.size() <= 65536 ? 8u : 0u);
+                           (extras::tonemap_variant_wanted() && !key.sdr_tone_map && fs->spirv.size() <= 65536 ? 8u : 0u) |
+                           (sdr_deband ? 16u : 0u);
     if (flags) id.push_back(0x30000000u | flags);
     if (want_prune) id.push_back(0x50000000u | keep_mask);
     if (want_uint_smp) {
@@ -1006,8 +1041,8 @@ static VkShaderModule fragment_module(const GraphicsKey& key) {
         if (spirv_outputs_to_uint(cur, tmp)) { cur = std::move(tmp); changed = true; }
     } else if (key.dual_src) {
         if (spirv_dual_source_output(cur, tmp)) { cur = std::move(tmp); changed = true; }
-    } else if (extras::hdr_scene_active() && !key.sdr_tone_map && fs->spirv.size() <= 65536) {
-        if (extras::hdr_tonemap_variant(cur, fs->hash, tmp)) { cur = std::move(tmp); changed = true; }
+    } else if ((extras::tonemap_variant_wanted() && !key.sdr_tone_map && fs->spirv.size() <= 65536) || sdr_deband) {
+        if (extras::hdr_tonemap_variant(cur, fs->hash, tmp, key.sdr_tone_map != 0)) { cur = std::move(tmp); changed = true; }
     }
     if (!slots.empty()) {
         if (spirv_uint_samplers(cur, slots, tmp)) { cur = std::move(tmp); changed = true; }
@@ -1071,6 +1106,32 @@ const VkPipelineDynamicStateCreateInfo* pipeline_dynamic_state() {
     static const VkPipelineDynamicStateCreateInfo dy = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, nullptr, 0,
                                                         sizeof(dyn) / sizeof(dyn[0]), dyn};
     return &dy;
+}
+
+void fill_vertex_input(const GraphicsKey& key, VertexInputState& state) {
+    const gfx::DeviceFeatures& features = device().features();
+    const bool has_divisors = features.vertex_attribute_divisor;
+    uint32_t binding_count = 0, attribute_count = 0, divisor_count = 0;
+    bool binding_seen[16] = {};
+    for (uint32_t i = 0; i < key.attr_count && i < 16; ++i) {
+        const KeyAttr& a = key.attr[i];
+        state.attributes[attribute_count++] = {a.location, a.binding, static_cast<VkFormat>(a.format), a.offset};
+        if (binding_seen[a.binding]) continue;
+        binding_seen[a.binding] = true;
+        const bool per_instance = key.binding_instance[a.binding] != 0;
+        state.bindings[binding_count++] = {a.binding, 0, per_instance ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX};
+        const uint32_t divisor = (std::min)(key.binding_divisor[a.binding], features.max_vertex_attrib_divisor);
+        if (per_instance && divisor > 1 && has_divisors) state.divisors[divisor_count++] = {a.binding, divisor};
+    }
+    state.divisor_info = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_EXT};
+    state.divisor_info.vertexBindingDivisorCount = divisor_count;
+    state.divisor_info.pVertexBindingDivisors = state.divisors;
+    state.info = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    state.info.pNext = divisor_count > 0 ? &state.divisor_info : nullptr;
+    state.info.vertexBindingDescriptionCount = binding_count;
+    state.info.pVertexBindingDescriptions = state.bindings;
+    state.info.vertexAttributeDescriptionCount = attribute_count;
+    state.info.pVertexAttributeDescriptions = state.attributes;
 }
 
 // A constant bank read past its bound size gives zero on the console; translated shaders index banks with values read from them (the
@@ -1177,23 +1238,9 @@ VkPipeline build_graphics_pipeline(const GraphicsKey& key, const ProgLayout& lay
     }
 
     // vertex input
-    VkVertexInputBindingDescription vb[16];
-    VkVertexInputAttributeDescription va[16];
-    uint32_t nvb = 0, nva = 0;
-    bool binding_seen[16] = {};
-    for (uint32_t i = 0; i < key.attr_count && i < 16; ++i) {
-        const KeyAttr& a = key.attr[i];
-        va[nva++] = {a.location, a.binding, static_cast<VkFormat>(a.format), a.offset};
-        if (!binding_seen[a.binding]) {
-            binding_seen[a.binding] = true;
-            vb[nvb++] = {a.binding, 0, key.binding_instance[a.binding] ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX};
-        }
-    }
-    VkPipelineVertexInputStateCreateInfo vi = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
-    vi.vertexBindingDescriptionCount = nvb;
-    vi.pVertexBindingDescriptions = vb;
-    vi.vertexAttributeDescriptionCount = nva;
-    vi.pVertexAttributeDescriptions = va;
+    VertexInputState vertex_input;
+    fill_vertex_input(key, vertex_input);
+    const VkPipelineVertexInputStateCreateInfo& vi = vertex_input.info;
 
     VkPipelineInputAssemblyStateCreateInfo ia = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
     ia.topology = static_cast<VkPrimitiveTopology>(key.topology);

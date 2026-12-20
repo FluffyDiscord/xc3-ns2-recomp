@@ -4,8 +4,7 @@
 # The lifter turns each line into a hook; no game bytes are here. Addresses are facts about the binary, so the file can
 # be shipped (docs/INVARIANTS.md, "the hook tables").
 #
-# Verified in oakosb/xc3-ns2-recomp, which arms them and plays with them (docs/XC3-MAIN-SITES.md has the method and the
-# evidence per line).
+# docs/XC3-MAIN-SITES.md has the method and the evidence per line.
 
 # main+0x148d400 is the per-frame loop body (called in `while (f_710148d400())` inside f_7101481500 <- f_7100013260 <-
 # nnMain). It runs once per frame on the main thread: suspend polling, the frame dt clamp to 1/30 s, framework/input/
@@ -20,6 +19,8 @@ inline 7100fed180
 entryhook 7101079770
 entryhook 710107a170  # use the same scene-size effects for allocation and drawing
 inline 71010749ac     # allocate the reconstruction output when its size changes
+inline 71010793d8     # scene scale apply, fixed branch: native render quality holds the 3D scene at the output base
+inline 7101079554     # scene scale apply, computed branch: native render quality holds the 3D scene at the output base
 
 # Gameplay stability and CPU performance hooks (XC3 3.0.0)
 entryhook 7100f71b60  # tutorial queue type 8: guard null +0x100 when fired before type 2
@@ -30,6 +31,224 @@ entryhook 7100fa36e0  # game spinlock: yielding host atomic exchange instead of 
 inline 7100010d08     # frame-step update: real wall-clock dt above 60 fps and fixed-step cutscene pacing
 entryhook 71011f8950  # ScnObjCam perspective params setter: patch 16:9 aspect for ultrawide / 16:10
 entryhook 71011fec50  # ScnObjCam projection updater: patch 16:9 aspect for ultrawide / 16:10
+entryhook 7101167ec0  # UI draw-list walker (recursive per layout object): the ultrawide UI fit learns each draw's object tree
+entryhook 7101150760  # UI layout position setter: the ultrawide UI fit records the objects the marker projections place
+inline 710127a7e4     # render view camera: every ScnObjCam matrix current (x22 = camera, x20 = view params), for Frame Warp
+entryhook 71002b9cf0  # field camera controller update (x0): orbit pivot, yaw, pitch, distance, stick, for Frame Warp
+
+# Graphics options ([xc3] keys, xc3_boot.cpp arm_graphics_options), ported from jmars125/xc3-recomp PR 151 (Switch 1 2.2.1
+# patches, re-found in this binary; research/ghidra findings). A hook is registered only when its option is on.
+entryhook 71010b4000  # motion blur: velocity blur gather pass (gTBlurMask, sMaxVelocity), sole caller 71010b3950
+entryhook 7100db4c70  # event "screen_effects" list parser (caller 7100d3bad0); its other caller parses "special_shaders"
+entryhook 7101094360  # depth of field chain (CoC 71010979e0, dofpam), sole caller 710108bdfc
+inline 7101097a38     # DoF CoC pass: after fmov s10, #0.5 (radius floor and half-texel offset)
+inline 71010a8b08     # post pass: the sharpening strength (s8) before it picks ENABLE_SHARPEN and fills the uniform block
+inline 71010c9054     # LOD: multi-mesh group area, bit-2-clear loop (after ldr s2, [x21, #0x1c])
+inline 71010c9148     # LOD: multi-mesh group area, bit-2-set loop
+inline 71010e5cd8     # LOD: map record radius (selection and fading), count w27
+inline 7101042944     # LOD: map record radius, second walker, count w28
+inline 71010e5adc     # LOD: terrain visibility prepass, first record
+inline 71010e7f58     # LOD: secondary terrain draw
+inline 71010e8150     # LOD: secondary terrain draw, second inlined copy
+inline 71010e6d30     # LOD: secondary terrain draw, recursive variant
+inline 7101043748     # LOD: map walker loop, count w8
+inline 7101046628     # LOD: map walker loop, count w8
+inline 71010f359c     # shadows: texel-size uniforms after ldp s0, s1, [x21, #0xac]
+inline 710109f488     # shadows: cascade frustum bounds, tan(fov * s1)
+entryhook 710107a130  # shadows: half- or full-resolution screen-space shadow receive buffer
+inline 7101083dcc     # shadow distance: cascade 0 extent (s2 from [x19, #0x38c])
+inline 7101083ecc     # shadow distance: cascade 1 extent
+inline 7101083fcc     # shadow distance: cascade 2 extent
+inline 71010a0b18     # shadow distance: character shadow max distance (str s0, [x0, #0x2f0])
+inline 71010359e8     # shadow distance: prop caster cutoff 20.0 (fcmp s0, s1)
+inline 71010359f4     # shadow distance: prop caster cutoff 2.0
+inline 7101035ce0     # shadow distance: prop caster cutoff 2.0, second test
+inline 710107e43c     # shadow resolution: resolve gOfs1 (after scvtf s0)
+inline 710107e4b0     # shadow resolution: resolve gOfs2 (s1 after scvtf)
+inline 710107e724     # shadow resolution: resolve gShwTexSize (8 floats at x2)
+inline 710107f38c     # shadow resolution: fallback PCF texel size
+
+# Draw, enemy and grass distance (PR 151 draw_dist). The static patches below always apply, as in PR 151: room for the extra
+# objects higher distances bring. The hooks scale the distances ([xc3] draw_distance, enemy_distance, grass_distance).
+# PopBudgetManager: 192 spawner slots (Switch 1 PR: 254; every field access still fits one instruction here).
+# Layout: records [0x20, 0x3c20), sorted order 0x3c20, count 0x3ce0, free list 0x3ce8, free count 0x3da8, generation 0x3db0,
+# positions 0x3dc0 / 0x3dd0, size 0x3de0.
+patch 71004cecf0 52852c00 5287bc00  # mov w0, #0x2960 -> mov w0, #0x3de0
+patch 7100cbb0fc 52850018 52878018  # mov w24, #0x2800 -> mov w24, #0x3c00
+patch 7100cbb16c 52850408 52878408  # mov w8, #0x2820 -> mov w8, #0x3c20
+patch 7100cbb170 52802282 52803282  # mov w2, #0x114 -> mov w2, #0x194
+patch 7100cbb190 bd294260 bd3dc260  # str s0, [x19, #0x2940] -> str s0, [x19, #0x3dc0]
+patch 7100cbb194 bd294661 bd3dc661  # str s1, [x19, #0x2944] -> str s1, [x19, #0x3dc4]
+patch 7100cbb198 bd294a62 bd3dca62  # str s2, [x19, #0x2948] -> str s2, [x19, #0x3dc8]
+patch 7100cbb19c bd295260 bd3dd260  # str s0, [x19, #0x2950] -> str s0, [x19, #0x3dd0]
+patch 7100cbb1a0 bd295661 bd3dd661  # str s1, [x19, #0x2954] -> str s1, [x19, #0x3dd4]
+patch 7100cbb1a4 bd295a62 bd3dda62  # str s2, [x19, #0x2958] -> str s2, [x19, #0x3dd8]
+patch 7100cbb1c4 52851509 52879d09  # mov w9, #0x28a8 -> mov w9, #0x3ce8
+patch 7100cbb1c0 f954940b f95ed40b  # ldr x11, [x0, #0x2928] -> ldr x11, [x0, #0x3da8]
+patch 7100cbb1e8 f954940b f95ed40b  # ldr x11, [x0, #0x2928] -> ldr x11, [x0, #0x3da8]
+patch 7100cbb1f0 f914940b f91ed40b  # str x11, [x0, #0x2928] -> str x11, [x0, #0x3da8]
+patch 7100cbb1fc f954940b f95ed40b  # ldr x11, [x0, #0x2928] -> ldr x11, [x0, #0x3da8]
+patch 7100cbb204 f914940b f91ed40b  # str x11, [x0, #0x2928] -> str x11, [x0, #0x3da8]
+patch 7100cbb210 f954940b f95ed40b  # ldr x11, [x0, #0x2928] -> ldr x11, [x0, #0x3da8]
+patch 7100cbb218 f914940b f91ed40b  # str x11, [x0, #0x2928] -> str x11, [x0, #0x3da8]
+patch 7100cbb224 f954940b f95ed40b  # ldr x11, [x0, #0x2928] -> ldr x11, [x0, #0x3da8]
+patch 7100cbb22c f914940b f91ed40b  # str x11, [x0, #0x2928] -> str x11, [x0, #0x3da8]
+patch 7100cbb238 f954940b f95ed40b  # ldr x11, [x0, #0x2928] -> ldr x11, [x0, #0x3da8]
+patch 7100cbb240 f914940b f91ed40b  # str x11, [x0, #0x2928] -> str x11, [x0, #0x3da8]
+patch 7100cbb24c f954940b f95ed40b  # ldr x11, [x0, #0x2928] -> ldr x11, [x0, #0x3da8]
+patch 7100cbb254 f914940b f91ed40b  # str x11, [x0, #0x2928] -> str x11, [x0, #0x3da8]
+patch 7100cbb264 f954940b f95ed40b  # ldr x11, [x0, #0x2928] -> ldr x11, [x0, #0x3da8]
+patch 7100cbb26c f914940b f91ed40b  # str x11, [x0, #0x2928] -> str x11, [x0, #0x3da8]
+patch 7100cbb274 f954940b f95ed40b  # ldr x11, [x0, #0x2928] -> ldr x11, [x0, #0x3da8]
+patch 7100cbb27c f914940b f91ed40b  # str x11, [x0, #0x2928] -> str x11, [x0, #0x3da8]
+patch 7100cbb280 7102011f 7103011f  # cmp w8, #0x80 -> cmp w8, #0xc0
+patch 7100cbb2f8 52852808 5287b808  # mov w8, #0x2940 -> mov w8, #0x3dc0
+patch 7100cbb304 52850408 52878408  # mov w8, #0x2820 -> mov w8, #0x3c20
+patch 7100cbb30c f9545268 f95e7268  # ldr x8, [x19, #0x28a0] -> ldr x8, [x19, #0x3ce0]
+patch 7100cbb314 52851508 52879d08  # mov w8, #0x28a8 -> mov w8, #0x3ce8
+patch 7100cbb348 f9545268 f95e7268  # ldr x8, [x19, #0x28a0] -> ldr x8, [x19, #0x3ce0]
+patch 7100cbb3b0 52852809 5287b809  # mov w9, #0x2940 -> mov w9, #0x3dc0
+patch 7100cbb520 f9549669 f95ed669  # ldr x9, [x19, #0x2928] -> ldr x9, [x19, #0x3da8]
+patch 7100cbb52c f9549668 f95ed668  # ldr x8, [x19, #0x2928] -> ldr x8, [x19, #0x3da8]
+patch 7100cbb534 f9149668 f91ed668  # str x8, [x19, #0x2928] -> str x8, [x19, #0x3da8]
+patch 7100cbb538 f9545268 f95e7268  # ldr x8, [x19, #0x28a0] -> ldr x8, [x19, #0x3ce0]
+patch 7100cbb568 f9545268 f95e7268  # ldr x8, [x19, #0x28a0] -> ldr x8, [x19, #0x3ce0]
+patch 7100cbb570 f9145268 f91e7268  # str x8, [x19, #0x28a0] -> str x8, [x19, #0x3ce0]
+patch 7100cbb5b0 52850409 52878409  # mov w9, #0x2820 -> mov w9, #0x3c20
+patch 7100cbb5f4 f9545269 f95e7269  # ldr x9, [x19, #0x28a0] -> ldr x9, [x19, #0x3ce0]
+patch 7100cbb600 5285040a 5287840a  # mov w10, #0x2820 -> mov w10, #0x3c20
+patch 7100cbb648 528503ee 528783ee  # mov w14, #0x281f -> mov w14, #0x3c1f
+patch 7100cbb7c0 f9549408 f95ed408  # ldr x8, [x0, #0x2928] -> ldr x8, [x0, #0x3da8]
+patch 7100cbb7e0 5285150a 52879d0a  # mov w10, #0x28a8 -> mov w10, #0x3ce8
+patch 7100cbb7ec f9149408 f91ed408  # str x8, [x0, #0x2928] -> str x8, [x0, #0x3da8]
+patch 7100cbb7f8 b9693008 b97db008  # ldr w8, [x0, #0x2930] -> ldr w8, [x0, #0x3db0]
+patch 7100cbb814 b9293009 b93db009  # str w9, [x0, #0x2930] -> str w9, [x0, #0x3db0]
+patch 7100cbb850 3dca5001 3dcf7001  # ldr q1, [x0, #0x2940] -> ldr q1, [x0, #0x3dc0]
+patch 7100cbb880 f954500a f95e700a  # ldr x10, [x0, #0x28a0] -> ldr x10, [x0, #0x3ce0]
+patch 7100cbb884 52850409 52878409  # mov w9, #0x2820 -> mov w9, #0x3c20
+patch 7100cbb930 f9545008 f95e7008  # ldr x8, [x0, #0x28a0] -> ldr x8, [x0, #0x3ce0]
+patch 7100cbb938 f9145008 f91e7008  # str x8, [x0, #0x28a0] -> str x8, [x0, #0x3ce0]
+patch 7100cbb93c b9693008 b97db008  # ldr w8, [x0, #0x2930] -> ldr w8, [x0, #0x3db0]
+patch 7100cbc218 9284fff5 92877ff5  # mov x21, #-0x2800 -> mov x21, #-0x3c00
+patch 7100cbc224 f914941f f91ed41f  # str xzr, [x0, #0x2928] -> str xzr, [x0, #0x3da8]
+patch 7100cbc228 f914501f f91e701f  # str xzr, [x0, #0x28a0] -> str xzr, [x0, #0x3ce0]
+patch 7100cbc234 52850008 52878008  # mov w8, #0x2800 -> mov w8, #0x3c00
+patch 7100cbc2b8 9284fff5 92877ff5  # mov x21, #-0x2800 -> mov x21, #-0x3c00
+patch 7100cbc2c4 f914941f f91ed41f  # str xzr, [x0, #0x2928] -> str xzr, [x0, #0x3da8]
+patch 7100cbc2c8 f914501f f91e701f  # str xzr, [x0, #0x28a0] -> str xzr, [x0, #0x3ce0]
+patch 7100cbc2d4 52850308 52878308  # mov w8, #0x2818 -> mov w8, #0x3c18
+patch 7100cbc320 52852c01 5287bc01  # mov w1, #0x2960 -> mov w1, #0x3de0
+# Physics contact tracker: free stack +0x35c0 (2052 x u16), entries +0x5000 (2049 x 0x18), 0x20000 bytes (512 -> 2048 contacts).
+patch 710001bdfc 5286b800 52a00040  # mov w0, #0x35c0 -> mov w0, #0x20000
+patch 710001c99c 5286b801 52a00041  # mov w1, #0x35c0 -> mov w1, #0x20000
+patch 710001a0e0 52861089 5286a089  # mov w9, #0x3084 -> mov w9, #0x3504
+patch 710001a1c0 f108051f f120111f  # cmp x8, #0x201 -> cmp x8, #0x804
+patch 710001a1c8 52804008 52810008  # mov w8, #0x200 -> mov w8, #0x800
+patch 710001a1d0 79027a7f 91401660  # strh wzr, [x19, #0x13c] -> add x0, x19, #5, lsl #12
+patch 710001a1d4 b9013a7f f900081f  # str wzr, [x19, #0x138] -> str xzr, [x0, #0x10]
+patch 710001a250 79027a7f 9140166b  # strh wzr, [x19, #0x13c] -> add x11, x19, #5, lsl #12
+patch 710001a258 b9013a7f f900097f  # str wzr, [x19, #0x138] -> str xzr, [x11, #0x10]
+patch 710001a26c 52862e89 5286be89  # mov w9, #0x3174 -> mov w9, #0x35f4
+patch 710001a358 f108051f f120111f  # cmp x8, #0x201 -> cmp x8, #0x804
+patch 710001a360 52804008 52810008  # mov w8, #0x200 -> mov w8, #0x800
+patch 710001a8a0 9104a2b3 914016b3  # add x19, x21, #0x128 -> add x19, x21, #5, lsl #12
+patch 710001a8bc 52862808 5286b808  # mov w8, #0x3140 -> mov w8, #0x35c0
+patch 710001aaac 79427aa8 79402a68  # ldrh w8, [x21, #0x13c] -> ldrh w8, [x19, #0x14]
+patch 710001aab8 79027aa9 79002a69  # strh w9, [x21, #0x13c] -> strh w9, [x19, #0x14]
+patch 710001aac0 794272a8 79402268  # ldrh w8, [x21, #0x138] -> ldrh w8, [x19, #0x10]
+patch 710001ab60 79427408 91401408  # ldrh w8, [x0, #0x13a] -> add x8, x0, #5, lsl #12
+patch 710001ab64 340014e8 79402508  # cbz w8, #0x710001ae00 -> ldrh w8, [x8, #0x12]
+patch 710001ab68 d503237f 340014c8  # pacibsp -> cbz w8, #0x710001ae00
+patch 710001ab8c 9104a016 91401416  # add x22, x0, #0x128 -> add x22, x0, #5, lsl #12
+patch 710001b188 9104a279 91401679  # add x25, x19, #0x128 -> add x25, x19, #5, lsl #12
+patch 710001b1ec 79427669 79402729  # ldrh w9, [x19, #0x13a] -> ldrh w9, [x25, #0x12]
+patch 710001b378 79427408 91401415  # ldrh w8, [x0, #0x13a] -> add x21, x0, #5, lsl #12
+patch 710001b380 34000728 794026a8  # cbz w8, #0x710001b464 -> ldrh w8, [x21, #0x12]
+patch 710001b384 9104a275 34000708  # add x21, x19, #0x128 -> cbz w8, #0x710001b464
+patch 710001b464 52862e89 5286be89  # mov w9, #0x3174 -> mov w9, #0x35f4
+patch 710001b46c 79027a7f 79002abf  # strh wzr, [x19, #0x13c] -> strh wzr, [x21, #0x14]
+patch 710001b470 b9013a7f b90012bf  # str wzr, [x19, #0x138] -> str wzr, [x21, #0x10]
+patch 710001b558 f108051f f120111f  # cmp x8, #0x201 -> cmp x8, #0x804
+patch 710001b560 52804008 52810008  # mov w8, #0x200 -> mov w8, #0x800
+patch 710001b888 7942768b 91401689  # ldrh w11, [x20, #0x13a] -> add x9, x20, #5, lsl #12
+patch 710001b88c 3400016b 7940252b  # cbz w11, #0x710001b8b8 -> ldrh w11, [x9, #0x12]
+patch 710001b890 9104a289 3400014b  # add x9, x20, #0x128 -> cbz w11, #0x710001b8b8
+patch 710001b9f8 79427409 91401408  # ldrh w9, [x0, #0x13a] -> add x8, x0, #5, lsl #12
+patch 710001ba04 340001a9 79402509  # cbz w9, #0x710001ba38 -> ldrh w9, [x8, #0x12]
+patch 710001ba08 b940c28a 34000189  # ldr w10, [x20, #0xc0] -> cbz w9, #0x710001ba38
+patch 710001ba0c 9104a268 b940c28a  # add x8, x19, #0x128 -> ldr w10, [x20, #0xc0]
+patch 710001ba64 5286280b 5286b80b  # mov w11, #0x3140 -> mov w11, #0x35c0
+patch 710001c80c 52862809 5286b809  # mov w9, #0x3140 -> mov w9, #0x35c0
+patch 710001c814 79027a7f 9140166b  # strh wzr, [x19, #0x13c] -> add x11, x19, #5, lsl #12
+patch 710001c818 b9013a7f f900097f  # str wzr, [x19, #0x138] -> str xzr, [x11, #0x10]
+patch 710001c900 f108051f f120111f  # cmp x8, #0x201 -> cmp x8, #0x804
+patch 710001c908 52804008 52810008  # mov w8, #0x200 -> mov w8, #0x800
+# Heaps 2 and 4 (graphics / scene metadata 4 -> 16 MiB, gameplay / actors 40 -> 128 MiB). The master GPU heap (1668 MiB) and the GPU
+# buffer pool (320 MiB) are already larger here than PR 151's targets.
+patch 7100597e18 52a00801 52a02001  # mov w1, #0x400000 -> mov w1, #0x1000000
+patch 7100597e80 52a05001 52a10001  # mov w1, #0x2800000 -> mov w1, #0x8000000
+# Per-frame GPU instance buffer (512 -> 4096 batches) and param buffer (2048 -> 8192 slots).
+patch 7100ff1f90 52804002 52820002  # mov w2, #0x200 -> mov w2, #0x1000
+patch 7100ff1f94 52a00103 52a00803  # mov w3, #0x80000 -> mov w3, #0x400000
+patch 7100ff1f98 52804004 52820004  # mov w4, #0x200 -> mov w4, #0x1000
+patch 7100ff1f9c 52840005 52900005  # mov w5, #0x2000 -> mov w5, #0x8000
+patch 7100ff1fd0 52810002 52840002  # mov w2, #0x800 -> mov w2, #0x2000
+# Dynamic vertex / instance ring buffer (6 -> 64 MiB) and constant ring buffer (3 -> 16 MiB).
+patch 710106adf8 b9400101 52a08001  # ldr w1, [x8] -> mov w1, #0x4000000
+patch 710106ae38 b9400101 52a02001  # ldr w1, [x8] -> mov w1, #0x1000000
+# Dynamic grass arena (2.96 -> 72.26 MiB: tile bitset 256 KiB, tile cache 64 MiB, scratch 8 MiB).
+patch 7101060dd4 528b4401 52874401  # mov w1, #0x5a20 -> mov w1, #0x3a20
+patch 7101060dec 72a005e1 72a09081  # movk w1, #0x2f, lsl #16 -> movk w1, #0x484, lsl #16
+patch 7101060e00 91400808 91410008  # add x8, x0, #2, lsl #12 -> add x8, x0, #0x40, lsl #12
+patch 7101060e04 914bc809 52800201  # add x9, x0, #0x2f2, lsl #12 -> mov w1, #0x10
+patch 7101060e08 52800201 f9009e68  # mov w1, #0x10 -> str x8, [x19, #0x138]
+patch 7101060e0c f9009e68 8b015908  # str x8, [x19, #0x138] -> add x8, x8, x1, lsl #22
+patch 7101060e10 914b0808 8b014d09  # add x8, x0, #0x2c2, lsl #12 -> add x9, x8, x1, lsl #19
+patch 7101060e18 914bcc08 91400528  # add x8, x0, #0x2f3, lsl #12 -> add x8, x9, #1, lsl #12
+patch 7101060e5c 52a0058a 52a0800a  # mov w10, #0x2c0000 -> mov w10, #0x4000000
+# Geometry distance: squared camera distances times 1 / draw_distance^2, the model radius times draw_distance.
+inline 7101041f38
+inline 7101042858
+inline 71010e58f4
+inline 71010e59dc
+inline 71010e5ad8
+inline 71010e5bd4
+inline 71010e7f44
+inline 71010e813c
+inline 71010e6cc8     # the recursive variant of the secondary terrain draw
+inline 7101043740     # the map walker loops: on the fadd, both lane-0 inputs (the loop branches back past it)
+inline 7101046620
+inline 71010c8d4c     # model radius
+# Grass distance: range and tile radius.
+inline 710101e9a4
+inline 7101025dec
+inline 7101025fb4
+inline 7101026314
+inline 710101eed4     # tile radius
+inline 7101022dd4     # tile radius on the default path: 50.0 * grass_distance
+# Enemy and NPC distance: LOD component, spawner horizontal and vertical tests, projected-area cutoff.
+inline 710003c050
+inline 710056e7ac
+inline 710056e83c
+inline 71010305c8
+# Enemy budget (70 enemies and NPCs on the console): the budget and the five compares that test it (flags recomputed).
+inline 7100cbb604
+inline 7100cbb690
+inline 7100cbb6c4
+inline 7100cbb6f0
+inline 7100cbb72c
+inline 7100cbb770
+inline 7100cbb7c4     # spawner registration with a full table: evict the farthest idle spawner
+inline 710001aa28     # contact tracker: skip an optional contact when the pool is full
+inline 710001aa4c
+inline 71010259d0     # grass draw counts saturate at 65535 instead of wrapping
+inline 7101027de4
+inline 7101027e00
+inline 71010283cc
+inline 71010283dc
+inline 7101486388     # guest heap out of memory: keep the size and tag of the unlocked path
+inline 71014863bc     # ... and log it
+inline 71014865f8     # guest heap out of memory, locked path: log it
 
 # Notes
 #  - ASCII only: the lifter reads this file with the locale encoding, and a non-ASCII byte breaks the lift.

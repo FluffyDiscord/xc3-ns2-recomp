@@ -31,10 +31,27 @@ Every other line was found by cross-referencing a call site against its effect, 
 | site | how it was verified |
 |---|---|
 | `inline 7100010d08` (frame-step update) | the guest clock's real delta replaces the clamped `v0` (which is `interval × vsync period`, so at 120 Hz the game would run 2× fast); with the hook a walk covers the same world distance per second at 60 and 120 Hz, and cutscenes stay on their fixed step |
+| `entryhook 7101167ec0` (UI draw-list walker) | it draws one layout object and calls itself for each child object (`bl` at `+0x1168078`); recording the object per activation gives each UI draw its object tree, and the ultrawide UI fit then moves each group (a prompt's icon and label, a list's rows) as one: the title's corner texts, the options list and its highlight and the loader text land together in screenshots |
+| `inline 71010793d8`, `7101079554` (scene scale apply) | `+0x10792b0` stores the 3D scene scale at `RTmgr+0xabc/+0xac0` from a fixed branch (1.0 or 0.5, in `s0`) and a computed branch (the dynamic-resolution level's ladder entry, in `s8`/`s9`), the computed branch compares it with the stored one first and rebuilds the 3D set on a change, the fixed branch's compare ignores the value. The scale is against the full table size (3440x1440): 0.5 set before the computed compare and before the fixed store holds the scene at the upscaler's output size (1720x720) for `native` render quality (0.9 gave a 3096x1296 set, above the upscaler's 1720x720 output, which the game draws without its upscaler: a black scene). Not yet confirmed in play |
+| `entryhook 7101150760` (UI layout position setter) | it writes an object's x,y at `[obj+0x140]+0x10`; the marker projections reach it through the thunk `+0x1146e50` from `+0x7bdc40`, `+0x7be890`, `+0x8c1f3c`, `+0x8c2b9c` (enemy labels, name plates) and from `+0x648dd0` via `+0x708410` (quest markers). Recording those objects keeps the ultrawide UI fit from moving them to the screen edges |
 | `entryhook 71011f8950`, `71011fec50` (ScnObjCam) | the perspective setter and the projection updater both write the 16:9 constant 1.7778; with the hook the log shows the window aspect (e.g. 2.3889 at 3440×1440) and circles stay circles |
-| `inline 7100fec414`, `inline 7100fed068`, `7100fed098`, `7100fed180`, `entryhook 7101079770`, `710107a170`, `inline 71010749ac` | pinning the primary scene size: the render targets stay at the wanted size instead of the game's own re-derivation, and the reconstruction output is allocated at the size it is drawn at |
+| `inline 7100fec414`, `inline 7100fed068`, `7100fed098`, `7100fed180`, `entryhook 7101079770`, `710107a170` | pinning the primary scene size: the render targets stay at the wanted size instead of the game's own re-derivation |
+| `inline 71010749ac` (upscaler output remake) | `+0x1074950` remakes the upscaler's output only when the 3D size differs from the one it stored; at boot it made an 8x8 stand-in and stored the base size, so a 3D set at the base size (`native` render quality) kept the stand-in and DLSS refused it (`slEvaluateFeature failed`, a black scene). The handler lets the remake run when the stored output size is not the wanted one (`[[x19+8]+0x1914]`). Not yet confirmed in play |
 | `entryhook 7100f71b60` (tutorial queue type 8) | the queue entry read `+0x100` before type 2 was initialised; guarded, the tutorial prompt no longer faults at boot |
 | `entryhook 7100fa36e0` (game spinlock) | a busy spin on a guest word replaced with a yielding host exchange; the frame times stop showing the spin as stolen CPU |
+
+## Graphics options (PR 151)
+
+The "Graphics options" and "Draw, enemy and grass distance" blocks port jmars125/xc3-recomp pull request 151, whose
+patches target the Switch 1 2.2.1 `main` (build id `82D187FE...`). Version Tracking matched few renderer functions
+between the builds, so each site was found again by two independent anchors: strings (`gTBlurMask`, `dofpam`,
+`screen_effects`, shader uniform names such as `gOfs1` and `gShwTexSize`), distinctive constants (the 0x2960-byte
+PopBudgetManager, the 0x35c0-byte contact tracker, 70 enemies, 25.0 / 100.0 character shadow distances) and the same
+call graph and field layout, with struct offsets re-read from this binary. Every patch word was disassembled with
+capstone and checked against this `main`. The handlers are `arm_graphics_options` and `arm_distances` in
+`xc3/src/xc3_boot.cpp`.
+
+These sites are checked against the binary and in the boot log, not yet in play.
 
 ## What is *not* here
 

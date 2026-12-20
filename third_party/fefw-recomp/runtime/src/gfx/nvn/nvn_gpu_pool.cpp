@@ -1821,10 +1821,24 @@ void mirror_capture_begin(Frame& f) {
         if (vamm) {
             mem::ww::capture_poll(m.ww, pages);
         } else {   // heap pools: a written page faulted and lost its arm; armed again here before its bytes are read
-            mem::ww::take_written(m.ww, pages);
+            mem::ww::take_written(m.ww, pages);   // ascending
+            // One protection change per contiguous run instead of one per 4 KiB page: XC3's prologue writes ~3200 pages a frame and
+            // re-arming them one by one cost 20-40 ms a frame on Win32 (ported from oakosb/xc3-ns2-recomp 5dc11f2). A run the
+            // watcher refuses as a whole (a banned, guarded or foreign page in it) falls back to page by page, as before.
             size_t n = 0;
-            for (uint64_t p : pages)
-                if (any_chunk && arm_timed(m.ww, p, 1)) pages[n++] = p;
+            for (size_t run_start = 0; run_start < pages.size();) {
+                size_t run_end = run_start + 1;
+                while (run_end < pages.size() && pages[run_end] == pages[run_end - 1] + 1) ++run_end;
+                if (any_chunk) {
+                    if (arm_timed(m.ww, pages[run_start], run_end - run_start)) {
+                        for (size_t k = run_start; k < run_end; ++k) pages[n++] = pages[k];
+                    } else {
+                        for (size_t k = run_start; k < run_end; ++k)
+                            if (arm_timed(m.ww, pages[k], 1)) pages[n++] = pages[k];
+                    }
+                }
+                run_start = run_end;
+            }
             pages.resize(n);
         }
         if (pages.empty() || !any_chunk) continue;

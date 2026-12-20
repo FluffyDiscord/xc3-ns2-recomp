@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // HDR patch of XC3's tone map: the highlights from the scene (hdr_tonemap_patch.h, spirv_hdr_tonemap_scene).
+#include <algorithm>
 #include <cstring>
 #include <unordered_map>
 #include <vector>
@@ -12,10 +13,10 @@ namespace {
 enum : uint32_t {
     kOpExtInstImport = 11, kOpExtInst = 12, kOpEntryPoint = 15, kOpTypeInt = 21, kOpTypeFloat = 22, kOpTypeVector = 23, kOpTypeImage = 25,
     kOpTypeSampledImage = 27, kOpTypePointer = 32, kOpConstant = 43, kOpFunction = 54, kOpFunctionEnd = 56, kOpVariable = 59, kOpLoad = 61,
-    kOpStore = 62, kOpAccessChain = 65, kOpDecorate = 71, kOpCompositeConstruct = 80, kOpImageSampleImplicitLod = 87, kOpFSub = 131,
+    kOpStore = 62, kOpAccessChain = 65, kOpDecorate = 71, kOpCompositeConstruct = 80, kOpImageSampleImplicitLod = 87, kOpFAdd = 129, kOpFSub = 131,
     kOpFMul = 133, kOpFDiv = 136, kOpCompositeExtract = 81, kOpLabel = 248, kOpReturn = 253,
-    kGlslPow = 26, kGlslExp2 = 29, kGlslLog2 = 30, kGlslFMax = 40, kGlslFClamp = 43, kGlslFma = 50,
-    kExecFragment = 4, kDim3D = 2, kDecLocation = 30, kScOutput = 3, kScPrivate = 6,
+    kGlslFract = 10, kGlslPow = 26, kGlslExp2 = 29, kGlslLog2 = 30, kGlslFMin = 37, kGlslFMax = 40, kGlslFClamp = 43, kGlslFma = 50,
+    kExecFragment = 4, kDim3D = 2, kDecBuiltIn = 11, kDecLocation = 30, kBuiltInFragCoord = 15, kScInput = 1, kScOutput = 3, kScPrivate = 6,
 };
 
 struct Inst {
@@ -33,8 +34,9 @@ uint32_t float_bits(float f) {
 
 }  // namespace
 
-bool spirv_hdr_tonemap_scene(const std::vector<uint32_t>& in, std::vector<uint32_t>& out) {
+bool spirv_hdr_tonemap_scene(const std::vector<uint32_t>& in, std::vector<uint32_t>& out, SceneToneMapPatch patch) {
     if (in.size() < 8 || in[0] != 0x07230203u) return false;
+    if (!patch.highlights && !patch.deband) return false;
     std::vector<Inst> insts;
     std::unordered_map<uint32_t, size_t> def;   // result id -> instruction (the kinds the match follows)
     for (size_t i = 5; i < in.size();) {
@@ -191,9 +193,17 @@ bool spirv_hdr_tonemap_scene(const std::vector<uint32_t>& in, std::vector<uint32
     for (const Inst& n : insts)
         if (n.op == kOpStore && n.len == 3 && in[n.pos + 1] == alpha_ptr) alpha_one = in[n.pos + 2] == c1;
     if (!alpha_one) return false;
-    size_t first_fn = SIZE_MAX;
-    for (size_t k = 0; k < insts.size() && first_fn == SIZE_MAX; ++k)
-        if (insts[k].op == kOpFunction) first_fn = k;
+    size_t first_fn = SIZE_MAX, first_decorate = SIZE_MAX;
+    for (size_t k = 0; k < insts.size(); ++k) {
+        if (insts[k].op == kOpFunction && first_fn == SIZE_MAX) first_fn = k;
+        if (insts[k].op == kOpDecorate && first_decorate == SIZE_MAX) first_decorate = k;
+    }
+    // deband: the pixel position, from the module's FragCoord input or a new one
+    uint32_t frag_coord = 0;
+    for (const Inst& n : insts) {
+        const uint32_t* w = &in[n.pos];
+        if (n.op == kOpDecorate && n.len == 4 && w[2] == kDecBuiltIn && w[3] == kBuiltInFragCoord) frag_coord = w[1];
+    }
 
     // new ids
     uint32_t bound = in[3];
@@ -202,9 +212,18 @@ bool spirv_hdr_tonemap_scene(const std::vector<uint32_t>& in, std::vector<uint32
     const uint32_t cKnee = bound++, cKnee2 = bound++, cInvStep = bound++, cGamma = bound++, cInvGamma = bound++, cEps = bound++, cSharp = bound++;
     const struct { uint32_t id; float v; } consts[] = {{cKnee, kKnee}, {cKnee2, kKnee * 1.25f}, {cInvStep, 1.0f / (kKnee * 0.25f)}, {cGamma, 2.2f},
                                                        {cInvGamma, 1.0f / 2.2f}, {cEps, 1e-4f}, {cSharp, 1000.0f}};
+    const bool new_frag_coord = patch.deband && !frag_coord;
+    const uint32_t p_in_v4 = new_frag_coord ? bound++ : 0;
+    if (new_frag_coord) frag_coord = bound++;
+    // interleaved gradient noise: fract(52.98 * fract(dot(p, (0.0671, 0.00584)))), twice (the second at p + (17, 31)) for a triangular sum
+    const uint32_t cIgnX = bound++, cIgnY = bound++, cIgnZ = bound++, cIgnOffset = bound++, cSteps = bound++, cStep = bound++;
+    const uint32_t cEncode = bound++, cDecode = bound++;
+    const struct { uint32_t id; float v; } noise_consts[] = {{cIgnX, 0.06711056f}, {cIgnY, 0.00583715f}, {cIgnZ, 52.9829189f},
+                                                             {cIgnOffset, 17.0f * 0.06711056f + 31.0f * 0.00583715f}, {cSteps, 255.0f},
+                                                             {cStep, 1.0f / 255.0f}, {cEncode, 1.0f / 2.2f}, {cDecode, 2.2f}};
 
     out.clear();
-    out.reserve(in.size() + 160);
+    out.reserve(in.size() + 220);
     out.insert(out.end(), in.begin(), in.begin() + 5);
     auto emit = [&](std::initializer_list<uint32_t> words, uint32_t op) {
         out.push_back((static_cast<uint32_t>(words.size() + 1) << 16) | op);
@@ -218,20 +237,83 @@ bool spirv_hdr_tonemap_scene(const std::vector<uint32_t>& in, std::vector<uint32
         out.push_back(fn);
         out.insert(out.end(), args.begin(), args.end());
     };
+    // one 8-bit step of triangular noise on each written channel, scaled down to none at 0 and at 1 and above (black, white and highlights
+    // stay). The step is one of the 8-bit sRGB picture the window shows: XC3 writes linear colour into a float target (B10G11R11 on the
+    // Switch 2), so the noise is added gamma-encoded (2.2) and decoded again, else it would be a dozen steps in the darks.
+    auto emit_deband = [&] {
+        const uint32_t pos = bound++, x = bound++, y = bound++, xs = bound++, dot = bound++, dot2 = bound++;
+        emit({t_v4, pos, frag_coord}, kOpLoad);
+        emit({t_float, x, pos, 0}, kOpCompositeExtract);
+        emit({t_float, y, pos, 1}, kOpCompositeExtract);
+        emit({t_float, xs, x, cIgnX}, kOpFMul);
+        ext(dot, kGlslFma, {y, cIgnY, xs});
+        emit({t_float, dot2, dot, cIgnOffset}, kOpFAdd);
+        auto ign = [&](uint32_t d) {
+            const uint32_t f = bound++, s = bound++, r = bound++;
+            ext(f, kGlslFract, {d});
+            emit({t_float, s, f, cIgnZ}, kOpFMul);
+            ext(r, kGlslFract, {s});
+            return r;
+        };
+        const uint32_t n1 = ign(dot), n2 = ign(dot2), sum = bound++, noise = bound++;
+        emit({t_float, sum, n1, n2}, kOpFAdd);
+        emit({t_float, noise, sum, c1}, kOpFSub);
+        for (int c = 0; c < 3; ++c) {
+            const uint32_t ptr = bound++, lin = bound++, pos = bound++, col = bound++, inv = bound++, edge = bound++, steps = bound++,
+                           room = bound++, d = bound++, dithered = bound++, res = bound++;
+            emit({p_out_f, ptr, out_var, idx[c]}, kOpAccessChain);
+            emit({t_float, lin, ptr}, kOpLoad);
+            ext(pos, kGlslFMax, {lin, c0});
+            ext(col, kGlslPow, {pos, cEncode});
+            emit({t_float, inv, c1, col}, kOpFSub);
+            ext(edge, kGlslFMin, {col, inv});
+            emit({t_float, steps, edge, cSteps}, kOpFMul);
+            ext(room, kGlslFClamp, {steps, c0, c1});
+            emit({t_float, d, room, noise}, kOpFMul);
+            ext(dithered, kGlslFma, {d, cStep, col});
+            ext(res, kGlslPow, {dithered, cDecode});
+            emit({ptr, res}, kOpStore);
+        }
+    };
     const bool interface_all = in[1] >= 0x00010400u;   // SPIR-V 1.4+: every global the entry point uses is in its interface
+    std::vector<uint32_t> interface_add;
+    if (patch.highlights && interface_all) interface_add.insert(interface_add.end(), {var[0], var[1], var[2]});
+    if (patch.deband) {   // an Input is listed in every version: a FragCoord the module declares but never read may be missing there
+        const Inst& entry = insts[entry_inst];
+        size_t operand = entry.pos + 3;   // past the execution model and the function: the name, then the interface
+        while (operand < entry.pos + entry.len && (in[operand] >> 24) != 0) ++operand;
+        const auto listed = std::find(in.begin() + static_cast<std::ptrdiff_t>(operand + 1),
+                                      in.begin() + static_cast<std::ptrdiff_t>(entry.pos + entry.len), frag_coord);
+        if (new_frag_coord || listed == in.begin() + static_cast<std::ptrdiff_t>(entry.pos + entry.len)) interface_add.push_back(frag_coord);
+    }
     for (size_t k = 0; k < insts.size(); ++k) {
         const Inst& n = insts[k];
         const auto copy = [&] { out.insert(out.end(), in.begin() + static_cast<std::ptrdiff_t>(n.pos), in.begin() + static_cast<std::ptrdiff_t>(n.pos + n.len)); };
-        if (k == entry_inst && interface_all) {
-            out.push_back(((n.len + 3) << 16) | n.op);
+        if (k == entry_inst && !interface_add.empty()) {
+            out.push_back(((n.len + static_cast<uint32_t>(interface_add.size())) << 16) | n.op);
             out.insert(out.end(), in.begin() + static_cast<std::ptrdiff_t>(n.pos + 1), in.begin() + static_cast<std::ptrdiff_t>(n.pos + n.len));
-            out.insert(out.end(), {var[0], var[1], var[2]});
+            out.insert(out.end(), interface_add.begin(), interface_add.end());
             continue;
         }
-        if (k == first_fn) {   // globals: the Private float pointer, the constants, the three channel variables
-            emit({p_priv, kScPrivate, t_float}, kOpTypePointer);
-            for (const auto& c : consts) emit({t_float, c.id, float_bits(c.v)}, kOpConstant);
-            for (uint32_t v : var) emit({p_priv, v, kScPrivate, c0}, kOpVariable);
+        if (k == first_decorate && new_frag_coord) emit({frag_coord, kDecBuiltIn, kBuiltInFragCoord}, kOpDecorate);
+        if (k == first_fn) {   // globals: the Private float pointer, the constants, the three channel variables, the noise's constants and input
+            if (patch.highlights) {
+                emit({p_priv, kScPrivate, t_float}, kOpTypePointer);
+                for (const auto& c : consts) emit({t_float, c.id, float_bits(c.v)}, kOpConstant);
+                for (uint32_t v : var) emit({p_priv, v, kScPrivate, c0}, kOpVariable);
+            }
+            if (patch.deband) {
+                for (const auto& c : noise_consts) emit({t_float, c.id, float_bits(c.v)}, kOpConstant);
+                if (new_frag_coord) {
+                    emit({p_in_v4, kScInput, t_v4}, kOpTypePointer);
+                    emit({p_in_v4, frag_coord, kScInput}, kOpVariable);
+                }
+            }
+        }
+        if (n.op == kOpReturn && k > fn_begin && k < fn_end && !patch.highlights) {
+            emit_deband();
+            copy();
+            continue;
         }
         if (n.op == kOpReturn && k > fn_begin && k < fn_end) {
             // sdr(v): the game's own response to a grey of scene value v (its shaper and LUT), display-linear
@@ -282,10 +364,12 @@ bool spirv_hdr_tonemap_scene(const std::vector<uint32_t>& in, std::vector<uint32
                 emit({t_float, res[c], col[c], sc}, kOpFMul);
                 emit({ptr[c], res[c]}, kOpStore);
             }
+            if (patch.deband) emit_deband();
             copy();
             continue;
         }
         copy();
+        if (!patch.highlights) continue;
         for (size_t c = 0; c < 3; ++c)   // after each clamp: keep its input, the scene channel times the exposure
             if (k == clamps[c]) emit({var[c], in[n.pos + 5]}, kOpStore);
     }

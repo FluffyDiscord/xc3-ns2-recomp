@@ -170,6 +170,7 @@ struct Texture : Obj {
     uint32_t dbg_frame = 0;
     std::atomic<bool> cpu_dirty{true};      // the CPU may have written the storage since the last upload
     std::atomic<bool> destroyed{false};     // finalized by the game
+    bool released = false;                  // render thread only: its image reference was given back (gpu::tex_release); a later use borrows
     // Background preparation of the upload data (nvn_texprep.cpp). prep_gen counts the CPU-write notifications; a prepared result is only used
     // when the count has not moved since the job read the storage.
     std::atomic<uint32_t> prep_gen{0};

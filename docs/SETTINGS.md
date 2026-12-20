@@ -45,6 +45,33 @@ Default controls (`controls.ini`, `[bindings.all]`):
 Settings that exist in both files are noted in the file itself; where they disagree, the `nxrt.ini` value wins and
 the F1 page will not stick, so leave those lines commented out unless you mean to pin them.
 
+## Graphics Options
+
+If you want to change the game's look beyond the console's, set these `[xc3]` keys in `nxrt.ini` (the launcher's
+Graphics options section writes them). Each default is the console's look, and the game reads them at start:
+
+| key | default | what it does |
+|---|---|---|
+| `motion_blur` | `1` | `0` removes the blur of fast camera turns |
+| `depth_of_field` | `1` | `0` keeps the background sharp |
+| `sharp_depth_of_field` | `0` | `1` narrows the depth of field blur |
+| `sharpening` | `1` | `0` to `2`: strength of the game's own sharpening of the 3D picture (`0` turns it off) |
+| `screen_effects` | `1` | `0` removes the screen effects of cutscenes and events, chromatic aberration among them |
+| `max_lod` | `0` | `1` keeps models and terrain at their detailed versions farther away |
+| `better_shadows` | `0` | `1` tightens the shadow filter and the cascades near the camera |
+| `shadow_resolution` | `1` | `2` or `4`: shadow maps that many times larger (x4 needs about 2 GB of video memory) |
+| `shadow_distance` | `1` | `1` to `4`: how far shadows reach |
+| `draw_distance` | `1` | `0.5` to `10`: how far terrain, props and buildings are drawn |
+| `enemy_distance` | `1` | `0.5` to `3`: how far enemies and people appear (above `1`, more can be out at once) |
+| `grass_distance` | `1` | `0.5` to `10`: how far grass reaches |
+
+The game always has room for the larger distances: its spawner table, physics contact pool, two heaps, GPU
+instance buffers and grass arena are larger than the console's, as in the pull request.
+
+Two more picture options live elsewhere: `[dlss] upscaler = cmaa2` anti-aliases each frame without a history
+(no ghosting), and `[display] deband` in `controls.ini` (on by default) hides the colour bands in dark skies and
+fog in SDR. These options are ported from jmars125's xc3-recomp pull request 151.
+
 ## Adding a setting
 
 1. **Default**: the field and its factory value in `play_types.h` (`Settings` and the section struct).

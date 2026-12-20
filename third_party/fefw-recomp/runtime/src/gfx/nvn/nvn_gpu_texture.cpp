@@ -83,6 +83,8 @@ struct TexGpu {
     VkImageView last_req_view = VK_NULL_HANDLE;
     bool last_req_valid = false;
     int refs = 1;                                      // texture objects over the same storage share one image (render thread)
+    int owners = 1;                                    // the live (not yet released) texture objects among them (tex_release)
+    std::vector<Ref<Texture>> borrowers;               // released texture objects drawn through this image, let go with the last owner
     struct SparseState* sparse = nullptr;               // a sparse-residency image (a big texture of a virtual pool), else null
     // CPU-streamed textures (tex_ensure_current): uploads for CPU writes that came at most kStreamGap presents apart, in a row
     uint32_t cpu_streak = 0, cpu_upload_at = 0;
@@ -726,11 +728,25 @@ TexGpu* tex_or_null(Texture* t, float want_scale = 1.0f) {
             // object); what the image holds is as current for this object as for the one it was made for
             t->gpu = ag;
             ++ag->refs;
+            if (t->released) {   // a finalized texture still in a pool: borrow, so the last owner's release gives this reference back too
+                std::vector<Ref<Texture>>& borrowers = ag->borrowers;
+                borrowers.erase(std::remove_if(borrowers.begin(), borrowers.end(),
+                                               [](const Ref<Texture>& b) { return b->refs.load(std::memory_order_relaxed) == 1; }),
+                                borrowers.end());   // borrowers nothing else holds any more
+                borrowers.push_back(Ref<Texture>::share(t));
+            } else {
+                ++ag->owners;
+            }
             if (ag->uploaded || ag->gpu_written) t->cpu_dirty.store(false);
             static int logged = 0;
             if (logged++ < 20) NXLOG_I(kTag, "texture %u shares the image of texture %u (the same storage)", t->id, alias->id);
             return ag;
         }
+    }
+    if (t->released) {   // finalized, and no live texture shares its storage: an image of its own would have no owner to release it
+        static int logged = 0;
+        if (logged++ < 5) NXLOG_I(kTag, "texture %u: finalized and still in a pool, drawn as missing", t->id);
+        return nullptr;
     }
     NXFT_MIN("tex.create", 30000);
     TexGpu* g = create_texture_gpu(t, want_scale);
@@ -749,6 +765,19 @@ struct QualityScales {
     int base_out_w = 1920, base_out_h = 1080;
     int base_scene_w = 1280, base_scene_h = 720;
 };
+// The game module holds the game's 3D scene at a fixed share of the output base (XC3 native: 1.0, its scale apply pinned): every target of
+// that set, down to the quarter-size effect masks, then takes the output scale over that share, so the upscaler's input is the
+// output size exactly.
+static void hold_scene_at_output(QualityScales& r) {
+    const float share = nxrt::gfx::tuning().engine_scene_share.load(std::memory_order_relaxed);
+    if (!(share > 0.0f)) return;
+    r.base_scene_w = static_cast<int>(std::lround(r.base_out_w * share));
+    r.base_scene_h = static_cast<int>(std::lround(r.base_out_h * share));
+    r.scene = r.out / share;
+    NXLOG_I(kTag, "render quality %s: the game holds its 3D scene at %dx%d (%.2f of the output base %dx%d), scene scale %.4f", r.key,
+            r.base_scene_w, r.base_scene_h, static_cast<double>(share), r.base_out_w, r.base_out_h, static_cast<double>(r.scene));
+}
+
 const QualityScales& quality_scales() {
     static const QualityScales q = [] {
         QualityScales r;
@@ -779,6 +808,7 @@ const QualityScales& quality_scales() {
                 r.scene = static_cast<float>(std::min(sh, sw));
                 r.out = static_cast<float>(static_cast<double>(r.out_h) / static_cast<double>(r.base_out_h));
             }
+            hold_scene_at_output(r);
             NXLOG_I(kTag, "render quality %s at ultrawide %dx%d (dlss base %dx%d, scene base %dx%d): scene scale %.3f, output scale %.3f ([upscale] render_quality)",
                     r.key, uw_w, uw_h, r.base_out_w, r.base_out_h, r.base_scene_w, r.base_scene_h,
                     static_cast<double>(r.scene), static_cast<double>(r.out));
@@ -797,6 +827,7 @@ const QualityScales& quality_scales() {
                 NXLOG_I(kTag, "render quality %s: the game builds its 3D targets at scene scale %.3f itself, NVN keeps them at 1.000", r.key, scene);
                 r.scene = 1.0f;
             }
+            hold_scene_at_output(r);
         }
         NXLOG_I(kTag, "render quality %s at a %dp output: scene scale %.3f, output scale %.3f ([upscale] render_quality)", r.key, r.out_h,
                 static_cast<double>(r.scene), static_cast<double>(r.out));
@@ -935,6 +966,12 @@ float attachment_scale(const Texture& t) {
     static const bool readable_rt = nxrt::config_get_bool("nvn", "cpu_readable_rt", true);
     if (readable_rt && texture_is_cpu_readable_rt(t)) return 1.0f;   // the game reads its texels: they stay the NVN size
     if (t.engine_3d) return 1.0f;   // [xc3] engine_scale: the game made it at its size already (not a 1920-wide output-side target)
+    // the game module's shadow resolution ([xc3] shadow_resolution): its cascade, tile and character shadow maps are square single-level DEPTH16
+    const TextureBuilderInfo& tb = t.b;
+    const int shadow_scale = gfx::tuning().shadow_map_scale.load(std::memory_order_relaxed);
+    const bool shadow_map = tb.format == NVN_FORMAT_DEPTH16 && tb.target == NVN_TEXTURE_TARGET_2D && tb.samples <= 1 && tb.levels == 1 &&
+                            tb.depth <= 1 && tb.width == tb.height && tb.width >= 512;
+    if (shadow_scale > 1 && shadow_map) return static_cast<float>(shadow_scale);
     const float scene = render_scale_now(), out = output_scale_now();
     static const int cfg_out_min = static_cast<int>(nxrt::config_get_int("gfx", "output_min_width", 1920));
     static const bool has_cfg_out_min = nxrt::config_has("gfx", "output_min_width");
@@ -2585,6 +2622,28 @@ VkSampler sampler_for(const SamplerInfo& game_sampler) {
     return v;
 }
 
+// A texture the game finalized gives its image reference back. Texture objects over the same storage share one image; the image stays for
+// them, and the last owner's release also lets go of every borrower (a finalized texture whose pool entry stays registered and is drawn
+// through the live image), or the image outlives its owners as long as that stale entry does (sets of 8192x8192 shadow maps piling up
+// until video memory runs out). Ported from oakosb/xc3-ns2-recomp d7f069e (from metrist38/fefw-recomp 83538ad, GPL-3.0-or-later).
+void tex_release(Texture* t) {
+    t->released = true;
+    TexGpu* img = t->gpu;
+    if (!img) return;
+    t->gpu = nullptr;
+    pool_texture_remade(t);
+    // bookkeeping first: destroy_texture_gpu runs tex_destroy at once when the back end is down, and img is gone after that
+    const bool last_owner = --img->owners <= 0;
+    std::vector<Ref<Texture>> borrowers;
+    if (last_owner) borrowers.swap(img->borrowers);
+    destroy_texture_gpu(img);   // t's reference
+    for (const Ref<Texture>& borrower : borrowers) {
+        borrower->gpu = nullptr;
+        pool_texture_remade(borrower.get());
+        destroy_texture_gpu(img);   // the borrower's reference
+    }
+}
+
 void tex_destroy(TexGpu* g) {
     if (!g) return;
     if (--g->refs > 0) return;   // another texture object over the same storage still uses the image
@@ -2593,6 +2652,7 @@ void tex_destroy(TexGpu* g) {
         if (!g_live_set.erase(g)) return;   // already destroyed by tex_shutdown
     }
     g_gauge_textures_live.sub(1);
+    for (const Ref<Texture>& borrower : g->borrowers) borrower->gpu = nullptr;   // still listed only at shutdown
     for (auto& kv : g->views) { vkDestroyImageView(vkdev(), kv.second, nullptr); vk_gauge_image_views().sub(1); }
     g->views.clear();
     if (g->img) g_live_images.fetch_sub(1);

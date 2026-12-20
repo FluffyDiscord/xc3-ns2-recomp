@@ -157,6 +157,8 @@ public:
     CmdList() : Obj(kKind) {}
     CmdBytes bytes;
     std::vector<Ref<Obj>> held;           // objects the payloads point to
+    std::vector<Sync*> fence_syncs;       // FenceSync targets (kept alive by held), armed by gpu::submit() on the game's thread
+    std::vector<uint64_t> called_handles; // CallCommands targets, whose fence syncs submit() arms too
     uint64_t handle = 0;                  // NVNcommandHandle (0 until EndRecording)
     uint32_t record_count = 0;
     uint32_t draw_count = 0;
@@ -204,7 +206,14 @@ public:
         o->ref();
         held.emplace_back(o);
     }
-    void reset() { bytes.clear(); held.clear(); record_count = draw_count = 0; handle = 0; }
+    void reset() {
+        bytes.clear();
+        held.clear();
+        fence_syncs.clear();
+        called_handles.clear();
+        record_count = draw_count = 0;
+        handle = 0;
+    }
 
 private:
     inline void charge_fast(Op op, uint32_t blob_size);
@@ -310,7 +319,8 @@ inline bool is_overflow_addr(uint64_t a) { return a >= kOverflowAddrBase; }
 // Handle table: handle -> list. Lists live until the game records over their command memory, the memory pool goes away, or
 // the command buffer is finalized (nvn_cmd_handles.cpp).
 uint64_t handle_register(Ref<CmdList> list);
-Ref<CmdList> handle_lookup(uint64_t handle);
+// counted: the lookup is a call of the list (CmdList::calls, the missing-handle count); false for bookkeeping lookups
+Ref<CmdList> handle_lookup(uint64_t handle, bool counted = true);
 void handle_release(uint64_t handle);            // the game finalized the handle (nvnDeviceFinalizeCommandHandle)
 void handle_release_unbacked(uint64_t handle);   // drops the handle only when its list has no region in the game's command memory
 void handles_release_pool(const MemoryPool* pool);

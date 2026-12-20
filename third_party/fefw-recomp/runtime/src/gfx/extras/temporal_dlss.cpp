@@ -112,7 +112,7 @@ sl::float4x4 mat(const float* cm) {   // column-major column-vector matrix -> St
     return m;
 }
 
-// [dlss] preset: default | J | K (any mode) | L | M (Performance / Ultra Performance only). Switchable live.
+// [dlss] preset: default | J | K | L | M, in every mode. Switchable live.
 std::atomic<int> g_dlss_preset{-1};          // -1: not read yet; else a sl::DLSSPreset value
 std::atomic<uint32_t> g_dlss_preset_epoch{0};
 int parse_dlss_preset(std::string v) {
@@ -139,14 +139,12 @@ const char* dlss_preset_label(sl::DLSSPreset p) {
         default: return "default";
     }
 }
-// The model a mode actually gets (options()): L / M only reach Performance and Ultra Performance.
+// The model a mode actually gets (options()).
 std::string dlss_preset_in_mode(sl::DLSSMode m, bool native_input) {
     const sl::DLSSPreset p = dlss_preset_now();
     const bool lm = p == sl::DLSSPreset::ePresetL || p == sl::DLSSPreset::ePresetM;
     const bool perf = m == sl::DLSSMode::eMaxPerformance || m == sl::DLSSMode::eUltraPerformance;
     if (native_input && perf && (lm || p == sl::DLSSPreset::eDefault)) return "K (this output also gets native-size input)";
-    if (lm && m != sl::DLSSMode::eMaxPerformance && m != sl::DLSSMode::eUltraPerformance)
-        return std::string("default (") + dlss_preset_label(p) + " is for Performance / Ultra Performance only)";
     return dlss_preset_label(p);
 }
 
@@ -306,11 +304,9 @@ private:
         o.outputHeight = out.height;
         o.colorBuffersHDR = hdr ? sl::Boolean::eTrue : sl::Boolean::eFalse;
         o.useAutoExposure = auto_exposure ? sl::Boolean::eTrue : sl::Boolean::eFalse;
-        // J and K go to every mode. L and M are the Ultra Performance / Performance models: on DLAA at 4K they drew rows of black lines
-        // across the picture and cost frame time (2026-11-22, RTX 5090), so they apply to those two modes only and the rest keep default.
+        // The chosen model goes to every mode, L and M on DLAA included (they cost more frame time there than J or K).
         const sl::DLSSPreset p = dlss_preset_now();
-        if (p == sl::DLSSPreset::ePresetL || p == sl::DLSSPreset::ePresetM) o.performancePreset = o.ultraPerformancePreset = p;
-        else o.dlaaPreset = o.qualityPreset = o.balancedPreset = o.performancePreset = o.ultraPerformancePreset = o.ultraQualityPreset = p;
+        o.dlaaPreset = o.qualityPreset = o.balancedPreset = o.performancePreset = o.ultraPerformancePreset = o.ultraQualityPreset = p;
         if (native_input && p != sl::DLSSPreset::ePresetJ) o.performancePreset = o.ultraPerformancePreset = sl::DLSSPreset::ePresetK;
         return o;
     }

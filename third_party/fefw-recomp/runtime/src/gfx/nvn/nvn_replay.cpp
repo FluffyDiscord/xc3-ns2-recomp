@@ -1618,41 +1618,25 @@ void set_viewports_and_scissors() {
         NXLOG_I(kTag, "ultrawide: centering window-target 2D UI to 16:9 (x=%.0f y=%.0f w=%.0f h=%.0f inside %ux%u)",
                 uw_pad_x, uw_pad_y, uw_ui_w, uw_ui_h, gvi.base_w, gvi.base_h);
     }
-    if (is_uw_window && (nxrt::media::media_film_active() || !hudless_scene_drawn_this_frame()) && !hudless_pillarbox_cleared()) {
+    // The window outside its 16:9 picture goes black while a film plays, and in frames without a scene when the UI is centred here
+    // (a game whose own UI fills the window keeps it). Sized from the window target itself: the scene base differs from it (1720x720
+    // inside 3440x1440), and while a film plays it is not the window's shape at all.
+    const bool on_window = P.ncolor == 1 && hudless_is_window_texture(P.color[0].tex);
+    const bool unscened_centred = center_ui && !hudless_scene_drawn_this_frame();
+    if (on_window && (nxrt::media::media_film_active() || unscened_centred) && !hudless_pillarbox_cleared()) {
         const int32_t ext_w = static_cast<int32_t>(P.extent.width);
         const int32_t ext_h = static_cast<int32_t>(P.extent.height);
+        const float window_aspect = ext_h > 0 ? static_cast<float>(ext_w) / static_cast<float>(ext_h) : 16.0f / 9.0f;
         VkClearRect rects[2] = {};
         uint32_t nrects = 0;
-        if (is_wide) {
-            const int32_t pad_x_px = static_cast<int32_t>(std::lround(uw_pad_x));
-            const int32_t ui_w_px = static_cast<int32_t>(std::lround(uw_ui_w));
-            const uint32_t clr_h = static_cast<uint32_t>(std::max<int32_t>(0, std::min<int32_t>(static_cast<int32_t>(gvi.base_h), ext_h)));
-            if (clr_h > 0) {
-                const int32_t lw = std::max<int32_t>(0, std::min<int32_t>(pad_x_px, ext_w));
-                if (lw > 0) {
-                    rects[nrects++] = {{{0, 0}, {static_cast<uint32_t>(lw), clr_h}}, 0, 1};
-                }
-                const int32_t rx = pad_x_px + ui_w_px;
-                const int32_t rw = std::max<int32_t>(0, ext_w - rx);
-                if (rx >= 0 && rw > 0) {
-                    rects[nrects++] = {{{rx, 0}, {static_cast<uint32_t>(rw), clr_h}}, 0, 1};
-                }
-            }
-        } else {
-            const int32_t pad_y_px = static_cast<int32_t>(std::lround(uw_pad_y));
-            const int32_t ui_h_px = static_cast<int32_t>(std::lround(uw_ui_h));
-            const uint32_t clr_w = static_cast<uint32_t>(std::max<int32_t>(0, std::min<int32_t>(static_cast<int32_t>(gvi.base_w), ext_w)));
-            if (clr_w > 0) {
-                const int32_t th = std::max<int32_t>(0, std::min<int32_t>(pad_y_px, ext_h));
-                if (th > 0) {
-                    rects[nrects++] = {{{0, 0}, {clr_w, static_cast<uint32_t>(th)}}, 0, 1};
-                }
-                const int32_t by = pad_y_px + ui_h_px;
-                const int32_t bh = std::max<int32_t>(0, ext_h - by);
-                if (by >= 0 && bh > 0) {
-                    rects[nrects++] = {{{0, by}, {clr_w, static_cast<uint32_t>(bh)}}, 0, 1};
-                }
-            }
+        if (window_aspect > 1.85f) {
+            const int32_t pad_x = static_cast<int32_t>(std::lround((ext_w - ext_h * (16.0f / 9.0f)) * 0.5f));
+            rects[nrects++] = {{{0, 0}, {static_cast<uint32_t>(pad_x), static_cast<uint32_t>(ext_h)}}, 0, 1};
+            rects[nrects++] = {{{ext_w - pad_x, 0}, {static_cast<uint32_t>(pad_x), static_cast<uint32_t>(ext_h)}}, 0, 1};
+        } else if (window_aspect < 1.72f) {
+            const int32_t pad_y = static_cast<int32_t>(std::lround((ext_h - ext_w * (9.0f / 16.0f)) * 0.5f));
+            rects[nrects++] = {{{0, 0}, {static_cast<uint32_t>(ext_w), static_cast<uint32_t>(pad_y)}}, 0, 1};
+            rects[nrects++] = {{{0, ext_h - pad_y}, {static_cast<uint32_t>(ext_w), static_cast<uint32_t>(pad_y)}}, 0, 1};
         }
         if (nrects > 0) {
             VkClearAttachment att = {};
@@ -1896,18 +1880,21 @@ struct SpoolSnap {
         uint64_t version = ~0ull;
         uint64_t lru = 0;
         int aniso = -1;
-        float bias = 1e9f;
+        float bias = 1e9f, up_bias = 1e9f;   // the tuning the cached VkSamplers were made with (tuned_sampler)
         std::vector<Entry> entries;
         void clear() { pool = Ref<SamplerPool>(); version = ~0ull; lru = 0; entries.clear(); }
         void sync_one(SamplerPool* sp) {
             const uint64_t v = sp->version_atomic.load(std::memory_order_acquire);
             const int a = nxrt::gfx::tuning().anisotropy.load(std::memory_order_relaxed);
             const float b = nxrt::gfx::tuning().lod_bias.load(std::memory_order_relaxed);
-            if (pool.get() == sp && version == v && aniso == a && bias == b) return;
+            const float u = nxrt::gfx::tuning().upscale_lod_bias.load(std::memory_order_relaxed);
+            const bool same_tuning = aniso == a && bias == b && up_bias == u;
+            if (pool.get() == sp && version == v && same_tuning) return;
             if (pool.get() == sp && version == v) {
                 for (Entry& e : entries) e.vk = VK_NULL_HANDLE;
                 aniso = a;
                 bias = b;
+                up_bias = u;
                 return;
             }
             std::shared_lock<std::shared_mutex> lk(sp->lock);
@@ -1925,7 +1912,7 @@ struct SpoolSnap {
                         entries[id].vk = VK_NULL_HANDLE;
                     }
                 }
-                if (aniso != a || bias != b) {
+                if (!same_tuning) {
                     for (Entry& e : entries) e.vk = VK_NULL_HANDLE;
                 }
             } else {
@@ -1940,6 +1927,7 @@ struct SpoolSnap {
             version = nv;
             aniso = a;
             bias = b;
+            up_bias = u;
         }
     };
     static constexpr int kSlots = 4;
@@ -4240,7 +4228,9 @@ bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
             k.binding = static_cast<uint8_t>(a->stream & 15);
             k.offset = static_cast<uint16_t>(a->relative_offset);
             k.format = f;
-            key.binding_instance[k.binding] = S.stream[k.binding].divisor > 0 ? 1 : 0;
+            const int divisor = S.stream[k.binding].divisor;
+            key.binding_instance[k.binding] = divisor > 0 ? 1 : 0;
+            key.binding_divisor[k.binding] = divisor > 1 ? static_cast<uint32_t>(divisor) : 0u;
         }
     }
     if (nmissing) {
@@ -4251,6 +4241,7 @@ bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
         if (free_binding < 16) {
             key.dummy_binding = static_cast<uint8_t>(free_binding + 1);
             key.binding_instance[free_binding] = 0;
+            key.binding_divisor[free_binding] = 0;
             for (uint32_t i = 0; i < nmissing && key.attr_count < 16; ++i) {
                 KeyAttr& k = key.attr[key.attr_count++];
                 k.location = static_cast<uint8_t>(missing[i].location);
@@ -8767,11 +8758,7 @@ void run_list(const CmdList& list, int depth) {
                 }
                 break;
             }
-            case Op::FenceSync: {
-                const auto& p = r.payload<P_Sync>();
-                if (p.sync) { p.sync->serial.store(F->serial); p.sync->armed.store(true); }
-                break;
-            }
+            case Op::FenceSync: break;   // armed at gpu::submit(), on the game's thread (arm_fence_syncs)
             case Op::WaitSync: break;
             case Op::SignalEvent: {
                 const auto& p = r.payload<P_Event>();

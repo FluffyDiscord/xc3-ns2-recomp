@@ -91,7 +91,7 @@ struct GraphicsKey {
     uint32_t samples = 1;
     uint32_t attr_count = 0;
     KeyAttr attr[16] = {};
-    uint8_t binding_instance[16] = {};          // 1 = per-instance rate
+    uint8_t binding_instance[16] = {};          // 0 = per-vertex rate, 1 = per-instance rate (the step is binding_divisor)
     // blend, per colour slot
     uint8_t blend_enable[8] = {};
     uint8_t blend_src_rgb[8] = {}, blend_dst_rgb[8] = {}, blend_src_a[8] = {}, blend_dst_a[8] = {};   // VkBlendFactor
@@ -113,6 +113,8 @@ struct GraphicsKey {
     // Fragment refl.bindings bitmask (indices < 64) declared Float but fed with unsigned integer colour textures (R8_UINT/R16_UINT/R32_UINT).
     // Kept after tess[] so nvn_prewarm's kRestBytes record layout stays unchanged.
     uint64_t uint_samplers = 0;
+    // Per-instance bindings that step every N instances (NVN divisor N > 1), else 0. After tess[] for the same reason as uint_samplers.
+    uint32_t binding_divisor[16] = {};
     bool operator==(const GraphicsKey& o) const;
     uint64_t hash() const;
 };
@@ -139,6 +141,16 @@ bool resolve_stage_modules(const GraphicsKey& key, StageModules* out);
 std::vector<SpvIntSlot> key_int_slots(const GraphicsKey& key);
 // The dynamic state list every graphics pipeline and pipeline library uses.
 const VkPipelineDynamicStateCreateInfo* pipeline_dynamic_state();
+// The vertex input state of a key, shared by whole pipelines and the vertex-input library: one binding per stream at its rate (with its
+// divisor when above 1 and the device has VK_EXT/KHR_vertex_attribute_divisor) and the attributes. info points into the struct: fill it in place.
+struct VertexInputState {
+    VkVertexInputBindingDescription bindings[16];
+    VkVertexInputAttributeDescription attributes[16];
+    VkVertexInputBindingDivisorDescriptionEXT divisors[16];
+    VkPipelineVertexInputDivisorStateCreateInfoEXT divisor_info;
+    VkPipelineVertexInputStateCreateInfo info;
+};
+void fill_vertex_input(const GraphicsKey& key, VertexInputState& state);
 // The pNext of every translated shader stage: robust uniform buffer access ([nvn] robust_ubo), or null when off or not supported.
 const void* ubo_robustness();
 VkPipelineCache pipeline_cache_handle();

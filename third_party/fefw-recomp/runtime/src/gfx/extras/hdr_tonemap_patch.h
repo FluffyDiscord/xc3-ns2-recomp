@@ -39,6 +39,12 @@ bool spirv_hdr_tonemap_lut(const std::vector<uint32_t>& in, float peak_ratio, st
 // Below the knee the shader writes exactly what the original writes. Matched by structure: a fragment shader with one or two 3D samples (two
 // volumes blended by depth in the field) at one coordinate whose three components lead back to Exp2(Log2(FClamp(a * b, 0, 1)) * exponent), and a
 // Location 0 vec4 output written per component with alpha 1.0 (the title screen's and the field's passes, with and without a depth write).
-bool spirv_hdr_tonemap_scene(const std::vector<uint32_t>& in, std::vector<uint32_t>& out);
+// With deband, the written colour also gets triangular noise of one 8-bit step (interleaved gradient noise at the pixel, none at 0 or 1), so the
+// 8-bit target shows no bands in dark skies and fog; for SDR, without the highlights.
+struct SceneToneMapPatch {
+    bool highlights = true;
+    bool deband = false;
+};
+bool spirv_hdr_tonemap_scene(const std::vector<uint32_t>& in, std::vector<uint32_t>& out, SceneToneMapPatch patch = {});
 
 }  // namespace nxrt::extras

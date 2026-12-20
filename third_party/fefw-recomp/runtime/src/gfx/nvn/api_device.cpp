@@ -462,8 +462,8 @@ void nvnSyncSetDebugLabel(NVNsync*, const char*) {}
 
 NVNsyncWaitResult nvnSyncWait(const NVNsync* sync, uint64_t timeout_ns) {
     const be::Sync* s = be::host_of<be::Sync>(sync);
-    if (!s || !s->armed.load()) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
-    const uint64_t serial = s->serial.load();
+    if (!s || !s->armed.load(std::memory_order_acquire)) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
+    const uint64_t serial = s->serial.load(std::memory_order_acquire);
     if (serial == 0 || be::gpu::serial_done(serial)) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
     const auto t0 = GuestNvnProf::clk::now();
     const bool ok = be::gpu::wait_serial(serial, timeout_ns);

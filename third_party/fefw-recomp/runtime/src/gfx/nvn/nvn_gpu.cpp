@@ -1208,9 +1208,27 @@ bool async_submit() {
     return on;
 }
 
+// FenceSync objects are armed when their list is submitted, on the game's thread, so an nvnSyncWait right after the submit sees them
+// armed whatever the async replay has reached (ported from oakosb/xc3-ns2-recomp a369095). Called lists are followed 16 deep.
+static void arm_fence_syncs(const CmdList& list, uint64_t serial, int depth) {
+    for (Sync* sync : list.fence_syncs) {
+        sync->serial.store(serial, std::memory_order_release);
+        sync->armed.store(true, std::memory_order_release);
+    }
+    if (depth >= 16) return;
+    for (const uint64_t handle : list.called_handles)
+        if (Ref<CmdList> called = handle_lookup(handle, false)) arm_fence_syncs(*called, serial, depth + 1);
+}
+
+static uint64_t armed_at(const std::vector<Ref<CmdList>>& lists, uint64_t serial) {
+    for (const Ref<CmdList>& list : lists)
+        if (list) arm_fence_syncs(*list, serial, 0);
+    return serial;
+}
+
 uint64_t submit(const std::vector<Ref<CmdList>>& lists) {
-    if (!g) return ++g_idle_serial;
-    if (g->dev->device_lost()) return g->reserved.fetch_add(1) + 1;
+    if (!g) return armed_at(lists, ++g_idle_serial);
+    if (g->dev->device_lost()) return armed_at(lists, g->reserved.fetch_add(1) + 1);
     NXFT("submit");
     // [nvn] mirror_capture: the CPU's writes since the last submit are copied now, before the game can write its next frame; capture and
     // queueing under one lock, so captures stay in queue order
@@ -1218,12 +1236,13 @@ uint64_t submit(const std::vector<Ref<CmdList>>& lists) {
     std::unique_lock<std::mutex> cap_lk(cap_order, std::defer_lock);
     std::shared_ptr<void> cap;
     if (mirror_capture_on()) { cap_lk.lock(); cap = mirror_capture_take(); }
-    return queue_submit([lists, cap](Frame& f) {
+    const uint64_t serial = queue_submit([lists, cap](Frame& f) {
         mirror_capture_set(cap);
         replay_begin_submit(f);
         replay_lists(f, lists);
         replay_end_submit(f);
     }, !async_submit(), false);
+    return armed_at(lists, serial);
 }
 
 uint64_t flush() { return g ? g->reserved.load() : g_idle_serial.load(); }
@@ -1463,11 +1482,7 @@ void release_texture_gpu(Texture* t) {
         if (g->stop) return;
         g->queue.push_back([keep] {
             Texture* x = keep.get();
-            if (!x->destroyed.load() || !x->gpu) return;   // initialized again meanwhile, or never got an image
-            TexGpu* img = x->gpu;
-            x->gpu = nullptr;
-            pool_texture_remade(x);
-            destroy_texture_gpu(img);
+            if (x->destroyed.load()) tex_release(x);   // not when initialized again meanwhile
         });
         g_gauge_render_queue.add(1);
     }

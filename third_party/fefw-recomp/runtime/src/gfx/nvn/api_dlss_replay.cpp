@@ -25,9 +25,11 @@
 
 #include "api_dlss.h"
 #include "extras/framegen.h"
+#include "extras/framewarp.h"
 #include "extras/hdr_nvn.h"
 #include "nvn_framegen.h"
 #include "nvn_hudless.h"
+#include "extras/cmaa2.h"
 #include "extras/taau.h"
 #include "extras/temporal.h"
 #include "nvn_format.h"
@@ -45,7 +47,8 @@ using gpu::Frame;
 
 constexpr const char* kTag = "nvn.dlss";
 
-enum class Upscaler { Taau, Bilinear, Fsr3, Dlss, Auto };
+// Cmaa2: spatial anti-aliasing of the game's picture at its own size (extras/cmaa2.h), then scaled like Bilinear.
+enum class Upscaler { Taau, Bilinear, Fsr3, Dlss, Auto, Cmaa2 };
 
 struct Settings {
     Upscaler upscaler = Upscaler::Taau;
@@ -77,6 +80,7 @@ Upscaler parse_upscaler_str(std::string u) {
     if (u == "fsr3" || u == "fsr") return Upscaler::Fsr3;
     if (u == "dlss") return Upscaler::Dlss;
     if (u == "auto") return Upscaler::Auto;
+    if (u == "cmaa2") return Upscaler::Cmaa2;
     return Upscaler::Taau;
 }
 
@@ -86,6 +90,7 @@ const char* upscaler_key(Upscaler u) {
         case Upscaler::Fsr3: return "fsr3";
         case Upscaler::Dlss: return "dlss";
         case Upscaler::Auto: return "auto";
+        case Upscaler::Cmaa2: return "cmaa2";
         default: return "taau";
     }
 }
@@ -142,11 +147,7 @@ const Settings& settings() {
                     trim(v);
                     if (k.empty() || v.empty()) continue;
                     if (k == "upscaler") {
-                        for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-                        const Upscaler u = v == "bilinear" || v == "spatial" ? Upscaler::Bilinear
-                                         : v == "fsr3" || v == "fsr" ? Upscaler::Fsr3
-                                         : v == "dlss" ? Upscaler::Dlss
-                                         : v == "auto" ? Upscaler::Auto : Upscaler::Taau;
+                        const Upscaler u = parse_upscaler_str(v);
                         if (static_cast<int>(u) != g_upscaler_seen) {
                             g_upscaler_seen = static_cast<int>(u);
                             s.upscaler = u;
@@ -175,6 +176,7 @@ const char* upscaler_name(Upscaler u) {
         case Upscaler::Bilinear: return "bilinear";
         case Upscaler::Fsr3: return "FSR 3";
         case Upscaler::Dlss: return "DLSS (Streamline)";
+        case Upscaler::Cmaa2: return "CMAA2 (spatial)";
         default: return "auto";
     }
 }
@@ -215,9 +217,11 @@ struct NetGpu {
     bool dead = false;   // the back end shut down: the images are gone
     History hist;
     Img sdk[4];          // the SDK upscalers' colour, depth, motion (input size) and output (output size)
+    Img warp;            // [dlss] frame_gen = framewarp: Frame Warp's output (output size)
     bool sdk_valid = false;   // the SDK upscaler's own history holds this network's last frame
     VkExtent2D sdk_in = {}, sdk_out = {};
     Img dump;            // [dlss] dump_every: the input region as rgba16f
+    Img cmaa2;           // the CMAA2 picture at the input size (Upscaler::Cmaa2)
     bool dump_pair = false;   // the next evaluation is dumped too
     uint64_t evals = 0, resets = 0;
     int gen = -1;             // the upscaler generation this network's history was made with ([dlss] hot_file)
@@ -256,6 +260,10 @@ void destroy_images(NetGpu& n) {
         if (i.img) device().destroy_image(i.img);
     if (n.dump.img) device().destroy_image(n.dump.img);
     n.dump = Img();
+    if (n.cmaa2.img) device().destroy_image(n.cmaa2.img);
+    n.cmaa2 = Img();
+    if (n.warp.img) device().destroy_image(n.warp.img);
+    n.warp = Img();
     n.hist = History();
     for (Img& i : n.sdk) i = Img();
 }
@@ -335,6 +343,23 @@ void to_general(Frame& f, Img& i) {
     if (i.init) return;
     gpu::image_barrier(f.cb, i.img.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1);
     i.init = true;
+}
+
+// CMAA2 of the colour (read from texel 0, 0: false when the picture starts elsewhere in its texture) into n.cmaa2, at the input size.
+bool run_cmaa2(Frame& f, NetGpu& n, VkImageView color, const float in_base[2], VkExtent2D in) {
+    extras::Cmaa2* cm = extras::Cmaa2::get(device());
+    if (!cm || in_base[0] != 0.0f || in_base[1] != 0.0f) return false;
+    if (!ensure(n, n.cmaa2, in, VK_FORMAT_R16G16B16A16_SFLOAT, "cmaa2 output")) return false;
+    VkDescriptorSet sets[extras::Cmaa2::kPasses];
+    for (uint32_t pass = 0; pass < extras::Cmaa2::kPasses; ++pass) {
+        sets[pass] = f.alloc_set(cm->set_layout(pass));
+        if (!sets[pass]) return false;
+    }
+    gpu::memory_barrier(f.cb);
+    to_general(f, n.cmaa2);
+    if (!cm->record(f.cb, sets, color, n.cmaa2.img.view, in.width, in.height, gpu::defer_destroy)) return false;
+    gpu::memory_barrier(f.cb);
+    return true;
 }
 
 bool blit_dst_ok(VkFormat fmt) {
@@ -643,6 +668,31 @@ bool run_sdk(Frame& f, Upscaler u, NetGpu& n, const DlssEval& e, const extras::T
     for (float* m : {tf.view_to_clip, tf.clip_to_view, tf.clip_to_prev_clip, tf.prev_clip_to_clip}) std::memcpy(m, kIdentity, sizeof kIdentity);
     if (!be->evaluate(f.cb, tf)) return false;
     gpu::memory_barrier(f.cb);
+    static bool warp_probed = false;   // TMP probe (step 0): one warp, not shown
+    if (extras::framewarp_requested() && !warp_probed && ensure(n, n.warp, out, VK_FORMAT_R16G16B16A16_SFLOAT, "frame warp output")) {
+        warp_probed = true;
+        to_general(f, n.warp);
+        auto as_warp = [](const Img& i) {
+            extras::WarpImage w;
+            w.image = i.img.image;
+            w.view = i.img.view;
+            w.format = i.img.format;
+            w.width = i.img.extent.width;
+            w.height = i.img.extent.height;
+            return w;
+        };
+        extras::WarpInputs wi;
+        wi.hudless = as_warp(n.sdk[3]);
+        wi.depth = as_warp(n.sdk[1]);
+        wi.output = as_warp(n.warp);
+        wi.depth_size = in;
+        wi.depth_inverted = tf.depth_inverted;
+        static const float kPerspective[16] = {1, 0, 0, 0, 0, 1.778f, 0, 0, 0, 0, 0, 1, 0, 0, 0.1f, 0};
+        for (float* m : {wi.cameras.target_world_to_view, wi.cameras.rendered_world_to_view}) std::memcpy(m, kIdentity, sizeof kIdentity);
+        for (float* m : {wi.cameras.target_view_to_clip, wi.cameras.rendered_view_to_clip}) std::memcpy(m, kPerspective, sizeof kPerspective);
+        extras::framewarp_evaluate(device().device(), f.cb, wi);
+        gpu::memory_barrier(f.cb);
+    }
     // SDK upscalers (notably FSR 4.1.2, issue #96) may leave output.a = 0.0. XC3's DLSS output
     // texture is RGBA8 and screens like Blade Resonance composite it onto a black swapchain with
     // SRC_ALPHA, turning the 3D scene completely black while UI renders on top. Force alpha = 1.0
@@ -733,7 +783,8 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
     {
         static const bool auto_mip_bias = config_get_bool("upscale", "auto_mip_bias", true);
         float want_bias = 0.0f;
-        if (auto_mip_bias && u != Upscaler::Bilinear && in_img.width > 0 && out_img.width > 0) {
+        const bool spatial = u == Upscaler::Bilinear || u == Upscaler::Cmaa2;
+        if (auto_mip_bias && !spatial && in_img.width > 0 && out_img.width > 0) {
             const float raw = std::log2(static_cast<float>(in_img.width) / static_cast<float>(out_img.width)) - 1.0f;
             want_bias = std::clamp(std::round(raw * 4.0f) * 0.25f, -3.0f, 0.0f);
         }
@@ -857,6 +908,21 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
         }
     }
 
+    // CMAA2: the game's colour anti-aliased at its own size; the built-in upscaler's spatial path below scales it to the output
+    if (u == Upscaler::Cmaa2) {
+        if (run_cmaa2(f, n, tf.color, tf.in_base, in_img)) {
+            tf.color = n.cmaa2.img.view;
+            tf.color_layout = VK_IMAGE_LAYOUT_GENERAL;
+        } else {
+            static bool told = false;
+            if (!told) {
+                told = true;
+                NXLOG_W(kTag, "CMAA2 is not available (its pipelines, or a picture not at the texture's corner): bilinear is used");
+            }
+            u = Upscaler::Bilinear;
+        }
+    }
+
     // the built-in upscaler
     extras::Taau* t = extras::Taau::get(device());
     if (!t) return;
@@ -879,7 +945,7 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
     tf.history_out = dst.img.view;
     tf.out = out_img;
     tf.reset = reset;
-    tf.spatial = u == Upscaler::Bilinear;
+    tf.spatial = u == Upscaler::Bilinear || u == Upscaler::Cmaa2;
     t->record(f.cb, set, tf);
     gpu::memory_barrier(f.cb);
     blit_out(f, dst.img, out, ro);
@@ -890,7 +956,7 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
     h.prev_jitter[1] = jy;
     n.resets += reset ? 1 : 0;
     ++n.evals;
-    const Upscaler active = tf.spatial ? Upscaler::Bilinear : Upscaler::Taau;
+    const Upscaler active = u == Upscaler::Cmaa2 ? Upscaler::Cmaa2 : tf.spatial ? Upscaler::Bilinear : Upscaler::Taau;
     g_in_use.store(static_cast<int>(active), std::memory_order_relaxed);
     gpu::counters().dispatches.fetch_add(1, std::memory_order_relaxed);
     maybe_dump(f, n, *e, c, rm, dst.img, out, ro);
@@ -916,6 +982,7 @@ void dlss_replay_shutdown() {
         g_nets.clear();
     }
     extras::Taau::shutdown();
+    extras::Cmaa2::shutdown();
 }
 
 void dlss_set_live_impl(const char* upscaler, const char* fsr_version, float sharpness) {

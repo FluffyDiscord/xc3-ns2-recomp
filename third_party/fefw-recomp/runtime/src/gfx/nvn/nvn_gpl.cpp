@@ -156,7 +156,7 @@ std::string bytes_of(char tag, const T& v) {
 // ---- keys: plain zero-initialised structs, compared as bytes ----------------------------------------------------------------------
 struct PreKey { uint64_t vs, gs, layout; uint8_t poly, clamp, neg, pad; uint32_t pad2; };
 struct FsKey { uint64_t fs, layout; };
-struct ViKey { uint32_t count; uint32_t pad; KeyAttr attr[16]; uint8_t instance[16]; uint8_t topology; uint8_t pad2[7]; };
+struct ViKey { uint32_t count; uint32_t pad; KeyAttr attr[16]; uint8_t instance[16]; uint8_t topology; uint8_t pad2[7]; uint32_t divisor[16]; };
 struct FoKey {
     uint32_t color_format[8], color_count, depth_format, stencil_format, samples;
     uint8_t blend_enable[8], blend_src_rgb[8], blend_dst_rgb[8], blend_src_a[8], blend_dst_a[8], blend_op_rgb[8], blend_op_a[8], write_mask[8];
@@ -184,6 +184,7 @@ std::string vi_key(const GraphicsKey& key) {
     k.count = std::min<uint32_t>(key.attr_count, 16);
     for (uint32_t i = 0; i < k.count; ++i) k.attr[i] = key.attr[i];
     std::memcpy(k.instance, key.binding_instance, 16);
+    std::memcpy(k.divisor, key.binding_divisor, sizeof k.divisor);
     k.topology = key.topology;
     return bytes_of('V', k);
 }
@@ -282,23 +283,9 @@ VkPipeline build_fs(VkShaderModule fs, const ProgLayout& pl) {
 }
 
 VkPipeline build_vi(const GraphicsKey& key) {
-    VkVertexInputBindingDescription vb[16];
-    VkVertexInputAttributeDescription va[16];
-    uint32_t nvb = 0, nva = 0;
-    bool seen[16] = {};
-    for (uint32_t i = 0; i < key.attr_count && i < 16; ++i) {
-        const KeyAttr& a = key.attr[i];
-        va[nva++] = {a.location, a.binding, static_cast<VkFormat>(a.format), a.offset};
-        if (!seen[a.binding]) {
-            seen[a.binding] = true;
-            vb[nvb++] = {a.binding, 0, key.binding_instance[a.binding] ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX};
-        }
-    }
-    VkPipelineVertexInputStateCreateInfo vi = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
-    vi.vertexBindingDescriptionCount = nvb;
-    vi.pVertexBindingDescriptions = vb;
-    vi.vertexAttributeDescriptionCount = nva;
-    vi.pVertexAttributeDescriptions = va;
+    VertexInputState vertex_input;
+    fill_vertex_input(key, vertex_input);
+    const VkPipelineVertexInputStateCreateInfo& vi = vertex_input.info;
     VkPipelineInputAssemblyStateCreateInfo ia = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
     ia.topology = static_cast<VkPrimitiveTopology>(key.topology);
     VkGraphicsPipelineLibraryCreateInfoEXT li = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT, nullptr,

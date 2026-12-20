@@ -212,10 +212,11 @@ constexpr const char* kGame3dUpEn[] = {
 };
 constexpr int kGame3dUpCount = static_cast<int>(sizeof kGame3dUpZh / sizeof kGame3dUpZh[0]);
 
-// DLSS models offered in F1. L / M stay ini-only (Default picks them where they apply; on DLAA they drew black lines).
-constexpr const char* kDlssPresetKeys[] = {"default", "K", "J"};
-constexpr const char* kDlssPresetZh[] = {"默认 (由驱动按模式选择)", "模型 K (Transformer，推荐)", "模型 J (Transformer，拖影更少)"};
-constexpr const char* kDlssPresetEn[] = {"Default (driver picks per mode)", "Model K (transformer, recommended)", "Model J (transformer, less ghosting)"};
+constexpr const char* kDlssPresetKeys[] = {"default", "K", "J", "M", "L"};
+constexpr const char* kDlssPresetZh[] = {"默认 (由驱动按模式选择)", "模型 K (Transformer，推荐)", "模型 J (Transformer，拖影更少)",
+                                         "模型 M (第二代 Transformer)", "模型 L (第二代 Transformer，最重)"};
+constexpr const char* kDlssPresetEn[] = {"Default (driver picks per mode)", "Model K (transformer, recommended)", "Model J (transformer, less ghosting)",
+                                         "Model M (2nd-gen transformer)", "Model L (2nd-gen transformer, heaviest)"};
 constexpr int kDlssPresetCount = static_cast<int>(sizeof kDlssPresetKeys / sizeof kDlssPresetKeys[0]);
 
 int dlss_preset_index(const std::string& k) {
@@ -1301,6 +1302,12 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
                       "负值（如 -0.50）会优先选用更清晰的贴图细节，正值更柔和。原生 1440p / 4K 下 0.00 ~ -0.50 最佳。",
                       "Negative values select sharper mip levels; 0.00 to -0.50 is ideal at 1440p / 4K.",
                       &d.lod_bias, -2.0, 2.0, 0.25, "%+.2f")) {
+        mark(p);
+    }
+    if (card_toggle("deband", "去色带", "Debanding",
+                    "用细微的噪点消除暗处天空和雾气中出现的色带（SDR）。HDR 使用「HDR 去色带」。",
+                    "Hides the colour bands that can show in dark skies and fog, using a very fine noise (SDR). HDR uses HDR debanding.",
+                    &d.deband, true, false)) {
         mark(p);
     }
     int astc = 1;
