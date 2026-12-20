@@ -1445,6 +1445,16 @@ NXTEST(attachment_scale_ladder_lock) {
     CHECK(near_f(sc(960, 540, 3.0f, 2.0f, true, 2160, true), 2.0f));
     // Compressed textures of a rung's size are never scaled.
     CHECK(near_f(gpu::compute_attachment_scale(1216, 684, T2D, 0, true, 4, 4, 1.5f, 1.0f, 1920, 0, true, 1080, true), 1.0f));
+    // Ultrawide 3440x1440 native: the top rung is 1148x480 (scene 3440/1148); the game's 0.95 rung (1092x456) and its half (546x228)
+    // end at the top rung's size and half of it, neither side past it.
+    const float uw_scene = 3440.0f / 1148.0f;
+    auto uw = [&](int w, int h) { return gpu::compute_attachment_scale(w, h, T2D, 0, false, 1, 1, uw_scene, 2.0f, 1720, 0, true, 1440, true, 720, 1148, 480); };
+    CHECK_EQ(std::lround(1092 * uw(1092, 456)), 3440L);
+    CHECK(std::lround(456 * uw(1092, 456)) <= 1440L && std::lround(456 * uw(1092, 456)) >= 1424L);
+    CHECK(std::lround(920 * uw(920, 384)) <= 3440L && std::lround(384 * uw(920, 384)) >= 1424L);
+    CHECK_EQ(std::lround(546 * uw(546, 228)), 1720L);
+    CHECK(near_f(uw(1148, 480), uw_scene));   // the top rung keeps the plain scene scale
+    CHECK(near_f(gpu::compute_attachment_scale(1092, 456, T2D, 0, false, 1, 1, uw_scene, 2.0f, 1720, 0, true, 1440, false, 720, 1148, 480), uw_scene));
 }
 NXTEST(attachment_scale_xc3_targets) {
     constexpr int T2D = NVN_TEXTURE_TARGET_2D;

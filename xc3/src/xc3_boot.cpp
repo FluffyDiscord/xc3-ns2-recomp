@@ -1772,6 +1772,11 @@ static bool xc3_lock_render_size() {
 // stack) at 1x, so any output size works. Only for game version 3.0.0: the tables are checked against the values above and left alone when they differ.
 static void arm_engine_scale(uint64_t main_base) {
     if (!nxrt::config_get_bool("xc3", "engine_scale", false)) return;
+    const int ultrawide_w = nxrt::gfx::tuning().uw_base_w.load(std::memory_order_relaxed);
+    if (ultrawide_w > 0) {
+        NXLOG_W("xc3", "engine_scale: the ultrawide resolution table is in use (%d wide); its 3D sizes are left to the runtime", ultrawide_w);
+        return;
+    }
     const nxrt::RenderQualityMode* m = nxrt::render_quality_mode(nxrt::config_get_str("upscale", "render_quality", "").c_str());
     double scene = 1.0, out = 1.0;
     int out_h = 1080;

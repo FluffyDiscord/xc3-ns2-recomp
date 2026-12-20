@@ -854,28 +854,38 @@ float output_scale_now() {
 // maps, LUTs). Everything else, and every texture first used another way, keeps the NVN size.
 }  // namespace
 
-// The width of the top rung a dynamic-resolution rung belongs to: 1280 for a 3D set, 640 for its half-size companions; 0 for any other
-// size. 960x540 is both the lowest rung and the 1080p half-resolution path, so it is left to the rules below. Same rungs as XC1 DE's.
-static int ladder_rung_top_width(int w, int h) {
-    static const int kRungs[][2] = {{1216, 684}, {1120, 632}, {1024, 576}};
-    for (const auto& r : kRungs) {
-        if (w == r[0] && h == r[1]) return 1280;
-        if (w == r[0] / 2 && h == r[1] / 2) return 640;
+// The size of the top rung a dynamic-resolution rung belongs to: the game makes its rungs 0.95, 0.875 and 0.8 of the top one, rounded to
+// 4 pixels (1216x684, 1120x632, 1024x576 under 1280x720; the per-level factors of arm_engine_scale in xc3_boot.cpp), plus half-size
+// companions, which belong to the top rung's half. {0, 0} for any other size. 960x540 is both the lowest rung and the 1080p
+// half-resolution path, so it is left to the rules below. Same rungs as XC1 DE's.
+struct RungTop {
+    int w = 0;
+    int h = 0;
+};
+static RungTop ladder_rung_top(int w, int h, int top_w, int top_h) {
+    for (const float factor : {0.95f, 0.875f, 0.8f}) {
+        for (const int divisor : {1, 2}) {
+            const float rung_w = static_cast<float>(top_w) * factor / static_cast<float>(divisor);
+            const float rung_h = static_cast<float>(top_h) * factor / static_cast<float>(divisor);
+            const bool width_matches = std::fabs(static_cast<float>(w) - rung_w) <= 4.0f;
+            const bool height_matches = std::fabs(static_cast<float>(h) - rung_h) <= 4.0f;
+            if (width_matches && height_matches) return {top_w / divisor, top_h / divisor};
+        }
     }
-    return 0;
+    return {};
 }
 
 float compute_attachment_scale(int w, int h, int target, int flags, bool compressed, int block_w, int block_h,
                                float scene, float out, int out_min, int min_w, bool quality_set, int quality_out_h,
                                bool lock_ladder, int base_out_h, int base_scene_w, int base_scene_h) {
-    const int rung_top = lock_ladder ? ladder_rung_top_width(w, h) : 0;
-    if (scene == 1.0f && out == 1.0f && !quality_set && !rung_top) return 1.0f;
+    const RungTop rung_top = lock_ladder ? ladder_rung_top(w, h, base_scene_w, base_scene_h) : RungTop{};
+    if (scene == 1.0f && out == 1.0f && !quality_set && !rung_top.w) return 1.0f;
     float sc = w >= out_min ? out : scene;
     // A lower rung is drawn at the size of the top one, so DLSS / FSR see the same input whatever the game's dynamic resolution does.
-    // Neither side may pass the top rung's (16:9): 1120x632 is not 16:9, and scaled by its width alone it is 7 lines taller than a
+    // Neither side may pass the top rung's: 1120x632 is not 16:9, and scaled by its width alone it is 7 lines taller than a
     // 2160p output (3840x2167), which is in no DLSS mode's input range, so every change to or from that rung re-created the feature.
-    if (rung_top)
-        sc = scene * std::min(static_cast<float>(rung_top) / static_cast<float>(w), static_cast<float>(rung_top) * 9.0f / 16.0f / static_cast<float>(h));
+    if (rung_top.w)
+        sc = scene * std::min(static_cast<float>(rung_top.w) / static_cast<float>(w), static_cast<float>(rung_top.h) / static_cast<float>(h));
     // Output-side derivative targets (e.g. XC3's 1536x864 = 0.8 * 1080p) must not inherit `scene` (which assumes 720p base),
     // otherwise 4K native scales 1536x864 -> 4608x2592 and 1440p native scales it -> 3072x1728.
     if (w > base_scene_w && w < out_min && h > base_scene_h) sc = std::min(sc, out);
