@@ -28,6 +28,10 @@ struct Tuning {
     std::atomic<int> shadow_map_scale{1};  // the game module's shadow resolution: square DEPTH16 maps of 512 or more are made this many times larger
     std::atomic<float> render_scale{0.0f};  // the NVN back end's resolution scale from the game's play settings ([display] render_scale); 0 = not set
     std::atomic<bool> game_handles_render_quality{false};   // true when the game module implements [upscale] render_quality in-engine; NVN stays 1.0x
+    // A render target created by the guest code at this return address is drawn at `supersample` times its size; its readers
+    // sample it filtered at its own size, so they get a box-filtered copy (XC3: the UI blur's shrunk copy of a wide window).
+    std::atomic<uint64_t> supersample_pc{0};
+    std::atomic<float> supersample{1.0f};
 std::atomic<uint64_t> engine_3d_pc_lo{0}, engine_3d_pc_hi{0};   // guest code range whose texture creations are the game's own 3D targets (see engine_scene_scaled)
 std::atomic<bool> engine_scene_scaled{false};   // true when the game module has scaled the game's own 3D ladder: the scene scale of [upscale] render_quality is then 1.0x here (the output scale stays)
     std::atomic<float> engine_scene_share{0.0f};   // > 0: the game module holds the game's 3D scene at this share of the output base size; the runtime scales it to the output size exactly

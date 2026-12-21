@@ -159,7 +159,8 @@ struct Texture : Obj {
     uint32_t block_height_gobs = 0;         // level-0 block height in GOBs (block-linear layouts)
     bool block_linear = true;               // false: pitch-linear (NVN_TEXTURE_FLAGS_LINEAR)
     bool is_display = false;                // window texture
-    bool engine_3d = false;                 // [xc3] engine_scale: one of the 3D targets the game built itself at the render quality's size (created by the code in gfx_tuning().engine_3d_pc_lo..hi)
+    float supersample = 1.0f;               // created by the code at gfx_tuning().supersample_pc: drawn at this many times its size
+    bool engine_3d = false;                // [xc3] engine_scale: one of the 3D targets the game built itself at the render quality's size (created by the code in gfx_tuning().engine_3d_pc_lo..hi)
     bool cpu_coherent = false;              // in a CPU_UNCACHED pool: the CPU writes it without FlushMappedRange (watched by page protection)
     uint32_t pool_flags = 0;                // NVN_MEMORY_POOL_FLAGS_* of the pool the storage lies in (0 for host-backed storage)
     uint32_t levels = 1, layers = 1;        // levels clamped to the size; layers = array size / cube faces * count

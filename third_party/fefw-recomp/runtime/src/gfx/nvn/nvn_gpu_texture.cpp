@@ -965,6 +965,7 @@ namespace {
 float attachment_scale(const Texture& t) {
     static const bool readable_rt = nxrt::config_get_bool("nvn", "cpu_readable_rt", true);
     if (readable_rt && texture_is_cpu_readable_rt(t)) return 1.0f;   // the game reads its texels: they stay the NVN size
+    if (t.supersample > 1.0f) return t.supersample;
     if (t.engine_3d) return 1.0f;   // [xc3] engine_scale: the game made it at its size already (not a 1920-wide output-side target)
     // the game module's shadow resolution ([xc3] shadow_resolution): its cascade, tile and character shadow maps are square single-level DEPTH16
     const TextureBuilderInfo& tb = t.b;
