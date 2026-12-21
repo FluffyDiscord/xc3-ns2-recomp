@@ -14,6 +14,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <numbers>
 #include <cctype>
 #include <cmath>
 #include <cstddef>
@@ -29,6 +30,7 @@
 #include "nxrt/dispatch.h"
 #include "nxrt/fiber.h"
 #include "nxrt/frame_limiter.h"
+#include "nxrt/framewarp.h"
 #include "nxrt/gauge.h"
 #include "nxrt/hooks.h"
 #include "nxrt/input.h"
@@ -978,6 +980,10 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
     }
     const uint64_t b_all = kb | pb;
     const int sx = kx ? kx : px, sy = ky ? ky : py, rx = klx ? klx : prx, ry = kly ? kly : pry;
+    // Frame Warp turns with the stick the game gets: none while the F1 page or the picker has the input
+    const float stick_x = menu_blocked ? 0.0f : static_cast<float>(rx) / 32767.0f;
+    const float stick_y = menu_blocked ? 0.0f : static_cast<float>(ry) / 32767.0f;
+    nxrt::extras::framewarp_note_stick(stick_x, stick_y);
     // Gamepad chords for 3D Navigation (Minus+Plus stays the F1 menu), remappable in F1 > Overlay > Controller Shortcuts:
     //   [xc3] nav_pad_toggle (default ZL + L3) = toggle 3D nav mode (F3)
     //   [xc3] nav_pad_picker (default ZL + R3) = open/close 3D nav destination picker (F4)
@@ -2498,39 +2504,146 @@ static bool is_console_aspect(float aspect) {
     return aspect >= 1.70f && aspect <= 1.85f;
 }
 
-// TMP Frame Warp probe (XC3_CAM_PROBE=1): the render views' cameras (main+0x127a7e4, x22 = ScnObjCam, x20 = view params) and the field
-// camera controller (main+0x2b9cf0, x0), to pick the field view.
-static void arm_camera_probe(uint64_t main_base) {
-    if (!std::getenv("XC3_CAM_PROBE")) return;
-    nxrt::hook_add_inline(main_base + 0x127a7e4, [](::Ctx* c, uint64_t, void*) {
-        static std::atomic<int> n{0};
-        const uint64_t cam = c->x[22], rp = c->x[20];
-        if (n.fetch_add(1) % 120 != 0 || !nxrt::mem::is_mapped(cam, 0x400) || !nxrt::mem::is_mapped(rp, 0x240)) return;
-        const float* v = reinterpret_cast<const float*>(cam);
-        const float* e = reinterpret_cast<const float*>(cam + 0x3d4);
-        NXLOG_I("xc3", "camprobe view: cam %llx fov %.3f aspect %.3f eye %.2f %.2f %.2f yaw %.3f pitch %.3f view row0 %.3f %.3f %.3f %.3f proj00 %.3f proj11 %.3f",
-                static_cast<unsigned long long>(cam), static_cast<double>(guest_load<float>(rp + 0x238)),
-                static_cast<double>(guest_load<float>(cam + 0x424)), static_cast<double>(e[0]), static_cast<double>(e[1]), static_cast<double>(e[2]),
-                static_cast<double>(guest_load<float>(cam + 0x3fc)), static_cast<double>(guest_load<float>(cam + 0x3f8)), static_cast<double>(v[0]),
-                static_cast<double>(v[1]), static_cast<double>(v[2]), static_cast<double>(v[3]), static_cast<double>(guest_load<float>(cam + 0x40)),
-                static_cast<double>(guest_load<float>(cam + 0x54)));
-    });
-    nxrt::hook_add_entry(main_base + 0x2b9cf0, [](::Ctx* c, uint64_t, void*) -> int {
-        static std::atomic<int> n{0};
-        const uint64_t fc = c->x[0];
-        if (n.fetch_add(1) % 120 != 0 || !nxrt::mem::is_mapped(fc + 0x1b0, 0xc0)) return 0;
-        NXLOG_I("xc3", "camprobe field: fc %llx pivot %.2f %.2f %.2f yaw %.3f pitch %.3f dist %.2f stick %.3f %.3f",
-                static_cast<unsigned long long>(fc), static_cast<double>(guest_load<float>(fc + 0x1c0)), static_cast<double>(guest_load<float>(fc + 0x1c4)),
-                static_cast<double>(guest_load<float>(fc + 0x1c8)), static_cast<double>(guest_load<float>(fc + 0x250)),
-                static_cast<double>(guest_load<float>(fc + 0x258)), static_cast<double>(guest_load<float>(fc + 0x26c)),
-                static_cast<double>(guest_load<float>(fc + 0x1b0)), static_cast<double>(guest_load<float>(fc + 0x1b4)));
+// [dlss] frame_gen = framewarp: the field camera and its stick turn for Frame Warp; offsets in docs/XC3-MAIN-SITES.md (Frame Warp rows).
+// @invariant the render thread lags the main thread: a view gets the orbit of the update whose eye it has, never the latest one
+struct FieldUpdate {
+    nxrt::extras::FrameWarpOrbit orbit;
+    float eye[3] = {};
+};
+
+struct FieldOrbit {
+    std::mutex mu;
+    // the last updates, newest at next - 1: the drawn camera eases up to ~240 ms behind the controller while it turns
+    FieldUpdate updates[32];
+    uint32_t next = 0;
+    float yaw_per_step = 0.0f, pitch_per_step = 0.0f;   // radians at full curve, from the last frame the stick turned the camera
+    bool invert_x = false, invert_y = false;
+    float seconds = 0.0f, steps = 0.0f;                 // the step of the update in progress
+};
+static FieldOrbit g_fw_orbit;
+
+static float distance_between(const float a[3], const float b[3]) {
+    const float dx = a[0] - b[0], dy = a[1] - b[1], dz = a[2] - b[2];
+    return std::sqrt(dx * dx + dy * dy + dz * dz);
+}
+
+static void note_field_update(uint64_t fc, uint64_t sp) {
+    const float to_radians = std::numbers::pi_v<float> / 180.0f;
+    const float pitch_offset = guest_load<float>(fc + 0x260);
+    const bool turn_held = guest_load<float>(fc + 0x294) > 0.0f;
+    const bool turn_skipped = (guest_load<uint8_t>(fc + 0x2ed) & 1) != 0;
+    std::lock_guard<std::mutex> lk(g_fw_orbit.mu);
+    const bool step_known = g_fw_orbit.seconds > 0.0f && g_fw_orbit.seconds < 0.5f && g_fw_orbit.steps > 0.0f;
+    const float steps_per_second = step_known ? g_fw_orbit.steps / g_fw_orbit.seconds : 0.0f;
+    FieldUpdate& u = g_fw_orbit.updates[g_fw_orbit.next++ % std::size(g_fw_orbit.updates)];
+    nxrt::extras::FrameWarpOrbit& o = u.orbit;
+    std::memcpy(u.eye, reinterpret_cast<const void*>(sp + 0x50), sizeof u.eye);
+    std::memcpy(o.pivot, reinterpret_cast<const void*>(sp + 0x40), sizeof o.pivot);
+    o.yaw = guest_load<float>(fc + 0x250);
+    o.pitch = guest_load<float>(fc + 0x258);
+    o.pitch_min = -guest_load<float>(fc + 0xf0) * to_radians - pitch_offset;
+    o.pitch_max = guest_load<float>(fc + 0xec) * to_radians - pitch_offset;
+    o.yaw_per_second = g_fw_orbit.yaw_per_step * steps_per_second;
+    o.pitch_per_second = g_fw_orbit.pitch_per_step * steps_per_second;
+    o.invert_x = g_fw_orbit.invert_x;
+    o.invert_y = g_fw_orbit.invert_y;
+    o.turning = !turn_held && !turn_skipped;
+    o.sampled_ns = nxrt::FrameLimiter::now_ns();
+}
+
+// The update whose eye the view has (within 1% of the orbit distance), or false.
+static bool find_field_update(const float eye[3], nxrt::extras::FrameWarpOrbit* out) {
+    const uint64_t now = nxrt::FrameLimiter::now_ns();
+    std::lock_guard<std::mutex> lk(g_fw_orbit.mu);
+    float best = 0.0f;
+    const FieldUpdate* found = nullptr;
+    for (const FieldUpdate& u : g_fw_orbit.updates) {
+        const bool recent = u.orbit.sampled_ns && now - u.orbit.sampled_ns < 450000000ull;
+        if (!recent) continue;
+        const float share = distance_between(eye, u.eye) / (distance_between(u.eye, u.orbit.pivot) + 0.1f);
+        // a still camera leaves many updates with its eye: the newest of them is where the coming turn starts
+        const bool clearly_closer = !found || share < best - 1e-4f;
+        const bool as_close_and_newer = found && share <= best + 1e-4f && u.orbit.sampled_ns > found->orbit.sampled_ns;
+        const bool closer = clearly_closer || as_close_and_newer;
+        if (share <= 0.01f && closer) {
+            best = share;
+            found = &u;
+        }
+    }
+    if (found) *out = found->orbit;
+    return found != nullptr;
+}
+
+static void arm_frame_warp_camera(uint64_t main_base) {
+    if (!nxrt::extras::framewarp_requested()) return;
+    struct Site { uint64_t off; uint32_t word; };
+    static const Site kSites[] = {{0x2bc0b0ull, 0xd503237fu}, {0x2bc504ull, 0x1e2a0c00u}, {0x2bc518ull, 0x7100051fu},
+                                  {0x2bc5d4ull, 0x1e200900u}, {0x2bc608ull, 0x1e200940u}, {0x2ba460ull, 0x1e2e1001u},
+                                  {0x127a7e4ull, 0x2d4d0a81u}};
+    for (const Site& s : kSites) {
+        uint32_t word = 0;
+        if (nxrt::mem::is_mapped(main_base + s.off, 4)) std::memcpy(&word, reinterpret_cast<const void*>(main_base + s.off), 4);
+        if (word != s.word) {
+            NXLOG_W("xc3", "Frame Warp: main+%llx is not the 3.0.0 camera code: no camera, the picture is shown unwarped",
+                    static_cast<unsigned long long>(s.off));
+            return;
+        }
+    }
+    nxrt::hook_add_entry(main_base + 0x2bc0b0, [](::Ctx* c, uint64_t, void*) -> int {
+        const uint64_t fc = c->x[0], step = c->x[1];
+        if (!nxrt::mem::is_mapped(step + 8, 8) || !nxrt::mem::is_mapped(fc + 0x1b0, 8)) return 0;
+        nxrt::extras::framewarp_note_game_stick(guest_load<float>(fc + 0x1b0), guest_load<float>(fc + 0x1b4));
+        std::lock_guard<std::mutex> lk(g_fw_orbit.mu);
+        g_fw_orbit.seconds = guest_load<float>(step + 8);
+        g_fw_orbit.steps = guest_load<float>(step + 0xc);
         return 0;
     });
+    nxrt::hook_add_inline(main_base + 0x2ba460, [](::Ctx* c, uint64_t, void*) {
+        const uint64_t fc = c->x[19], sp = c->x[31];
+        const bool readable = nxrt::mem::is_mapped(fc, 0x2f0) && nxrt::mem::is_mapped(sp + 0x40, 0x1c);
+        if (readable) note_field_update(fc, sp);
+    });
+    nxrt::hook_add_inline(main_base + 0x2bc504, [](::Ctx* c, uint64_t, void*) {
+        std::lock_guard<std::mutex> lk(g_fw_orbit.mu);
+        g_fw_orbit.invert_x = (c->x[8] & 0xffff) == 1;
+    });
+    nxrt::hook_add_inline(main_base + 0x2bc518, [](::Ctx* c, uint64_t, void*) {
+        std::lock_guard<std::mutex> lk(g_fw_orbit.mu);
+        g_fw_orbit.invert_y = (c->x[8] & 0xffff) == 1;
+    });
+    nxrt::hook_add_inline(main_base + 0x2bc5d4, [](::Ctx* c, uint64_t, void*) {
+        std::lock_guard<std::mutex> lk(g_fw_orbit.mu);
+        g_fw_orbit.yaw_per_step = c->v[0].f[0];
+    });
+    nxrt::hook_add_inline(main_base + 0x2bc608, [](::Ctx* c, uint64_t, void*) {
+        std::lock_guard<std::mutex> lk(g_fw_orbit.mu);
+        g_fw_orbit.pitch_per_step = c->v[0].f[0];
+    });
+    nxrt::hook_add_inline(main_base + 0x127a7e4, [](::Ctx* c, uint64_t, void*) {
+        const uint64_t cam = c->x[22];
+        if (!nxrt::mem::is_mapped(cam, 0x430)) return;
+        const float* eye = reinterpret_cast<const float*>(cam + 0x3d4);
+        const float* view = reinterpret_cast<const float*>(cam);
+        nxrt::extras::FrameWarpOrbit orbit;
+        const bool same_eye = find_field_update(eye, &orbit);
+        if (!same_eye) return;
+        // about 4 views a frame share the field camera's eye: the field camera has the screen's aspect and looks at the orbit target
+        const float aspect = guest_load<float>(cam + 0x424);
+        const bool screen_aspect = g_ns2_camera_aspect <= 0.0f || std::fabs(aspect - g_ns2_camera_aspect) < 0.01f;
+        const float to_target[3] = {orbit.pivot[0] - eye[0], orbit.pivot[1] - eye[1], orbit.pivot[2] - eye[2]};
+        const float to_target_length = std::sqrt(to_target[0] * to_target[0] + to_target[1] * to_target[1] + to_target[2] * to_target[2]);
+        const float axis_length = std::sqrt(view[8] * view[8] + view[9] * view[9] + view[10] * view[10]);
+        const float facing = (view[8] * to_target[0] + view[9] * to_target[1] + view[10] * to_target[2]) /
+                             (to_target_length * axis_length + 1e-6f);
+        const bool looks_at_target = std::fabs(facing) > 0.9f;
+        if (!screen_aspect || !looks_at_target) return;
+        nxrt::extras::framewarp_note_camera(reinterpret_cast<const float*>(cam), reinterpret_cast<const float*>(cam + 0x40), eye, orbit);
+    });
+    NXLOG_I("xc3", "Frame Warp: the field camera and its turn rates are handed to the runtime every frame");
 }
 
 static void arm_ns2_camera_aspect(uint64_t main_base, float aspect) {
     g_ns2_camera_aspect = aspect;
-    arm_camera_probe(main_base);
     nxrt::hook_add_entry(main_base + 0x11f8950, [](::Ctx* c, uint64_t, void*) -> int {
         const uint64_t params = c->x[1];
         if (!params || !nxrt::mem::is_mapped(params + 4, 4)) return 0;
@@ -2778,8 +2891,32 @@ static void arm_distances(uint64_t main_base) {
 // on, and the pass's uniform block gets (1 + 4 * strength, strength); both read s8 (callee-saved) from here on.
 static float g_sharpening = 1.0f;
 
+// The menus' frosted panels (main+0x116e960) shrink the whole window picture into a 256x256 target (the object at +0x10, created by
+// the call returning to main+0x116ea44) with five filtered taps per texel, blur it into a second 256x256 target and draw that. Five
+// taps cover the console's 1920x1080 window; a larger window leaves most of its pixels unread, and text and edges show through the
+// frost as blocks. The shrink target is drawn at the window's size against 1920x1080 (2x at 3440x1440): the blur reads it filtered
+// at 256x256, so it gets the average of every 2x2.
+static void arm_ui_blur_supersample(uint64_t main_base) {
+    uint32_t word = 0;
+    if (nxrt::mem::is_mapped(main_base + 0x116ea40, 4)) std::memcpy(&word, reinterpret_cast<const void*>(main_base + 0x116ea40), 4);
+    if (word != 0x97f8f030u) {
+        NXLOG_W("xc3", "ui blur: main+0x116ea40 is not the 3.0.0 blur target creation: left at its size");
+        return;
+    }
+    const std::string am = nxrt::config_get_str("am", "resolution", "");
+    const size_t x = am.find_first_of("xX");
+    const double w = x == std::string::npos ? 0.0 : std::atof(am.c_str());
+    const double h = x == std::string::npos ? 0.0 : std::atof(am.c_str() + x + 1);
+    const float factor = w > 0 && h > 0 ? static_cast<float>(std::round(std::sqrt(w * h / (1920.0 * 1080.0)))) : 1.0f;
+    if (factor <= 1.0f) return;
+    nxrt::gfx::tuning().supersample.store(factor, std::memory_order_relaxed);
+    nxrt::gfx::tuning().supersample_pc.store(main_base + 0x116ea44, std::memory_order_relaxed);
+    NXLOG_I("xc3", "ui blur: the menus' shrunk window copy is drawn at %.0fx its 256x256 for a %s window", static_cast<double>(factor), am.c_str());
+}
+
 static void arm_graphics_options(uint64_t main_base) {
     arm_distances(main_base);
+    arm_ui_blur_supersample(main_base);
     std::string armed;
     const auto note = [&](const char* name) { armed += armed.empty() ? name : std::string(", ") + name; };
 
@@ -4951,6 +5088,7 @@ int main(int argc, char **argv) {
     arm_xc3_nvn_defaults();
     arm_engine_scale(main_base);
     arm_native_scene(main_base);
+    arm_frame_warp_camera(main_base);   // checks its own instruction words, like arm_native_scene
     if (!xc3_main_sites_enabled()) {
         NXLOG_W("boot", "XC3 main-relative hooks and probes are NOT armed (XC1 DE main differs; set XC3_ARM_XC3_MAIN_SITES to force)");
     } else {   // closed after the XC3_TRACE_LAUNCHER block below; body left unindented to keep the diff against XC3 readable

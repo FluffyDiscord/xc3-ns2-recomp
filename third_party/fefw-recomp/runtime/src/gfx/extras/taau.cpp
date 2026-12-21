@@ -98,7 +98,8 @@ bool Taau::init() {
         li.pBindings = b;
         return vkCreateDescriptorSetLayout(d, &li, nullptr, out) == VK_SUCCESS;
     };
-    if (!make_layout(5, 1, &set_layout_) || !make_layout(3, 3, &prep_set_layout_) || !make_layout(0, 1, &alpha_set_layout_)) return false;
+    if (!make_layout(5, 1, &set_layout_) || !make_layout(3, 3, &prep_set_layout_) || !make_layout(0, 1, &alpha_set_layout_))
+        return false;
 
     auto make_pipe = [&](VkDescriptorSetLayout sl, uint32_t push, const uint32_t* code, size_t code_size, VkPipelineLayout* pl, VkPipeline* pipe) {
         VkPushConstantRange pcr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, push};
@@ -120,9 +121,18 @@ bool Taau::init() {
         vkDestroyShaderModule(d, mod, nullptr);
         return r == VK_SUCCESS;
     };
-    return make_pipe(set_layout_, sizeof(TaauPush), kTaauComp, sizeof(kTaauComp), &layout_, &pipe_) &&
-           make_pipe(prep_set_layout_, sizeof(PrepPush), kTaauPrepComp, sizeof(kTaauPrepComp), &prep_layout_, &prep_pipe_) &&
-           make_pipe(alpha_set_layout_, 8, kTaauOpaqueAlphaComp, sizeof(kTaauOpaqueAlphaComp), &alpha_layout_, &alpha_pipe_);
+    const bool taau_made = make_pipe(set_layout_, sizeof(TaauPush), kTaauComp, sizeof(kTaauComp), &layout_, &pipe_) &&
+                           make_pipe(prep_set_layout_, sizeof(PrepPush), kTaauPrepComp, sizeof(kTaauPrepComp), &prep_layout_, &prep_pipe_) &&
+                           make_pipe(alpha_set_layout_, 8, kTaauOpaqueAlphaComp, sizeof(kTaauOpaqueAlphaComp), &alpha_layout_, &alpha_pipe_);
+    if (!taau_made) return false;
+    // @invariant optional: a failed mask pipeline must not fail TAAU (Frame Warp then turns the UI too)
+    const bool mask_made = make_layout(2, 1, &mask_set_layout_) &&
+                           make_pipe(mask_set_layout_, 8, kTaauUiMaskComp, sizeof(kTaauUiMaskComp), &mask_layout_, &mask_pipe_);
+    if (!mask_made && mask_set_layout_) {
+        vkDestroyDescriptorSetLayout(d, mask_set_layout_, nullptr);
+        mask_set_layout_ = VK_NULL_HANDLE;
+    }
+    return true;
 }
 
 void Taau::destroy() {
@@ -130,17 +140,20 @@ void Taau::destroy() {
     if (pipe_) vkDestroyPipeline(d, pipe_, nullptr);
     if (prep_pipe_) vkDestroyPipeline(d, prep_pipe_, nullptr);
     if (alpha_pipe_) vkDestroyPipeline(d, alpha_pipe_, nullptr);
+    if (mask_pipe_) vkDestroyPipeline(d, mask_pipe_, nullptr);
     if (layout_) vkDestroyPipelineLayout(d, layout_, nullptr);
     if (prep_layout_) vkDestroyPipelineLayout(d, prep_layout_, nullptr);
     if (alpha_layout_) vkDestroyPipelineLayout(d, alpha_layout_, nullptr);
+    if (mask_layout_) vkDestroyPipelineLayout(d, mask_layout_, nullptr);
     if (set_layout_) vkDestroyDescriptorSetLayout(d, set_layout_, nullptr);
     if (prep_set_layout_) vkDestroyDescriptorSetLayout(d, prep_set_layout_, nullptr);
     if (alpha_set_layout_) vkDestroyDescriptorSetLayout(d, alpha_set_layout_, nullptr);
+    if (mask_set_layout_) vkDestroyDescriptorSetLayout(d, mask_set_layout_, nullptr);
     if (nearest_) vkDestroySampler(d, nearest_, nullptr);
     if (linear_) vkDestroySampler(d, linear_, nullptr);
-    pipe_ = prep_pipe_ = alpha_pipe_ = VK_NULL_HANDLE;
-    layout_ = prep_layout_ = alpha_layout_ = VK_NULL_HANDLE;
-    set_layout_ = prep_set_layout_ = alpha_set_layout_ = VK_NULL_HANDLE;
+    pipe_ = prep_pipe_ = alpha_pipe_ = mask_pipe_ = VK_NULL_HANDLE;
+    layout_ = prep_layout_ = alpha_layout_ = mask_layout_ = VK_NULL_HANDLE;
+    set_layout_ = prep_set_layout_ = alpha_set_layout_ = mask_set_layout_ = VK_NULL_HANDLE;
     nearest_ = linear_ = VK_NULL_HANDLE;
 }
 
@@ -233,6 +246,28 @@ void Taau::record_opaque_alpha(VkCommandBuffer cb, VkDescriptorSet set, VkImageV
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, alpha_pipe_);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, alpha_layout_, 0, 1, &set, 0, nullptr);
     vkCmdPushConstants(cb, alpha_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof dims, dims);
+    vkCmdDispatch(cb, (size.width + 7) / 8, (size.height + 7) / 8, 1);
+}
+
+void Taau::record_ui_mask(VkCommandBuffer cb, VkDescriptorSet set, VkImageView final_view, VkImageView hudless_view, VkImageView mask_view,
+                          VkExtent2D size) {
+    const VkDescriptorImageInfo ii[3] = {{nearest_, final_view, VK_IMAGE_LAYOUT_GENERAL},
+                                         {nearest_, hudless_view, VK_IMAGE_LAYOUT_GENERAL},
+                                         {VK_NULL_HANDLE, mask_view, VK_IMAGE_LAYOUT_GENERAL}};
+    VkWriteDescriptorSet w[3];
+    for (uint32_t i = 0; i < 3; ++i) {
+        w[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        w[i].dstSet = set;
+        w[i].dstBinding = i;
+        w[i].descriptorCount = 1;
+        w[i].descriptorType = i < 2 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        w[i].pImageInfo = &ii[i];
+    }
+    vkUpdateDescriptorSets(dev_->device(), 3, w, 0, nullptr);
+    const uint32_t dims[2] = {size.width, size.height};
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, mask_pipe_);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, mask_layout_, 0, 1, &set, 0, nullptr);
+    vkCmdPushConstants(cb, mask_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof dims, dims);
     vkCmdDispatch(cb, (size.width + 7) / 8, (size.height + 7) / 8, 1);
 }
 

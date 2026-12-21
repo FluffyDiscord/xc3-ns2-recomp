@@ -35,6 +35,7 @@
 #include "vk_gauges.h"
 #include "nvn_gpu_internal.h"
 #include "nvn_impl.h"
+#include "extras/framewarp.h"
 #include "nvn_pipeline.h"
 #include "nvn_present_pass.h"
 #include "extras/output_pass.h"
@@ -1384,6 +1385,7 @@ void present(Window* window, int index) {
     if (!g || !window) return;
     NXFT("present.call");
     nxrt::hitch_note_game_present();
+    const extras::WarpCamera camera = extras::framewarp_frame_camera();
     gpu::vram_log_periodic();
     {
         std::lock_guard<std::mutex> lk(g->pmu);
@@ -1409,7 +1411,7 @@ void present(Window* window, int index) {
     if (ahead == 0 || on_render_thread()) {
         Ref<Window> keep = Ref<Window>::share(window);
         run_on_render_thread([&] {
-            present_on_render_thread(window, index);
+            present_on_render_thread(window, index, false, &camera);
             if (g->dev->device_lost()) retire();
         });
         return;
@@ -1424,14 +1426,14 @@ void present(Window* window, int index) {
     Ref<Window> keep = Ref<Window>::share(window);
     {
         std::lock_guard<std::mutex> lk(g->qmu);
-        g->queue.push_back([keep, index] {
+        g->queue.push_back([keep, index, camera] {
             auto release = on_exit([] {
                 std::lock_guard<std::mutex> l2(g->pmu);
                 --g->presents_pending;
                 g->pcv.notify_all();
             });
             test_throw(g_test_presents);
-            present_on_render_thread(keep.get(), index);
+            present_on_render_thread(keep.get(), index, false, &camera);
             if (g->dev->device_lost()) retire();
         });
         g_gauge_render_queue.add(1);

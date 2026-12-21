@@ -27,6 +27,7 @@
 #include "vk_gauges.h"
 #include "extras/framegen.h"
 #include "extras/framegen_ffx.h"
+#include "extras/framewarp.h"
 #include "extras/temporal.h"
 
 #include <vk_mem_alloc.h>
@@ -942,17 +943,20 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
 #endif
     // [dlss] frame_gen = fsr3: the FSR 3 swapchain presents and acquires on queues of its own (extras/framegen_ffx.h)
     uint32_t fg_queues = 0;
+    uint32_t warp_queues = 0;   // [dlss] frame_gen = framewarp: the presenter thread submits and presents on a queue of its own
     if (!headless) {
         uint32_t nfam = 0;
         vkGetPhysicalDeviceQueueFamilyProperties(physical_, &nfam, nullptr);
         std::vector<VkQueueFamilyProperties> fams(nfam);
         vkGetPhysicalDeviceQueueFamilyProperties(physical_, &nfam, fams.data());
         if (queue_family_ < nfam) fg_queues = extras::ffx_fg_extra_queues(fams[queue_family_].queueCount);
+        const bool spare_queue = queue_family_ < nfam && fams[queue_family_].queueCount > 1 + fg_queues;
+        if (extras::framewarp_requested() && spare_queue) warp_queues = 1;
     }
     const float prio[4] = {1.0f, 1.0f, 1.0f, 1.0f};
     VkDeviceQueueCreateInfo qci = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     qci.queueFamilyIndex = queue_family_;
-    qci.queueCount = 1 + fg_queues;
+    qci.queueCount = 1 + fg_queues + warp_queues;
     qci.pQueuePriorities = prio;
     VkDeviceCreateInfo dci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &en};
     dci.queueCreateInfoCount = 1;
@@ -971,6 +975,9 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     volkLoadDevice(device_);
     vkGetDeviceQueue(device_, queue_family_, 0, &queue_);
     if (fg_queues) extras::ffx_fg_install(*this, fg_queues);
+    if (warp_queues) vkGetDeviceQueue(device_, queue_family_, 1 + fg_queues, &present_queue_);
+    if (extras::framewarp_requested())
+        NXLOG_I(kTag, "Frame Warp: %s", present_queue_ ? "the presenter has a queue of its own" : "one queue only: the presenter shares it");
 
     uint32_t nq = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(physical_, &nq, nullptr);

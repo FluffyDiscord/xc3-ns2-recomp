@@ -19,6 +19,7 @@
 #include "extras/hdr_nvn.h"
 #include "extras/hdr_pattern.h"
 #include "nvn_framegen.h"
+#include "nvn_framewarp.h"
 #include "nvn_hdr_ui.h"
 #include "nvn_hudless.h"
 #include "nxrt/frame_limiter.h"
@@ -123,7 +124,7 @@ void frame_csv_line(int64_t n, uint64_t start_ns, uint64_t end_ns, uint64_t wait
 }
 }  // namespace
 
-void present_on_render_thread(Window* w, int index, bool again) {
+void present_on_render_thread(Window* w, int index, bool again, const extras::WarpCamera* camera) {
     NXFT("present");
     nxrt::HitchTimer ht_present(nxrt::kHpRenderPresent);
     CaptureEnd capture_end;
@@ -142,14 +143,20 @@ void present_on_render_thread(Window* w, int index, bool again) {
     if (!again) { NXFT("present.cheats"); nxrt::cheats::tick(); }
     if (!rend || !pp) return;
     { NXFT("present.tex"); if (!tex_gpu(t)) return; }
+    const bool presenter = fw_presenter_owns();
+    if (again && presenter) return;
+    std::unique_lock<std::mutex> swapchain(fw_swapchain_mutex(), std::defer_lock);
+    if (!presenter) swapchain.lock();
     extras::pace_note_present();
     uint64_t frame_wait = 0;
     double frame_rate = 0;
-    if (FrameLimiter* lim = limiter()) {
+    FrameLimiter* lim = limiter();
+    if (lim) {
         frame_rate = game_rate(w);
         lim->set_game_fps(frame_rate);
-        // the pre-frame hook (present mode changes) always runs here; the wait runs here only when no frame boundary has paced this present (S18)
-        { NXFT("present.hook"); lim->run_pre_frame_hook(); }
+        // the pre-frame hook (present mode changes) runs on the thread that presents; the wait runs here only when no frame boundary
+        // has paced this present (S18)
+        if (!presenter) { NXFT("present.hook"); lim->run_pre_frame_hook(); }
         if (!(extras::pace_in_main() && extras::pace_boundary_consume())) {
             NXFT("limiter");
             nxrt::HitchTimer ht(nxrt::kHpRenderLimiter);
@@ -167,9 +174,14 @@ void present_on_render_thread(Window* w, int index, bool again) {
         }
     }
     gfx::FrameInfo fi;
-    { NXFT("present.acquire"); nxrt::HitchTimer ht(nxrt::kHpRenderAcquire); if (!rend->begin_frame(&fi)) return; }
-    ft::frame();
     Frame f;
+    {
+        NXFT("present.acquire");
+        nxrt::HitchTimer ht(nxrt::kHpRenderAcquire);
+        const bool began = presenter ? fw_fill_begin(f, &fi) : rend->begin_frame(&fi);
+        if (!began) return;
+    }
+    ft::frame();
     f.cb = fi.cmd;
     f.serial = current_serial();
     const extras::HdrState hs = extras::hdr_state();
@@ -247,18 +259,33 @@ void present_on_render_thread(Window* w, int index, bool again) {
             prm.pic[1] = pic.saturation;
             prm.pic[2] = pic.black;
             prm.pic[3] = pic.gamma;
-            op->record(fi.cmd, to, rend->format(), fi.extent, prm);
+            op->record(fi.cmd, to, fi.format, fi.extent, prm);
         } else {
             pp->record(fi.cmd, to, fi.extent, from, VkExtent2D{e.width, e.height}, crop, keep_aspect());
         }
     };
-    draw_picture(src, fi.view);
-    fg_hudless_present(t, f, fi.extent, rend->format(), again, draw_picture);
+    if (presenter) {
+        FwPresent at;
+        at.camera = camera;
+        at.source = VkExtent2D{e.width, e.height};
+        for (int i = 0; i < 4; ++i) at.crop[i] = crop[i];
+        at.keep_aspect = keep_aspect();
+        fw_fill_end(t, f, fi, src, at, draw_picture);
+    } else {
+        draw_picture(src, fi.view);
+        fg_hudless_present(t, f, fi.extent, fi.format, again, draw_picture);
+    }
     hudless_end_present(w, again);
     // the frame's own submissions go first: in the present's submission ([nvn] submit_batch = frame), or on their own before it
     static thread_local std::vector<VkCommandBuffer> cmds;
     gfx::Renderer::SubmitPrefix pre;
     const bool merged = take_batch_for_present(&cmds, &pre, tex_image(t));
+    if (presenter) {
+        fw_fill_submit(&pre);
+        present_batch_done(pre, merged);
+        frame_csv_line(static_cast<int64_t>(counters().presents.load()), frame_start, FrameLimiter::now_ns(), frame_wait, frame_rate);
+        return;
+    }
     extras::framegen_present_begin(fi.cmd, fi.extent, VkExtent2D{e.width, e.height}, crop, keep_aspect(), again);
     {
         int dmode = 0;

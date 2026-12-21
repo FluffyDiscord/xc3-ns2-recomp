@@ -20,7 +20,7 @@
 #include "nxrt/gfx.h"
 #include "nvn_present_pass.h"
 
-namespace nxrt::extras { class OutputPass; }
+namespace nxrt::extras { class OutputPass; struct WarpCamera; }
 #include "nvn_core.h"
 #include "nvn_gpu.h"
 
@@ -382,6 +382,7 @@ gfx::Renderer* renderer();
 FrameLimiter* limiter();
 PresentPass* present_pass();
 Ref<Texture> take_scene_depth(int* out_depth_mode);
+int scene_depth_mode();   // the frame's depth mode so far: 0 = forward 0..1, 1 = reversed 0..1, 2 = forward -1..1, 3 = reversed -1..1
 extras::OutputPass* output_pass();
 bool keep_aspect();
 
@@ -389,7 +390,8 @@ bool keep_aspect();
 void trace_dump_targets();
 
 // ---- present -----------------------------------------------------------------------------------------------------------
-void present_on_render_thread(Window* w, int index, bool again = false);   // again: present_again (not counted as a game present)
+// again: present_again (not counted as a game present). camera: the camera the game drew the frame with (Frame Warp), from present().
+void present_on_render_thread(Window* w, int index, bool again = false, const extras::WarpCamera* camera = nullptr);
 void note_display_size(int w, int h);   // nvn_replay.cpp, from the present: the game's size of the window texture ([nvn] pipe_skip's main targets)
 void present_again();
 

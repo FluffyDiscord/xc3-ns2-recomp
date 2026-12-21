@@ -153,6 +153,10 @@ struct Renderer::Impl {
     Device* dev = nullptr;
     RendererDesc desc;
     bool headless = false;
+    bool own_present_queue = false;   // present_on_own_queue
+
+    VkQueue frame_queue() const { return own_present_queue ? dev->present_queue() : dev->queue(); }
+    std::mutex& frame_queue_mutex() { return own_present_queue ? dev->present_queue_mutex() : dev->queue_mutex(); }
 
     PresentMode requested = PresentMode::Fifo, active = PresentMode::Fifo;
     std::vector<VkPresentModeKHR> supported_modes;
@@ -944,8 +948,8 @@ void Renderer::end_frame(SubmitPrefix* prefix) {
             }
         }
         if (!skip_submit) {
-            std::lock_guard<std::mutex> lk(s.dev->queue_mutex());
-            submit_r = vkQueueSubmit2(s.dev->queue(), 1, &si, slot.fence);
+            std::lock_guard<std::mutex> lk(s.frame_queue_mutex());
+            submit_r = vkQueueSubmit2(s.frame_queue(), 1, &si, slot.fence);
         }
         if (submit_r != VK_SUCCESS) {
             s.dev->note_device_lost(submit_r, "Renderer::end_frame(vkQueueSubmit2)");
@@ -970,7 +974,11 @@ void Renderer::end_frame(SubmitPrefix* prefix) {
                 pid.pPresentIds = &present_id;
                 pi.pNext = &pid;
             }
-            const VkResult pr = vkQueuePresentKHR(s.dev->queue(), &pi);
+            VkResult pr;
+            {   // @invariant Frame Warp presents from its own thread: a present holds the lock of the queue it runs on
+                std::lock_guard<std::mutex> lk(s.frame_queue_mutex());
+                pr = vkQueuePresentKHR(s.frame_queue(), &pi);
+            }
             s.st.presents++;
             if (pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_SUBOPTIMAL_KHR || pr == VK_ERROR_SURFACE_LOST_KHR) {
                 s.dirty = true;
@@ -1127,6 +1135,7 @@ void Renderer::capture_next_frame(std::vector<uint8_t>* rgba, uint32_t* width, u
 bool Renderer::capture_pending() const { return impl_->cap_pending.load(std::memory_order_relaxed); }
 
 RendererStats Renderer::stats() const { return impl_->st; }
+void Renderer::present_on_own_queue(bool on) { impl_->own_present_queue = on; }
 void Renderer::wait_idle() { impl_->dev->wait_idle(); }
 
 }  // namespace nxrt::gfx

@@ -9336,4 +9336,6 @@ Ref<Texture> take_scene_depth(int* out_depth_mode) {
     return g_scene_depth;
 }
 
+int scene_depth_mode() { return g_scene_depth_mode; }
+
 }  // namespace nxrt::nvn::be::gpu

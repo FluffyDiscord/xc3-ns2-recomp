@@ -14,6 +14,7 @@
 #include <string>
 
 #include "extras/framegen.h"
+#include "extras/framewarp.h"
 #include "extras/temporal.h"
 #include "nxrt/config.h"
 #include "nxrt/extras.h"
@@ -163,6 +164,7 @@ public:
     bool evaluate(VkCommandBuffer cb, const TemporalFrame& f) override {
         Sl& s = sl_state();
         if (failed_) return false;
+        std::lock_guard<std::mutex> ngx(ngx_mutex());   // Frame Warp's NGX calls run on its presenter thread
         // A size no mode takes: the built-in upscaler keeps running until the game's render size is back in range.
         if (unsupported_ && f.render.width == unsupported_in_.width && f.render.height == unsupported_in_.height && f.out.width == unsupported_out_.width &&
             f.out.height == unsupported_out_.height)
@@ -475,6 +477,7 @@ void streamline_shutdown() {
     if (!s.started) return;
     auto shutdown = reinterpret_cast<PFun_slShutdown*>(streamline_proc("slShutdown"));
     if (shutdown) {
+        std::lock_guard<std::mutex> ngx(ngx_mutex());
         const sl::Result r = shutdown();
         if (r != sl::Result::eOk) NXLOG_W(kTag, "slShutdown failed (%d)", static_cast<int>(r));
         else NXLOG_I(kTag, "Streamline shut down");

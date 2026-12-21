@@ -178,6 +178,9 @@ public:
     VkQueue queue() const { return queue_; }
     uint32_t queue_family() const { return queue_family_; }
     std::mutex& queue_mutex() { return queue_mutex_; }              // hold while calling vkQueueSubmit / vkQueuePresentKHR
+    // A second queue of the same family for Frame Warp's presenter (queue() when the family has only one), with its own lock.
+    VkQueue present_queue() const { return present_queue_ ? present_queue_ : queue_; }
+    std::mutex& present_queue_mutex() { return present_queue_ ? present_queue_mutex_ : queue_mutex_; }
     VmaAllocator allocator() const { return vma_; }
     VkSurfaceKHR surface() const { return surface_; }              // null when headless
     bool headless() const { return surface_ == VK_NULL_HANDLE; }
@@ -241,6 +244,8 @@ private:
     VkPhysicalDevice physical_ = VK_NULL_HANDLE;
     VkDevice device_ = VK_NULL_HANDLE;
     VkQueue queue_ = VK_NULL_HANDLE;
+    VkQueue present_queue_ = VK_NULL_HANDLE;
+    std::mutex present_queue_mutex_;
     uint32_t queue_family_ = 0;
     uint32_t timestamp_valid_bits_ = 0;
     mutable std::mutex queue_mutex_;
@@ -373,6 +378,9 @@ public:
 
     RendererStats stats() const;
     void wait_idle();
+    // Frames submit and present on Device::present_queue() (Frame Warp's presenter thread), so a present the driver holds back
+    // never blocks the submissions on queue(). Call while no frame is in progress.
+    void present_on_own_queue(bool on);
 
 private:
     Renderer() = default;

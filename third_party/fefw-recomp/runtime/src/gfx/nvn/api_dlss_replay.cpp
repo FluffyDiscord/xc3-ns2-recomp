@@ -26,6 +26,7 @@
 #include "api_dlss.h"
 #include "extras/framegen.h"
 #include "extras/framewarp.h"
+#include "nvn_framewarp.h"
 #include "extras/hdr_nvn.h"
 #include "nvn_framegen.h"
 #include "nvn_hudless.h"
@@ -217,7 +218,6 @@ struct NetGpu {
     bool dead = false;   // the back end shut down: the images are gone
     History hist;
     Img sdk[4];          // the SDK upscalers' colour, depth, motion (input size) and output (output size)
-    Img warp;            // [dlss] frame_gen = framewarp: Frame Warp's output (output size)
     bool sdk_valid = false;   // the SDK upscaler's own history holds this network's last frame
     VkExtent2D sdk_in = {}, sdk_out = {};
     Img dump;            // [dlss] dump_every: the input region as rgba16f
@@ -262,8 +262,6 @@ void destroy_images(NetGpu& n) {
     n.dump = Img();
     if (n.cmaa2.img) device().destroy_image(n.cmaa2.img);
     n.cmaa2 = Img();
-    if (n.warp.img) device().destroy_image(n.warp.img);
-    n.warp = Img();
     n.hist = History();
     for (Img& i : n.sdk) i = Img();
 }
@@ -668,31 +666,7 @@ bool run_sdk(Frame& f, Upscaler u, NetGpu& n, const DlssEval& e, const extras::T
     for (float* m : {tf.view_to_clip, tf.clip_to_view, tf.clip_to_prev_clip, tf.prev_clip_to_clip}) std::memcpy(m, kIdentity, sizeof kIdentity);
     if (!be->evaluate(f.cb, tf)) return false;
     gpu::memory_barrier(f.cb);
-    static bool warp_probed = false;   // TMP probe (step 0): one warp, not shown
-    if (extras::framewarp_requested() && !warp_probed && ensure(n, n.warp, out, VK_FORMAT_R16G16B16A16_SFLOAT, "frame warp output")) {
-        warp_probed = true;
-        to_general(f, n.warp);
-        auto as_warp = [](const Img& i) {
-            extras::WarpImage w;
-            w.image = i.img.image;
-            w.view = i.img.view;
-            w.format = i.img.format;
-            w.width = i.img.extent.width;
-            w.height = i.img.extent.height;
-            return w;
-        };
-        extras::WarpInputs wi;
-        wi.hudless = as_warp(n.sdk[3]);
-        wi.depth = as_warp(n.sdk[1]);
-        wi.output = as_warp(n.warp);
-        wi.depth_size = in;
-        wi.depth_inverted = tf.depth_inverted;
-        static const float kPerspective[16] = {1, 0, 0, 0, 0, 1.778f, 0, 0, 0, 0, 0, 1, 0, 0, 0.1f, 0};
-        for (float* m : {wi.cameras.target_world_to_view, wi.cameras.rendered_world_to_view}) std::memcpy(m, kIdentity, sizeof kIdentity);
-        for (float* m : {wi.cameras.target_view_to_clip, wi.cameras.rendered_view_to_clip}) std::memcpy(m, kPerspective, sizeof kPerspective);
-        extras::framewarp_evaluate(device().device(), f.cb, wi);
-        gpu::memory_barrier(f.cb);
-    }
+    if (extras::framewarp_requested()) gpu::fw_note_depth(n.sdk[1].img.image, in, tf.depth_inverted);
     // SDK upscalers (notably FSR 4.1.2, issue #96) may leave output.a = 0.0. XC3's DLSS output
     // texture is RGBA8 and screens like Blade Resonance composite it onto a black swapchain with
     // SRC_ALPHA, turning the 3D scene completely black while UI renders on top. Force alpha = 1.0
@@ -981,6 +955,7 @@ void dlss_replay_shutdown() {
         }
         g_nets.clear();
     }
+    gpu::fw_shutdown();   // before Taau: its mask sets come from Taau's layout
     extras::Taau::shutdown();
     extras::Cmaa2::shutdown();
 }

@@ -34,7 +34,12 @@ entryhook 71011fec50  # ScnObjCam projection updater: patch 16:9 aspect for ultr
 entryhook 7101167ec0  # UI draw-list walker (recursive per layout object): the ultrawide UI fit learns each draw's object tree
 entryhook 7101150760  # UI layout position setter: the ultrawide UI fit records the objects the marker projections place
 inline 710127a7e4     # render view camera: every ScnObjCam matrix current (x22 = camera, x20 = view params), for Frame Warp
-entryhook 71002b9cf0  # field camera controller update (x0): orbit pivot, yaw, pitch, distance, stick, for Frame Warp
+entryhook 71002bc0b0  # field camera stick turn (x0 = controller, x1 = step: seconds +8, turn steps +0xc), for Frame Warp
+inline 71002bc504     # its invert-x option in w8
+inline 71002bc518     # its invert-y option in w8
+inline 71002bc5d4     # its yaw turn per step at full stick curve in s0 (radians)
+inline 71002bc608     # its pitch turn per step at full stick curve in s0 (radians)
+inline 71002ba460     # the field camera's eye (sp+0x50) and orbit target (sp+0x40) after the collision pull (x19 = controller)
 
 # Graphics options ([xc3] keys, xc3_boot.cpp arm_graphics_options), ported from jmars125/xc3-recomp PR 151 (Switch 1 2.2.1
 # patches, re-found in this binary; research/ghidra findings). A hook is registered only when its option is on.

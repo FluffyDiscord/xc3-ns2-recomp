@@ -54,7 +54,10 @@ struct LowLatency::Impl {
     uint64_t present_id = 0;                  // id of the present in progress (render thread)
     uint64_t present_sim = 0;                 // simulation id shown by the present in progress (0: none)
     uint64_t last_present_id = 0;
-    bool submit_marked = false;               // RENDERSUBMIT_START was set for the frame in progress
+    std::atomic<bool> submit_marked{false};   // RENDERSUBMIT_START was set for the frame in progress
+    std::atomic<bool> extra_present{false};   // the present in progress shows a picture again
+    std::atomic<bool> shows_given{false};     // the present in progress shows shows_sim (Frame Warp's presenter)
+    std::atomic<uint64_t> shows_sim{0};
 
     // measurement
     std::atomic<uint64_t> input_ns_for[64] = {};   // id % 64 -> time of INPUT_SAMPLE
@@ -396,10 +399,14 @@ void LowLatency::submit_begin() {
     s.marker(VK_LATENCY_MARKER_RENDERSUBMIT_START_NV, id);
 }
 
-uint64_t LowLatency::present_begin() {
+void LowLatency::mark_next_present_extra() {
+    if (impl_->running()) impl_->extra_present = true;
+}
+
+uint64_t LowLatency::take_presented_sim() {
     if (!impl_->running()) return 0;
     Impl& s = *impl_;
-    uint64_t sim = 0;                            // the simulation id this present shows; 0 = a present with no simulation behind it (menus, loading)
+    uint64_t sim = 0;
     {
         std::lock_guard<std::mutex> lk(s.mu);
         if (!s.pending.empty()) {
@@ -408,6 +415,35 @@ uint64_t LowLatency::present_begin() {
         }
     }
     s.cv.notify_all();
+    s.submit_marked = false;
+    return sim;
+}
+
+void LowLatency::mark_next_present_shows(uint64_t sim) {
+    if (!impl_->running()) return;
+    impl_->shows_sim = sim;
+    impl_->shows_given = true;
+}
+
+uint64_t LowLatency::present_begin() {
+    if (!impl_->running()) return 0;
+    Impl& s = *impl_;
+    if (s.extra_present) return 0;
+    uint64_t sim = 0;                            // the simulation id this present shows; 0 = a present with no simulation behind it (menus, loading)
+    const bool given = s.shows_given.exchange(false);
+    if (given) {
+        sim = s.shows_sim.load();
+    } else {
+        {
+            std::lock_guard<std::mutex> lk(s.mu);
+            if (!s.pending.empty()) {
+                sim = s.pending.front();
+                s.pending.pop_front();
+            }
+        }
+        s.cv.notify_all();
+        s.submit_marked = false;
+    }
     // The id for VkPresentIdKHR and the Reflex markers must increase; the probe marks use the simulation id (or 0), so a present without a
     // simulation does not shift every later frame's id.
     const uint64_t id = std::max(sim, s.last_present_id + 1);
@@ -419,7 +455,6 @@ uint64_t LowLatency::present_begin() {
     s.marker(VK_LATENCY_MARKER_RENDERSUBMIT_END_NV, id);
     s.marker(VK_LATENCY_MARKER_PRESENT_START_NV, id);
     if (s.antilag) s.antilag_update(VK_ANTI_LAG_STAGE_PRESENT_AMD, id);
-    s.submit_marked = false;
     return id;
 }
 
@@ -428,6 +463,10 @@ uint32_t LowLatency::present_sim_id() const { return static_cast<uint32_t>(impl_
 void LowLatency::present_end() {
     if (!impl_->running()) return;
     Impl& s = *impl_;
+    if (s.extra_present) {
+        s.extra_present = false;
+        return;
+    }
     const uint64_t id = s.present_id;
     s.marker(VK_LATENCY_MARKER_PRESENT_END_NV, id);
     ft::mark("lat.present_end", static_cast<uint32_t>(s.present_sim));

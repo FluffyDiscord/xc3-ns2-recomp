@@ -1214,17 +1214,21 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
             mark(p);
         }
         {   // [dlss] frame_gen: hooks the swapchain at start-up, so it saves to nxrt.ini and takes effect on restart
-            static constexpr const char* kFgKeys[] = {"0", "fsr3", "dlss"};
-            static constexpr const char* kFgZh[] = {"关闭", "FSR 3 (AMD / 全显卡)", "DLSS (RTX 40+)"};
-            static constexpr const char* kFgEn[] = {"Off", "FSR 3 (AMD / All GPUs)", "DLSS (RTX 40+)"};
+            static constexpr const char* kFgKeys[] = {"0", "fsr3", "dlss", "framewarp"};
+            static constexpr const char* kFgZh[] = {"关闭", "FSR 3 (AMD / 全显卡)", "DLSS (RTX 40+)", "NVIDIA Reflex 2 Frame Warp"};
+            static constexpr const char* kFgEn[] = {"Off", "FSR 3 (AMD / All GPUs)", "DLSS (RTX 40+)", "NVIDIA Reflex 2 Frame Warp"};
             int fgi = 0;
-            for (int i = 0; i < 3; ++i)
+            for (int i = 0; i < 4; ++i)
                 if (g3d.frame_gen == kFgKeys[i]) fgi = i;
             if (card_choice("dlss_fg", "帧生成 (Frame Generation)", "Frame Generation",
-                            "通过插帧将显示帧率翻倍（自动启用无 HUD 捕获以保持界面清晰）。FSR 3 需 upscalers/fsr3/amd_fidelityfx_vk.dll；DLSS 需 RTX 40+ 及 Streamline 文件。建议关闭垂直同步。重启后生效。",
+                            "通过插帧将显示帧率翻倍（自动启用无 HUD 捕获以保持界面清晰）。FSR 3 需 upscalers/fsr3/amd_fidelityfx_vk.dll；DLSS 需 RTX 40+ 及 Streamline 文件。"
+                            "Frame Warp 将每帧转向最新的镜头输入，并以显示器刷新率插入扭曲帧；需 DLSS 或 DLAA 超分及 upscalers/streamline/nvngx_latewarp.dll，会开启 Reflex，不与 DLSS 帧生成同时运行。使用 DLSS 或 FSR 3 帧生成时建议关闭垂直同步。重启后生效。",
                             "Doubles displayed frame rate via optical-flow frame interpolation (HUD-less capture is enabled automatically so UI stays sharp). "
-                            "FSR 3 needs upscalers/fsr3/amd_fidelityfx_vk.dll; DLSS needs an RTX 40+ GPU and Streamline DLLs. Keep VSync off. Takes effect after a restart.",
-                            &fgi, kFgZh, kFgEn, 3, true)) {
+                            "FSR 3 needs upscalers/fsr3/amd_fidelityfx_vk.dll; DLSS needs an RTX 40+ GPU and Streamline DLLs. "
+                            "Frame Warp turns each picture to the newest camera input and adds warped pictures at the display's refresh rate; "
+                            "it needs DLSS or DLAA and upscalers/streamline/nvngx_latewarp.dll, turns Reflex on and never runs with DLSS frame generation. "
+                            "With DLSS or FSR 3 frame generation, keep VSync off. Takes effect after a restart.",
+                            &fgi, kFgZh, kFgEn, 4, true)) {
                 g3d.frame_gen = kFgKeys[fgi];
                 mark(p);
             }
