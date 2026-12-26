@@ -45,29 +45,12 @@ def _vanilla_image() -> bytearray:
     return img
 
 
-class EncodingTests(unittest.TestCase):
-    def test_marker_sites_call_the_host_hook_on_the_patch_page(self) -> None:
-        # The runtime (xc3_boot.cpp ns2_builtin_patches_present) looks for exactly this word at main+0x649274.
-        self.assertEqual(bp.enc_bl(0x649274, bp.UIFIT_HOOK), 0x94000000 | ((0x7F00F30 - 0x649274) // 4))
-        new = {off: n for off, n, _o in bp.ultrawide_hunks()}
-        for site in (0x649274, 0x7BE244, 0x8C2544):
-            self.assertEqual(struct.unpack("<I", new[site])[0], bp.enc_bl(site, bp.UIFIT_HOOK))
-
-    def test_leaf_projection_reads_inv_fit_from_the_page(self) -> None:
-        new = dict((off, n) for off, n, _o in bp.ultrawide_hunks())
-        adrp, ldr_s5, ldr_s3 = struct.unpack("<III", new[0x1467970])
-        self.assertEqual(adrp, bp.enc_adrp(0x1467970, bp.PATCH_PAGE, 9))
-        self.assertEqual(ldr_s5, 0xBD406925)  # ldr s5, [x9, #0x68]
-        self.assertEqual(ldr_s3, 0xBD420143)  # ldr s3, [x10, #0x200]
-
-    def test_adrp_reaches_the_page(self) -> None:
-        w = bp.enc_adrp(0x1467970, bp.PATCH_PAGE, 9)
-        immlo, immhi = (w >> 29) & 3, (w >> 5) & 0x7FFFF
-        delta = (immhi << 2) | immlo
-        self.assertEqual(((0x1467970 >> 12) + delta) << 12, bp.PATCH_PAGE)
-
-
 class BuiltinPatchTests(unittest.TestCase):
+    def test_the_canvas_patch_is_the_word_the_runtime_looks_for(self) -> None:
+        # xc3_boot.cpp ns2_builtin_patches_present: kNs2CanvasPatch at kNs2CanvasPatchOff.
+        new = {off: n for off, n, _o in bp.ultrawide_hunks()}
+        self.assertEqual(struct.unpack("<I", new[0x1174540][:4])[0], 0x1E204060)
+
     def test_another_build_gets_nothing(self) -> None:
         patches, note = bp.builtin_patches("ab" * 32, bytes(_vanilla_image()))
         self.assertEqual(patches, [])
@@ -75,10 +58,10 @@ class BuiltinPatchTests(unittest.TestCase):
 
     def test_changed_original_words_get_nothing(self) -> None:
         img = _vanilla_image()
-        img[0x7BE244:0x7BE248] = b"\0\0\0\0"
+        img[0x117454C:0x1174550] = b"\0\0\0\0"
         patches, note = bp.builtin_patches(BID_300, bytes(img))
         self.assertEqual(patches, [])
-        self.assertIn("0x7be244", note)
+        self.assertIn("0x117454c", note)
 
     def test_vanilla_300_gets_the_ultrawide_set(self) -> None:
         patches, _note = bp.builtin_patches(BID_300, bytes(_vanilla_image()))

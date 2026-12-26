@@ -32,7 +32,15 @@ inline 7100010d08     # frame-step update: real wall-clock dt above 60 fps and f
 entryhook 71011f8950  # ScnObjCam perspective params setter: patch 16:9 aspect for ultrawide / 16:10
 entryhook 71011fec50  # ScnObjCam projection updater: patch 16:9 aspect for ultrawide / 16:10
 entryhook 7101167ec0  # UI draw-list walker (recursive per layout object): the ultrawide UI fit learns each draw's object tree
-entryhook 7101150760  # UI layout position setter: the ultrawide UI fit records the objects the marker projections place
+entryhook 7101150760  # UI layout position setter: the ultrawide UI fit records the objects placed at a world position
+inline 71002b1b40     # world to canvas projection, after the leaf: {x, y} at [x20]
+inline 7100649634     # quest marker: its point's final canvas x in s2
+inline 71007be2b4     # enemy label: its point's final canvas x in s0
+inline 71008c25b4     # name plate: its point's final canvas x in s0
+inline 710096dc08     # field target: its point's final canvas x in s0
+inline 710096eb38     # target ring: its point's final canvas x in s0
+inline 710077f988     # talk bubble at a fixed canvas place
+inline 710114e994     # layout object constructor (x19): the ultrawide UI fit forgets the object whose memory it takes
 inline 710127a7e4     # render view camera: every ScnObjCam matrix current (x22 = camera, x20 = view params), for Frame Warp
 entryhook 71002bc0b0  # field camera stick turn (x0 = controller, x1 = step: seconds +8, turn steps +0xc), for Frame Warp
 inline 71002bc504     # its invert-x option in w8

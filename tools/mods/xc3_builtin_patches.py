@@ -3,19 +3,14 @@
 """Built-in code patches for Xenoblade Chronicles 3 (Switch 2 Edition) 3.0.0 `main`.
 
 Set up applies these before the lift, beside the player's mods (tools/mods/exefs_patch.py, lowest priority, so a mod writing
-the same bytes wins). They change nothing at 16:9; the runtime (xc3/src/xc3_boot.cpp, arm_xc3_ns2_ultrawide) checks the first
-call site to see that they are in, and only then widens the resolution table and fits the UI to a wider window.
+the same bytes wins). They change nothing at 16:9; the runtime (xc3/src/xc3_boot.cpp, arm_xc3_ns2_ultrawide) checks the canvas
+patch to see that they are in, and only then widens the resolution table and fits the UI to a wider window.
 
 Each patch names the instruction words it replaces. A dump whose words differ (another build of the game) gets none of them.
 
 The ultrawide set (issue #7):
   - The UI layout manager keeps its 1920x1080 canvas (main+0x1174540): it read the canvas from pair 4 of the resolution table,
     which the runtime widens with the window; it now takes the base size the manager already holds at +0x804 / +0x808.
-  - The screen x of world-placed UI (quest markers, enemy labels, name plates at main+0x649274 / +0x7be244 / +0x8c2544, talk
-    bubbles and field icons in the leaf projection at main+0x146798c) is spread by 1/k, the runtime's UI narrowing, read from
-    the patch page: the first three through a host call (no code cave), the leaf in place.
-
-The patch page lives at main + PATCH_PAGE (mapped by the runtime); xc3_boot.cpp has the same offsets.
 
 Usage: xc3_builtin_patches.py --ips <out.ips> [--verify <exefs main>]   (writes the set as IPS32, for inspection)
 """
@@ -30,28 +25,7 @@ from pathlib import Path
 # The 3.0.0 main (NSO build id; the remaining 12 bytes of the 32-byte field are zero).
 MAIN_BUILD_ID = "d93b70bcb9347c11c815f29b6f18bda0c4acbef1"
 
-PATCH_PAGE = 0x07F00000
-UIFIT_HOOK = PATCH_PAGE + 0xF30  # host function ns2_uifit_hook
-UI_INV_FIT = 0x68  # float 1/k in the patch page
-
 NOP = 0xD503201F
-
-
-def enc_bl(pc: int, target: int) -> int:
-    imm = (target - pc) // 4
-    if not -(1 << 25) <= imm < (1 << 25):
-        raise ValueError(f"bl out of range: 0x{pc:x} -> 0x{target:x}")
-    return 0x94000000 | (imm & 0x03FFFFFF)
-
-
-def enc_adrp(pc: int, target_page: int, rd: int) -> int:
-    if target_page & 0xFFF:
-        raise ValueError(f"adrp target 0x{target_page:x} is not page aligned")
-    delta = (target_page >> 12) - (pc >> 12)
-    if not -(1 << 20) <= delta < (1 << 20):
-        raise ValueError(f"adrp out of range: 0x{pc:x} -> 0x{target_page:x}")
-    u = delta & 0x1FFFFF
-    return 0x90000000 | ((u & 3) << 29) | (((u >> 2) & 0x7FFFF) << 5) | (rd & 31)
 
 
 def _words(*w: int) -> bytes:
@@ -60,27 +34,12 @@ def _words(*w: int) -> bytes:
 
 def ultrawide_hunks() -> list[tuple[int, bytes, bytes]]:
     """(main offset, new bytes, original bytes) of the ultrawide set."""
-    hunks: list[tuple[int, bytes, bytes]] = []
     # Canvas: `ldr s0, [x8]; ldr s1, [x9]` (pair 4 through the GOT) -> `fmov s0, s3; ldr s1, [x19, #0x808]` (s3 holds
     # [x19, #0x804]), and the two `ucvtf` that converted the integers -> nop.
-    hunks.append((0x1174540, _words(0x1E204060, 0xBD480A61), _words(0xBD400100, 0xBD400121)))
-    hunks.append((0x117454C, _words(NOP, NOP), _words(0x7E21D800, 0x7E21D821)))
-    # World-placed UI: `fsub s9, s8, s0` -> `bl UIFIT_HOOK` (s9 = s8 - s0 / k). x30 is dead here: a bl to the layout getter
-    # follows before anything reads it.
-    for site in (0x649274, 0x7BE244, 0x8C2544):
-        hunks.append((site, _words(enc_bl(site, UIFIT_HOOK)), _words(0x1E203909)))
-    # Leaf projection: `str s1, [x0]; ldr x9, [x1, x9]; ldr s3, [x9, #0x200]` -> `adrp x9, page; ldr s5, [x9, #0x68];
-    # ldr s3, [x10, #0x200]`. The store is dead ([x0] is written again at +0x14679a0) and x10 already holds [x1, x9]
-    # (loaded at +0x1467830); then `fsub s1, s0, s1` -> `fmsub s1, s1, s5, s0` (s1 = s0 - s1 / k).
-    hunks.append(
-        (
-            0x1467970,
-            _words(enc_adrp(0x1467970, PATCH_PAGE, 9), 0xBD400000 | ((UI_INV_FIT // 4) << 10) | (9 << 5) | 5, 0xBD420143),
-            _words(0xBD000001, 0xF8696829, 0xBD420123),
-        )
-    )
-    hunks.append((0x146798C, _words(0x1F058021), _words(0x1E213801)))
-    return hunks
+    return [
+        (0x1174540, _words(0x1E204060, 0xBD480A61), _words(0xBD400100, 0xBD400121)),
+        (0x117454C, _words(NOP, NOP), _words(0x7E21D800, 0x7E21D821)),
+    ]
 
 
 def _bid_matches(main_bid: str) -> bool:
