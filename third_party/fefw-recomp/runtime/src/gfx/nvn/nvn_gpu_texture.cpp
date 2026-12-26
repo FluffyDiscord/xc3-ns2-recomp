@@ -2580,7 +2580,8 @@ SamplerInfo tuned_sampler(const SamplerInfo& in) {
     const bool game_aniso = (in.max_anisotropy > 1.0f);
     if (aniso > 1 && linear_mip)
         s.max_anisotropy = std::max(s.max_anisotropy, static_cast<float>(aniso));
-    if (up_bias != 0.0f && game_aniso && linear_mip) s.lod_bias += up_bias;
+    // In place of the game's own bias, not on top: XC3's materials carry -2, which is this formula at the console's 2x upscale.
+    if (up_bias != 0.0f && game_aniso && linear_mip) s.lod_bias = up_bias;
     if (bias != 0.0f && mips) s.lod_bias += bias;
     return s;
 }

@@ -6925,11 +6925,30 @@ void trace_snap_after_dispatch(const ShaderInfo& cs, const ProgLayout& pl) {
     }
 }
 
+// `src`, whose image has the size se, already holds what the game's window upscale would make of it.
+bool source_fits_output(Texture* src, Texture* dst, VkExtent3D se) {
+    const float dst_scale = tex_scale_wanted(dst);
+    const bool same_width = std::lround(static_cast<float>(dst->b.width) * dst_scale) == static_cast<long>(se.width);
+    const bool same_height = std::lround(static_cast<float>(dst->b.height) * dst_scale) == static_cast<long>(se.height);
+    const bool to_console_4k = src->b.width >= 1920 && src->b.height >= 1080 && src->b.width < dst->b.width && dst->b.width == 3840 && dst->b.height == 2160;
+    if (!(same_width && same_height) && !to_console_4k) return false;
+    const float src_sc = tex_scale(src);
+    const float out_sc = output_scale_live();
+    const uint32_t q_out_h = quality_output_height_live();
+    if (src_sc == 1.0f && out_sc == 1.0f && q_out_h == 0) return false;
+    const float dst_want_est = (q_out_h > 0) ? (static_cast<float>(q_out_h) / static_cast<float>(dst->b.height))
+                                             : (out_sc > 1.0f ? std::max(1.0f, std::min(out_sc, std::round(out_sc * 1080.0f) / static_cast<float>(dst->b.height))) : 1.0f);
+    if (src_sc == 1.0f && std::fabs(dst_want_est - 1.0f) < 0.01f) return false;
+    const uint32_t est_w = static_cast<uint32_t>(std::lround(static_cast<double>(dst->b.width) * dst_want_est));
+    return se.width == est_w || src_sc >= 1.99f;
+}
+
 // XC3 NS2 dispatches its spatial upscale compute variants (0794aaf86ae7fd58, 6139946183e76e3d, 9d2efe26d94e3ac0;
 // cp_t_cb0_20 -> cp_i_cb0_24_) to scale 1080p/1440p colour targets up to the 3840x2160 output buffer (t1/t2).
 // When attachment scaling is active, `src` is already at the target resolution (or output size). Running the translated
 // compute shader would force `dst` back to 1x 3840x2160 via `tex_rescale` and point-subsample `src` at `render_scale`
-// multiples, throwing away 4K detail and causing 4K HUD overhead at 1080p/1440p (#55, #56).
+// multiples, throwing away 4K detail and causing 4K HUD overhead at 1080p/1440p (#55, #56). The shader also sharpens: it
+// never runs while DLSS does the upscaling, nor where `src` already has the texels of `dst` (ultrawide: 1720x720 at 2x -> 3440x1440).
 bool try_bypass_upscaled_output_compute(const ShaderInfo& cs, const ProgLayout& pl, uint64_t indirect) {
     if (indirect) return false;
     Texture* src = nullptr;
@@ -6952,24 +6971,17 @@ bool try_bypass_upscaled_output_compute(const ShaderInfo& cs, const ProgLayout& 
     const bool known_hash = (cs.hash == "0794aaf86ae7fd58" || cs.hash == "6139946183e76e3d" || cs.hash == "9d2efe26d94e3ac0");
     const bool known_names = (src_b && dst_b && src_b->name == "cp_t_cb0_20" && dst_b->name == "cp_i_cb0_24_");
     if (!known_hash && !known_names) return false;
-    if (src->b.width < 1920 || src->b.height < 1080 || src->b.width >= dst->b.width || dst->b.width != 3840 || dst->b.height != 2160)
-        return false;
-    const float src_sc = tex_scale(src);
-    const float out_sc = output_scale_live();
-    const uint32_t q_out_h = quality_output_height_live();
-    if (src_sc == 1.0f && out_sc == 1.0f && q_out_h == 0) return false;
     const VkExtent3D se = tex_image_extent(src, 0);
-    const float dst_want_est = (q_out_h > 0) ? (static_cast<float>(q_out_h) / static_cast<float>(dst->b.height))
-                                             : (out_sc > 1.0f ? std::max(1.0f, std::min(out_sc, std::round(out_sc * 1080.0f) / static_cast<float>(dst->b.height))) : 1.0f);
-    if (src_sc == 1.0f && std::fabs(dst_want_est - 1.0f) < 0.01f) return false;
-    const uint32_t est_w = static_cast<uint32_t>(std::lround(static_cast<double>(dst->b.width) * dst_want_est));
-    if (se.width == 0 || se.height == 0 || (se.width != est_w && src_sc < 1.99f)) return false;
+    if (se.width == 0 || se.height == 0) return false;
+    const bool replaced_by_dlss = dlss_does_the_upscaling();
+    if (!replaced_by_dlss && !source_fits_output(src, dst, se)) return false;
     out_texture_read(src);
     end_pass(true);
     tex_ensure_current(src, *F);
     if (!tex_gpu_attachment(dst)) return false;
     const float dst_want = tex_scale_wanted(dst);
     if (tex_scale(dst) != dst_want) tex_rescale(dst, *F, dst_want, "upscaler already at output size");
+    if (dst->is_display && extras::hdr_highlights_kept()) tex_promote_float(dst, *F, "the window");
     tex_transition(src, *F, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     tex_transition(dst, *F, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     tex_mark_gpu_written(dst);
@@ -6995,7 +7007,7 @@ bool try_bypass_upscaled_output_compute(const ShaderInfo& cs, const ProgLayout& 
     counters().copies.fetch_add(1, std::memory_order_relaxed);
     TRACE("    cs %s bypassed -> direct copy %ux%u to t%u (%ux%u)", cs.hash.c_str(), se.width, se.height, dst->id, de.width, de.height);
     if (first_time_key("cs-upscale-bypass-" + cs.hash)) {
-        NXLOG_I(kTag, "cs %s: bypassed 1080p->4K upscale (t%u %ux%u -> t%u %ux%u)",
+        NXLOG_I(kTag, "cs %s: bypassed the game's window upscale (t%u %ux%u -> t%u %ux%u)",
                 cs.hash.c_str(), src->id, se.width, se.height, dst->id, de.width, de.height);
     }
     return true;

@@ -1002,6 +1002,10 @@ void dlss_set_live_impl(const char* upscaler, const char* fsr_version, float sha
             static_cast<double>(log_sharp), bump_gen ? 1 : 0);
 }
 
+bool dlss_does_the_upscaling() {
+    return g_in_use.load(std::memory_order_relaxed) == static_cast<int>(Upscaler::Dlss);
+}
+
 DlssLiveInfo dlss_live_info_impl() {
     DlssLiveInfo info;
     {

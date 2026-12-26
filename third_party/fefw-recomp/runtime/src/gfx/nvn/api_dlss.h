@@ -108,5 +108,7 @@ void dlss_replay(gpu::Frame& f, Obj* eval);
 void dlss_replay_shutdown();
 // The upscaler the last evaluation ran ("taau (built-in temporal)", "FSR 3", ...), nullptr before the first. Any thread (the F1 menu).
 const char* dlss_upscaler_in_use();
+// Whether the last evaluation ran NVIDIA DLSS. Any thread.
+bool dlss_does_the_upscaling();
 
 }  // namespace nxrt::nvn::be
