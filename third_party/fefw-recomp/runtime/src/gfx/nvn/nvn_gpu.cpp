@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// The Vulkan side of the NVN back end: the render thread, submission slots (command buffer, descriptor pools, upload memory),
+// The Vulkan side of the NVN back end: the render thread, submission slots (command buffer, descriptor pools), upload memory,
 // the timeline semaphore, deferred destruction, barriers and the public backend API (include/nxrt/nvn_backend.h).
 // Design follows smo-recomp (record on game threads, replay on one render thread) and SuperMarioWonderRecomp docs/nvn (a submit
 // is replayed under one lock and never overlaps the next); the code is new.
@@ -25,6 +25,7 @@
 #include <thread>
 #include <unordered_map>
 
+#include "../command_recorder.h"
 #include "nxrt/config.h"
 #include "nxrt/diag.h"
 #include "nxrt/frame_limiter.h"
@@ -48,8 +49,11 @@ constexpr uint32_t kSlots = 72;                  // about six frames of submissi
                                                  // the GPU for a submission of a recent frame and the CPU cannot get frames ahead. 36 wrapped on XC3 NS2's
                                                  // heavy frames (texture streaming): slot.acquire waited 22 ms for the GPU in the middle of a replay
 constexpr uint32_t kGpMax = 8192;      // GPU pass profiler: timestamps per submission
-constexpr VkDeviceSize kUploadBytes = 16ull << 20;  // per slot; larger uploads get their own staging buffer (made and freed per submission: the
+constexpr VkDeviceSize kUploadBytes = 16ull << 20;  // per chunk; larger uploads get their own staging buffer (made and freed per submission: the
                                                     // replay-time snapshots of [nvn] mirror_cpu_snapshot / snapshot_instances need 10-25 MiB a frame)
+constexpr size_t kUploadChunksKept = 8;
+constexpr VkBufferUsageFlags kUploadUsage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                            VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
 
 // Live-count gauges of this file (leak monitor, nxrt/gauge.h).
 nxrt::GaugeCounter g_gauge_deferred("nvn.deferred_destroy");     // closures waiting for their submission to finish (defer_destroy, Frame::defer)
@@ -60,13 +64,8 @@ nxrt::GaugeCounter g_gauge_barriers_img("nvn.cnt.barriers_img");   // image layo
 struct Slot {
     VkCommandPool pool = VK_NULL_HANDLE;
     VkCommandBuffer cb = VK_NULL_HANDLE;
-    std::vector<VkDescriptorPool> dpools;
-    size_t dpool_cur = 0;
-    gfx::Buffer upload;
-    VkDeviceSize upload_off = 0;
-    std::vector<gfx::Buffer> upload_overflow;  // reusable 16 MiB chunks borrowed from g->upload_pool (returned on slot reset, never freed per frame!)
-    VkDeviceSize overflow_off = 0;
-    std::vector<gfx::Buffer> extra;       // one-off staging buffers (> 16 MiB) / adopted texprep buffers of the submission
+    std::vector<VkDescriptorPool> dpools;   // the last one is being filled
+    std::vector<gfx::Buffer> extra;      // one-off staging buffers (> 16 MiB) / adopted texprep buffers of the submission
     uint64_t serial = 0;                  // last submission that used the slot
     bool timed = false;                   // frame trace: the submission wrote GPU timestamps (query pair index = slot index * 2)
     uint64_t cpu_t0 = 0;
@@ -78,6 +77,12 @@ struct Slot {
     std::vector<VkCommandBuffer> pros;
     size_t pro_next = 0;
     VkCommandBuffer pro_cur = VK_NULL_HANDLE, pro_final = VK_NULL_HANDLE;
+};
+
+struct UploadChunk {
+    gfx::Buffer buffer;
+    VkDeviceSize used = 0;
+    uint64_t serial = 0;                  // last submission that reads it
 };
 
 struct Deferred {
@@ -123,7 +128,8 @@ struct Gpu {
     int last_index = -1;
     std::chrono::steady_clock::time_point last_present{};
     Slot slots[kSlots];
-    std::vector<gfx::Buffer> upload_pool;   // render-thread pool of reusable kUploadBytes chunks (eliminates per-frame vkAllocateMemory/vkFreeMemory)
+    std::vector<VkDescriptorPool> free_dpools;   // render thread: reset, for whichever slot needs one next
+    std::deque<UploadChunk> uploads;      // render thread: oldest serial first, the last one is being filled (shared by successive submissions)
     VkQueryPool qpool = VK_NULL_HANDLE;   // frame trace: two timestamps per slot
     VkQueryPool gpool = VK_NULL_HANDLE;   // GPU pass profiler ([prof] gpu_passes): kGpMax timestamps per slot
     uint32_t next_slot = 0;
@@ -193,12 +199,24 @@ void drain_pending_destroy() {
     for (auto& fn : pend) g->deferred.push_back({s, std::move(fn)});
 }
 
+// @invariant the GPU is done with the slot's last submission
+void release_dpools(Slot& s) {
+    for (VkDescriptorPool p : s.dpools) {
+        vkResetDescriptorPool(g->dev->device(), p, 0);
+        g->free_dpools.push_back(p);
+    }
+    s.dpools.clear();
+    vk_gauge_descriptor_sets().sub(static_cast<int64_t>(s.sets_live));
+    s.sets_live = 0;
+}
+
 void retire(int64_t budget_ns = 0) {
     drain_pending_destroy();
     const bool lost = g->dev->device_lost();
     // Per the Vulkan spec, once VK_ERROR_DEVICE_LOST is observed all previously submitted commands are terminated and
     // destroying child objects of the lost device remains valid. Without draining here, defer_destroy closures (such as
     // mirror_capture CapArenas, textures, and pools) leak unboundedly after device loss (#81).
+    if (lost) gfx::recorder::drain();   // it may still record with these objects
     const uint64_t done = lost ? UINT64_MAX : read_completed();
     const auto t0 = budget_ns > 0 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     size_t ran = 0;
@@ -212,28 +230,39 @@ void retire(int64_t budget_ns = 0) {
             std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count() >= budget_ns)
             break;
     }
-    // Reclaim completed slots' upload_overflow and extra staging buffers immediately (~2 frames) instead of waiting 72 slots (~2s)
+    // Reclaim completed slots' descriptor pools and extra staging buffers immediately (~2 frames) instead of waiting 72 slots (~2s)
     // for the ring to wrap, preventing multi-GB host-visible memory accumulation during map switches.
-    constexpr size_t kUploadPoolMax = 8;
     for (Slot& s : g->slots) {
         if (!s.serial || s.serial > done) continue;
-        if (!s.upload_overflow.empty()) {
-            for (auto& b : s.upload_overflow) {
-                if (!lost && g->upload_pool.size() < kUploadPoolMax) g->upload_pool.push_back(b);
-                else g->dev->destroy_buffer(b);
-            }
-            s.upload_overflow.clear();
-            s.overflow_off = 0;
-        }
+        release_dpools(s);
         if (!s.extra.empty()) {
             for (auto& b : s.extra) g->dev->destroy_buffer(b);
             s.extra.clear();
         }
     }
-    if (lost && !g->upload_pool.empty()) {
-        for (auto& b : g->upload_pool) g->dev->destroy_buffer(b);
-        g->upload_pool.clear();
+    while (g->uploads.size() > kUploadChunksKept && g->uploads.front().serial <= done) {
+        g->dev->destroy_buffer(g->uploads.front().buffer);
+        g->uploads.pop_front();
     }
+}
+
+// The next chunk to fill, at the back of g->uploads: the oldest one when the GPU is done with it, else a new one. Null: out of memory.
+UploadChunk* start_upload_chunk() {
+    const bool reusable = !g->uploads.empty() && g->uploads.front().serial <= read_completed();
+    if (reusable) {
+        UploadChunk oldest = g->uploads.front();
+        oldest.used = 0;
+        g->uploads.pop_front();
+        g->uploads.push_back(oldest);
+        return &g->uploads.back();
+    }
+    UploadChunk fresh;
+    if (g->dev->create_buffer(kUploadBytes, kUploadUsage, gfx::MemoryUse::Upload, &fresh.buffer, "nvn upload chunk") != VK_SUCCESS) {
+        NXLOG_E(kTag, "upload chunk of %llu bytes failed", static_cast<unsigned long long>(kUploadBytes));
+        return nullptr;
+    }
+    g->uploads.push_back(fresh);
+    return &g->uploads.back();
 }
 
 thread_local bool t_render_thread = false;
@@ -313,23 +342,28 @@ bool create_slot(Slot& s) {
     ai.commandBufferCount = 1;
     if (vkAllocateCommandBuffers(d.device(), &ai, &s.cb) != VK_SUCCESS) return false;
     vk_gauge_command_buffers().add(1);
-    const VkBufferUsageFlags usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                                     VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
-    if (d.create_buffer(kUploadBytes, usage, gfx::MemoryUse::Upload, &s.upload, "nvn upload") != VK_SUCCESS) return false;
+    VkCommandBuffer prologue = VK_NULL_HANDLE;
+    if (vkAllocateCommandBuffers(d.device(), &ai, &prologue) != VK_SUCCESS) return false;
+    s.pros.push_back(prologue);
     return true;
 }
 
-VkDescriptorPool new_dpool() {
+VkDescriptorPool take_dpool() {
+    if (!g->free_dpools.empty()) {
+        const VkDescriptorPool kept = g->free_dpools.back();
+        g->free_dpools.pop_back();
+        return kept;
+    }
     const VkDescriptorPoolSize sizes[] = {
-        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u << 16},
-        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u << 13},
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u << 16},
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u << 12},
-        {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 1u << 10},
-        {VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 1u << 10},
+        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u << 12},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u << 9},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u << 12},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u << 8},
+        {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 1u << 6},
+        {VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 1u << 6},
     };
     VkDescriptorPoolCreateInfo ci = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    ci.maxSets = 1u << 14;
+    ci.maxSets = 1u << 10;
     ci.poolSizeCount = sizeof(sizes) / sizeof(sizes[0]);
     ci.pPoolSizes = sizes;
     VkDescriptorPool p = VK_NULL_HANDLE;
@@ -357,37 +391,24 @@ void after_flush(uint64_t serial) {
     if (g->flush_want_serial.load() > serial) g->flush_wanted.store(true);
 }
 
-void flush_batch() {
-    if (g->batch.empty()) return;
-    std::vector<VkCommandBufferSubmitInfo> cbi;
-    cbi.reserve(g->batch.size() * 2);
-    for (size_t i = 0; i < g->batch.size(); i++) {
-        if (g->batch[i]->pro_final) { cbi.push_back({VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO}); cbi.back().commandBuffer = g->batch[i]->pro_final; }
-        cbi.push_back({VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO});
-        cbi.back().commandBuffer = g->batch[i]->cb;
-    }
-    const uint64_t serial = g->batch.back()->serial;
-    VkSemaphoreSubmitInfo sig = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
-    sig.semaphore = g->timeline;
-    sig.value = serial;
-    sig.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-    VkSemaphoreSubmitInfo wait_p = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
-    bool need_wait_p = false;
-    if (g->present_timeline && g->batch_wait_present > g->present_completed && g->batch_wait_present > read_present_completed()) {
-        wait_p.semaphore = g->present_timeline;
-        wait_p.value = g->batch_wait_present;
-        wait_p.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-        need_wait_p = true;
-    }
+struct Submission {
+    const VkCommandBufferSubmitInfo* commands;
+    uint32_t command_count;
+    uint32_t wait_count;
+    VkSemaphoreSubmitInfo wait;
+    VkSemaphoreSubmitInfo signal;
+};
+
+void hand_to_queue(const Submission& submission) {
     VkSubmitInfo2 si = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
-    si.commandBufferInfoCount = static_cast<uint32_t>(cbi.size());
-    si.pCommandBufferInfos = cbi.data();
-    si.waitSemaphoreInfoCount = need_wait_p ? 1u : 0u;
-    si.pWaitSemaphoreInfos = need_wait_p ? &wait_p : nullptr;
+    si.commandBufferInfoCount = submission.command_count;
+    si.pCommandBufferInfos = submission.commands;
+    si.waitSemaphoreInfoCount = submission.wait_count;
+    si.pWaitSemaphoreInfos = &submission.wait;
     si.signalSemaphoreInfoCount = 1;
-    si.pSignalSemaphoreInfos = &sig;
+    si.pSignalSemaphoreInfos = &submission.signal;
     VkResult r = g->dev->device_lost() ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
-    if (!g->dev->device_lost()) {
+    if (r == VK_SUCCESS) {
         nxrt::HitchTimer ht(nxrt::kHpRenderSubmit);
         const uint64_t tl = nxrt::hitch_ticks();
         std::lock_guard<std::mutex> lk(g->dev->queue_mutex());
@@ -409,6 +430,24 @@ void flush_batch() {
                           "this is not a hang. Further submit failures are not logged.");
         }
     }
+}
+
+void flush_batch() {
+    if (g->batch.empty()) return;
+    std::vector<VkCommandBufferSubmitInfo> cbi;
+    cbi.reserve(g->batch.size() * 2);
+    for (size_t i = 0; i < g->batch.size(); i++) {
+        if (g->batch[i]->pro_final) { cbi.push_back({VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO}); cbi.back().commandBuffer = g->batch[i]->pro_final; }
+        cbi.push_back({VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO});
+        cbi.back().commandBuffer = g->batch[i]->cb;
+    }
+    const uint64_t serial = g->batch.back()->serial;
+    const bool waits_for_present = g->present_timeline && g->batch_wait_present > g->present_completed && g->batch_wait_present > read_present_completed();
+    Submission submission = {gfx::recorder::keep(cbi.data(), cbi.size()), static_cast<uint32_t>(cbi.size()), waits_for_present ? 1u : 0u};
+    submission.wait = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, g->present_timeline, g->batch_wait_present, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0};
+    submission.signal = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, g->timeline, serial, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0};
+    gfx::recorder::post([submission] { hand_to_queue(submission); });
+    gfx::recorder::flush();
     g->flushed = serial;
     g->flushed_pub.store(serial);
     after_flush(serial);
@@ -513,18 +552,7 @@ Slot& acquire_slot() {
     vkResetCommandPool(g->dev->device(), s.pool, 0);
     s.pro_next = 0;
     s.pro_cur = s.pro_final = VK_NULL_HANDLE;
-    for (VkDescriptorPool p : s.dpools) vkResetDescriptorPool(g->dev->device(), p, 0);
-    vk_gauge_descriptor_sets().sub(static_cast<int64_t>(s.sets_live));   // the reset freed them
-    s.sets_live = 0;
-    s.dpool_cur = 0;
-    s.upload_off = 0;
-    s.overflow_off = 0;
-    constexpr size_t kUploadPoolMax = 8;
-    for (auto& b : s.upload_overflow) {
-        if (g->upload_pool.size() < kUploadPoolMax) g->upload_pool.push_back(b);
-        else g->dev->destroy_buffer(b);
-    }
-    s.upload_overflow.clear();
+    release_dpools(s);
     for (auto& b : s.extra) g->dev->destroy_buffer(b);
     s.extra.clear();
     s.serial = 0;   // cleared while recording so retire() never touches the active slot
@@ -543,13 +571,12 @@ VkCommandBuffer Frame::prologue() {
         ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
         ai.commandBufferCount = 1;
         VkCommandBuffer c = VK_NULL_HANDLE;
+        gfx::recorder::drain();     // it records from the same pool
         if (vkAllocateCommandBuffers(g->dev->device(), &ai, &c) != VK_SUCCESS) return VK_NULL_HANDLE;
         s.pros.push_back(c);
     }
     VkCommandBuffer c = s.pros[s.pro_next++];
-    VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    if (vkBeginCommandBuffer(c, &bi) != VK_SUCCESS) return VK_NULL_HANDLE;
+    gfx::recorder::begin(c);
     s.pro_cur = c;
     return c;
 }
@@ -558,57 +585,23 @@ std::atomic<uint64_t> g_staging_overflows{0};
 uint64_t staging_overflow_count() { return g_staging_overflows.load(std::memory_order_relaxed); }
 
 UploadAlloc Frame::upload(VkDeviceSize size, VkDeviceSize align) {
-    Slot& s = *static_cast<Slot*>(slot);
+    if (size > kUploadBytes) return staging(size);
     if (align == 0) align = 16;
-    VkDeviceSize off = (s.upload_off + align - 1) & ~(align - 1);
-    if (off + size <= kUploadBytes) {
-        s.upload_off = off + size;
-        UploadAlloc a;
-        a.buffer = s.upload.buffer;
-        a.offset = off;
-        a.ptr = static_cast<uint8_t*>(s.upload.mapped) + off;
-        a.size = size;
-        return a;
+    UploadChunk* chunk = g->uploads.empty() ? nullptr : &g->uploads.back();
+    VkDeviceSize offset = chunk ? (chunk->used + align - 1) & ~(align - 1) : 0;
+    if (!chunk || offset + size > kUploadBytes) {
+        chunk = start_upload_chunk();
+        if (!chunk) return {};
+        offset = 0;
     }
-    // Pooled 16 MiB overflow chunk arena: avoids calling vkCreateBuffer/vkAllocateMemory per allocation when >16 MiB/submission!
-    if (size <= kUploadBytes) {
-        if (!s.upload_overflow.empty()) {
-            gfx::Buffer& cur = s.upload_overflow.back();
-            const VkDeviceSize o2 = (s.overflow_off + align - 1) & ~(align - 1);
-            if (o2 + size <= cur.size) {
-                s.overflow_off = o2 + size;
-                UploadAlloc a;
-                a.buffer = cur.buffer;
-                a.offset = o2;
-                a.ptr = static_cast<uint8_t*>(cur.mapped) + o2;
-                a.size = size;
-                return a;
-            }
-        }
-        gfx::Buffer chunk;
-        if (g->upload_pool.empty()) retire();   // reclaim any just-finished slots before allocating a new 16 MiB chunk
-        if (!g->upload_pool.empty()) {
-            chunk = g->upload_pool.back();
-            g->upload_pool.pop_back();
-        } else {
-            g_staging_overflows.fetch_add(1, std::memory_order_relaxed);
-            const VkBufferUsageFlags usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                                             VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
-            if (g->dev->create_buffer(kUploadBytes, usage, gfx::MemoryUse::Upload, &chunk, "nvn upload chunk") != VK_SUCCESS) {
-                NXLOG_E(kTag, "upload chunk of %llu bytes failed", static_cast<unsigned long long>(kUploadBytes));
-                return {};
-            }
-        }
-        s.upload_overflow.push_back(chunk);
-        s.overflow_off = size;
-        UploadAlloc a;
-        a.buffer = chunk.buffer;
-        a.offset = 0;
-        a.ptr = static_cast<uint8_t*>(chunk.mapped);
-        a.size = size;
-        return a;
-    }
-    return staging(size + align);
+    chunk->used = offset + size;
+    chunk->serial = std::max(serial, g->submitted + 1);   // a submission that signals nothing carries an old serial
+    UploadAlloc a;
+    a.buffer = chunk->buffer.buffer;
+    a.offset = offset;
+    a.ptr = static_cast<uint8_t*>(chunk->buffer.mapped) + offset;
+    a.size = size;
+    return a;
 }
 
 UploadAlloc Frame::staging(VkDeviceSize size) {
@@ -616,9 +609,7 @@ UploadAlloc Frame::staging(VkDeviceSize size) {
     g_staging_overflows.fetch_add(1, std::memory_order_relaxed);
     Slot& s = *static_cast<Slot*>(slot);
     gfx::Buffer b;
-    const VkBufferUsageFlags usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                                     VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
-    if (g->dev->create_buffer(std::max<VkDeviceSize>(size, 256), usage, gfx::MemoryUse::Upload, &b, "nvn staging") != VK_SUCCESS) {
+    if (g->dev->create_buffer(std::max<VkDeviceSize>(size, 256), kUploadUsage, gfx::MemoryUse::Upload, &b, "nvn staging") != VK_SUCCESS) {
         NXLOG_E(kTag, "staging buffer of %llu bytes failed", static_cast<unsigned long long>(size));
         return {};
     }
@@ -651,13 +642,14 @@ VkDescriptorSet Frame::alloc_set(VkDescriptorSetLayout layout) {
     if (g->dev->device_lost()) return VK_NULL_HANDLE;
     Slot& s = *static_cast<Slot*>(slot);
     for (int attempt = 0; attempt < 2; ++attempt) {
-        if (s.dpool_cur >= s.dpools.size()) {
-            VkDescriptorPool p = new_dpool();
+        const bool needs_pool = s.dpools.empty() || attempt > 0;
+        if (needs_pool) {
+            VkDescriptorPool p = take_dpool();
             if (!p) return VK_NULL_HANDLE;
             s.dpools.push_back(p);
         }
         VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-        ai.descriptorPool = s.dpools[s.dpool_cur];
+        ai.descriptorPool = s.dpools.back();
         ai.descriptorSetCount = 1;
         ai.pSetLayouts = &layout;
         VkDescriptorSet set = VK_NULL_HANDLE;
@@ -675,7 +667,6 @@ VkDescriptorSet Frame::alloc_set(VkDescriptorSetLayout layout) {
         // Only grow a fresh descriptor pool when the current one is actually full/fragmented; other errors (e.g.
         // VK_ERROR_OUT_OF_DEVICE_MEMORY) must not spin creating hundreds of multi-megabyte pools (#41).
         if (r != VK_ERROR_OUT_OF_POOL_MEMORY && r != VK_ERROR_FRAGMENTED_POOL) return VK_NULL_HANDLE;
-        ++s.dpool_cur;   // exhausted or fragmented: move on to the next pool (created on demand)
     }
     return VK_NULL_HANDLE;
 }
@@ -711,6 +702,7 @@ void defer_destroy(std::function<void()> fn) {
 void flush_deferred_destroys() {
     if (!g || !on_render_thread()) return;
     flush_batch();
+    gfx::recorder::drain();
     if (!g->dev->device_lost()) g->dev->wait_idle();
     read_completed();
     for (int pass = 0; pass < 3; ++pass) {
@@ -915,7 +907,8 @@ VkCommandBuffer end_prologue(Slot& s) {
     VkCommandBuffer c = s.pro_cur;
     if (!c) return VK_NULL_HANDLE;
     s.pro_cur = VK_NULL_HANDLE;
-    return vkEndCommandBuffer(c) == VK_SUCCESS ? c : VK_NULL_HANDLE;
+    gfx::recorder::end(c);
+    return c;
 }
 
 uint64_t submit_on_render_thread(const std::function<void(Frame&)>& record, uint64_t serial = 0) {
@@ -951,9 +944,7 @@ uint64_t submit_on_render_thread(const std::function<void(Frame&)>& record, uint
     f.cb = s.cb;
     f.serial = serial;
     f.slot = &s;
-    VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vkBeginCommandBuffer(s.cb, &bi);
+    gfx::recorder::begin(s.cb);
     const uint32_t qi = static_cast<uint32_t>(&s - g->slots) * 2;
     if (g->gpool) {
         vkCmdResetQueryPool(s.cb, g->gpool, static_cast<uint32_t>(&s - g->slots) * kGpMax, kGpMax);
@@ -976,10 +967,12 @@ uint64_t submit_on_render_thread(const std::function<void(Frame&)>& record, uint
         NXLOG_E(kTag, "submission %llu: recording threw (%s): its commands are dropped, an empty submission signals it",
                 static_cast<unsigned long long>(serial), e.what());
         replay_abort_submit();
+        gfx::recorder::drain();
+        gfx::recorder::forget_open();
         vkResetCommandPool(g->dev->device(), s.pool, 0);
         s.pro_next = 0;
         s.pro_cur = s.pro_final = VK_NULL_HANDLE;
-        vkBeginCommandBuffer(s.cb, &bi);
+        gfx::recorder::begin(s.cb);
         s.timed = false;
         s.gp_n = 0;
         s.gp_labels.clear();
@@ -987,7 +980,7 @@ uint64_t submit_on_render_thread(const std::function<void(Frame&)>& record, uint
     }
     if (g->gpool && !aborted) gpass_stamp(f, "tail", 0);
     if (g->qpool && !aborted) vkCmdWriteTimestamp(s.cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g->qpool, qi + 1);
-    vkEndCommandBuffer(s.cb);
+    gfx::recorder::end(s.cb);
     s.pro_final = end_prologue(s);
     if (!unsignalled) {
         s.serial = serial;
@@ -999,7 +992,7 @@ uint64_t submit_on_render_thread(const std::function<void(Frame&)>& record, uint
         g->ctr.submit_replay_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()));
         return serial;
     }
-    flush_batch();      // debug path: submitted on its own, after everything recorded before it, signalling nothing
+    submit_recorded();  // debug path: submitted on its own, after everything recorded before it, signalling nothing
     VkCommandBufferSubmitInfo cbi[2] = {{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO}, {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO}};
     uint32_t ncb = 0;
     if (s.pro_final) cbi[ncb++].commandBuffer = s.pro_final;
@@ -1036,8 +1029,9 @@ bool split_flush(Frame& f) {
     flush_batch();                          // anything queued before this goes first (one queue: submission order is the order here)
     if (g->dev->device_lost()) return false;
     VkCommandBuffer old = f.cb;
-    if (vkEndCommandBuffer(old) != VK_SUCCESS) return false;
+    gfx::recorder::end(old);
     const VkCommandBuffer pro = end_prologue(*s);   // [nvn] tex_prologue: the uploads recorded for this part go right before it
+    gfx::recorder::drain();
     VkCommandBufferSubmitInfo cbis[2] = {{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO}, {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO}};
     uint32_t ncb = 0;
     if (pro) cbis[ncb++].commandBuffer = pro;
@@ -1073,9 +1067,7 @@ bool split_flush(Frame& f) {
     ai.commandBufferCount = 1;
     VkCommandBuffer cb = VK_NULL_HANDLE;
     if (vkAllocateCommandBuffers(g->dev->device(), &ai, &cb) != VK_SUCCESS) return false;
-    VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    if (vkBeginCommandBuffer(cb, &bi) != VK_SUCCESS) return false;
+    gfx::recorder::begin(cb);
     VkMemoryBarrier2 mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
     mb.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
     mb.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
@@ -1093,6 +1085,7 @@ bool split_flush(Frame& f) {
 
 void submit_recorded() {
     if (g) flush_batch();
+    gfx::recorder::drain();
 }
 
 bool take_batch_for_present(std::vector<VkCommandBuffer>* cmds, gfx::Renderer::SubmitPrefix* p, VkImage present_img) {
@@ -1104,6 +1097,7 @@ bool take_batch_for_present(std::vector<VkCommandBuffer>* cmds, gfx::Renderer::S
         submit_recorded();
         if (g) { p->wait = g->timeline; p->wait_value = g->flushed; }
     } else {
+        gfx::recorder::drain();
         cmds->clear();
         for (Slot* s : g->batch) {
             if (s->pro_final) cmds->push_back(s->pro_final);
@@ -1607,6 +1601,7 @@ bool bring_up(gfx::Device& dev, gfx::Renderer* rend, FrameLimiter* limiter, bool
     static const bool report_registered = (diag_add_report(gpu_report), true);   // the freeze dump shows the GPU state
     (void)report_registered;
     register_counter_gauges();
+    gfx::recorder::start();
     gp->th = std::thread(render_loop);
     // wait for the thread id to be published
     for (int i = 0; i < 1000 && gp->tid == std::thread::id(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -1681,27 +1676,22 @@ void tear_down() {
     }
     gp->qcv.notify_all();
     if (gp->th.joinable()) gp->th.join();
+    gfx::recorder::stop();
     gfx::Device& d = *gp->dev;
     vkDeviceWaitIdle(d.device());
     for (Slot& s : gp->slots) {
-        for (auto& b : s.upload_overflow) d.destroy_buffer(b);
-        s.upload_overflow.clear();
         for (auto& b : s.extra) d.destroy_buffer(b);
-        vk_gauge_descriptor_sets().sub(static_cast<int64_t>(s.sets_live));
-        s.sets_live = 0;
-        for (VkDescriptorPool p : s.dpools) {
-            vkDestroyDescriptorPool(d.device(), p, nullptr);
-            vk_gauge_descriptor_pools().sub(1);
-        }
-        d.destroy_buffer(s.upload);
+        release_dpools(s);
         if (s.pool) {
             vkDestroyCommandPool(d.device(), s.pool, nullptr);
             vk_gauge_command_pools().sub(1);
             if (s.cb) vk_gauge_command_buffers().sub(1);
         }
     }
-    for (auto& b : gp->upload_pool) d.destroy_buffer(b);
-    gp->upload_pool.clear();
+    for (VkDescriptorPool p : gp->free_dpools) vkDestroyDescriptorPool(d.device(), p, nullptr);
+    vk_gauge_descriptor_pools().sub(static_cast<int64_t>(gp->free_dpools.size()));
+    for (auto& chunk : gp->uploads) d.destroy_buffer(chunk.buffer);
+    gp->uploads.clear();
     if (gp->qpool) { vkDestroyQueryPool(d.device(), gp->qpool, nullptr); vk_gauge_query_pools().sub(1); }
     if (gp->gpool) { vkDestroyQueryPool(d.device(), gp->gpool, nullptr); vk_gauge_query_pools().sub(1); }
     if (gp->timeline) { vkDestroySemaphore(d.device(), gp->timeline, nullptr); vk_gauge_semaphores().sub(1); }
@@ -1742,9 +1732,6 @@ bool prepare_shaders(const ShaderPrepareOptions& o, ShaderPrepareResult* r) {
     return be::gpu::gpl_prepare(o, &out);
 }
 bool backend_installed() { return be::gpu::active(); }
-void backend_flush_caches() {
-    if (be::gpu::active()) be::gpu::flush_caches();
-}
 
 void backend_trace_next_frame() {
     if (be::gpu::active()) be::gpu::replay_request_trace();

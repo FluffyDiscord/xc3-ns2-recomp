@@ -16,6 +16,7 @@ pwsh -File tools/lifter/apply-patches.ps1 -Check   # report only; exit 1 if some
 | `0003-a64-pointer-authentication-dp1src.patch` | the tier-1 decoder of the data-processing 1-source group ignored opcode2, so pointer authentication (`pacib x30, sp`, `autib`, `xpaci` ...) was lowered as REV16/CLZ and similar. The sdk `setjmp` then hit a guest trap. Opcode2 = 1 now keeps the register as it is (pointers stay plain pointers). |
 | `0004-code-entries-for-pointer-only-functions.patch` | new profile field `code_entries` (module-relative addresses): functions that are only reached through a code pointer and that no FDE, symbol or `bl` shows, each running to the next function start. The sdk image decoder's SIMD kernels need it. |
 | `0005-adr-x30-branch-call.patch` | `adr x30, #8` followed by `b helper` (what hand-written code caves in exefs patches use to call a helper) lifts as a call that returns, not as a tail call: the Unburger re-translation mod booted into a crash without it. The same change is in `third_party/fefw-recomp/recomp` (PR #18), which the package does not use. |
+| `0006-vector-floating-point.patch` | the headers the lifted code includes: single-precision vector operations run on all lanes at once, the rules for NaN results are out of line, and the reciprocal square root estimate uses a square root instead of a search. Every result keeps its bits. |
 
 ## What is NOT a patch
 

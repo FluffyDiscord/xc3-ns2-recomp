@@ -61,13 +61,12 @@ const SECTIONS = [
   {
     title: 'settings.sec.frameRate', icon: 'gauge', file: 'game',
     fields: [
-      // [xc3] fps: 0/30 keeps the 30 Hz cadence/cap; 60 is 60 is the game's native rate (recommended); 90/120 scale via dual-clock (experimental, cutscenes stay 60).
+      // [xc3] fps: 0 or 30 holds 30 fps; the game itself never runs faster than 60.
       { id: 'fps', type: 'select', label: 'settings.fps.label', sec: 'xc3', key: 'fps', def: '60',
-        options: [['0', 'settings.fps.native'], ['60', 'settings.fps.fps60'], ['90', 'settings.fps.fps90'], ['120', 'settings.fps.fps120']],
+        options: [['0', 'settings.fps.native'], ['60', 'settings.fps.fps60']],
         normalize: (v) => {
           const s = String(v).trim();
           if (s === '0' || s === '30') return '0';
-          if (s === '90' || s === '120') return s;
           return '60';
         },
         hint: 'settings.fps.hint' },

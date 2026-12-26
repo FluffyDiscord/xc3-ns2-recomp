@@ -83,7 +83,7 @@ bool hdr_tonemap_patched(const std::string& hash) {
 
 bool hdr_highlights_kept() { return g_kept.load(std::memory_order_relaxed) && hdr_scene_active(); }
 
-bool hdr_is_tonemap(const std::vector<uint32_t>& words, const std::string& hash) {
+bool hdr_is_tonemap(const std::string& hash, const std::function<std::vector<uint32_t>()>& read_words) {
     static std::mutex mu;
     static std::map<std::string, bool> cache;
     {
@@ -91,6 +91,7 @@ bool hdr_is_tonemap(const std::vector<uint32_t>& words, const std::string& hash)
         auto it = cache.find(hash);
         if (it != cache.end()) return it->second;
     }
+    const std::vector<uint32_t> words = read_words();
     std::vector<uint32_t> scratch;
     // the curve tone map (MPR), the LUT composite (Pokopia), or XC3's 3D-LUT scene tone map; the patch result is only used as a match test here
     bool ok = words.size() <= 16384 && spirv_hdr_tonemap(words, scratch);

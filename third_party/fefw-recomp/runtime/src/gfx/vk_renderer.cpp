@@ -853,7 +853,7 @@ void Renderer::end_frame(SubmitPrefix* prefix) {
         vkCmdWriteTimestamp2(slot.cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, slot.queries, 1);
         slot.ts_pending = true;
     }
-    s.dev->cmd_checkpoint(slot.cmd, "present_end");
+    s.dev->cmd_checkpoint(slot.cmd, {"present_end"});
     vkEndCommandBuffer(slot.cmd);
 
     VkSemaphoreSubmitInfo waits[3] = {};

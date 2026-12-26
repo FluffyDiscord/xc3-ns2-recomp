@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Pipeline layouts, shader modules and pipelines (see nvn_pipeline.h). Pipeline creation is synchronous on the render thread; a
-// VkPipelineCache persists between runs ([nvn] pipeline_cache, default "pipeline_cache.bin").
+// Pipeline layouts, shader modules and pipelines (see nvn_pipeline.h). What the driver compiled persists between runs in one file, an entry
+// per pipeline (nvn_pipeline_store.h).
 #include "nvn_pipeline.h"
 
 #include <algorithm>
@@ -12,10 +12,12 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -26,6 +28,7 @@
 #include "nvn_enums.h"
 #include "nvn_format.h"
 #include "nvn_gpu_internal.h"
+#include "nvn_pipeline_store.h"
 #include "nvn_spirv_patch.h"
 #include "nvn_subgroup.h"
 #include "vk_gauges.h"
@@ -57,14 +60,14 @@ std::unordered_map<VkShaderModule, SubgroupShader> g_module_subgroups;
 std::unordered_map<VkShaderModule, uint64_t> g_module_ids;   // every module create_module made: the hash of its words (module_content_id)
 std::atomic<uint64_t> g_built_at_draw{0};                    // whole pipelines built by the render thread at a draw
 std::atomic<uint64_t> g_built_at_draw_us{0};                 // ... their time (microseconds)
-std::atomic<uint64_t> g_compute_built{0}, g_compute_built_us{0};   // compute pipelines built by the render thread at a dispatch (no async path)
+std::atomic<uint64_t> g_compute_built{0}, g_compute_built_us{0};   // compute pipelines the render thread built or waited for at a dispatch
 // [nvn] pipe_skip: whole pipelines (keys the parts cannot serve: tessellation, a program without a fragment shader) built on the background
 // threads while their draws are skipped. Render thread.
 std::unordered_map<uint64_t, std::vector<std::pair<GraphicsKey, std::shared_ptr<PipeUpgrade>>>> g_whole_pending;
 std::atomic<uint64_t> g_whole_deferred{0}, g_whole_queued{0}, g_whole_blocked{0};
-std::atomic<bool> g_cache_dirty{false};
-std::atomic<uint32_t> g_new_since_save{0};      // pipelines and parts created since the cache file was last written
-std::atomic<bool> g_cache_big{false};         // the file loaded at start was large (a shader preparation made it): rewritten rarely, see pipeline_cache_dirty
+PipelineStore g_store;
+std::mutex g_store_mu;                               // opening and closing it
+std::atomic<bool> g_store_opened{false};
 // Producer modules with extra outputs (nvn_spirv_patch.h): (shader, slots as location * 4 + scalar type).
 std::map<std::pair<const ShaderInfo*, std::vector<uint32_t>>, VkShaderModule> g_variants;
 std::unordered_map<const ShaderInfo*, VkShaderModule> g_dual_src;
@@ -90,12 +93,15 @@ GfxFastSlot g_gfx_fast[kGfxFastSlots];
 uint64_t g_gfx_fast_gen = 1;
 uint32_t g_gfx_fast_hits = 0;
 std::atomic<uint64_t> g_layout_gen{1};
-std::map<std::pair<const ShaderInfo*, VkPipelineLayout>, VkPipeline> g_compute;
-VkPipelineCache g_cache = VK_NULL_HANDLE;
-bool g_cache_tried = false;
-std::string g_cache_path;
-VkPipelineCache g_gpl_cache = VK_NULL_HANDLE;
-bool g_gpl_cache_tried = false;
+struct ComputeEntry {
+    std::once_flag once;                         // built by whoever needs it first: a background thread or the dispatch
+    std::atomic<bool> ready{false};
+    VkPipeline pipe = VK_NULL_HANDLE;
+    void* builder = nullptr;                     // g_compute_mu: the background thread that builds it now
+    bool dispatch_waits = false;                 // g_compute_mu
+};
+std::mutex g_compute_mu;
+std::map<std::pair<const ShaderInfo*, VkPipelineLayout>, std::shared_ptr<ComputeEntry>> g_compute;
 nxrt::GaugeCounter g_pipeline_count{"nvn.pipelines"};   // live VkPipelines (graphics and compute, linked ones included); render thread
 std::unordered_map<const ShaderInfo*, std::pair<gfx::Buffer, VkDeviceSize>> g_const_bufs;
 gfx::Buffer g_driver_const;
@@ -119,13 +125,6 @@ VkShaderStageFlagBits stage_bit(ShaderStage s) {
     }
 }
 
-std::mutex g_cache_mu;
-std::atomic<bool> g_cache_ready{false};
-std::atomic<bool> g_gpl_cache_ready{false};
-std::atomic<bool> g_cache_save_on{true};
-std::shared_mutex g_cache_rw_mu;   // shared by pipeline compiles, exclusive for vkGetPipelineCacheData & shutdown
-std::mutex g_save_mu;              // serialises writing pipeline_cache.bin.tmp -> pipeline_cache.bin
-
 std::string trim_lower(std::string s) {
     auto not_ws = [](unsigned char c) { return !std::isspace(c); };
     s.erase(s.begin(), std::find_if(s.begin(), s.end(), not_ws));
@@ -137,101 +136,36 @@ std::string trim_lower(std::string s) {
 bool is_explicit_save_on(const std::string& m) { return m == "1" || m == "true" || m == "on" || m == "yes"; }
 bool is_explicit_save_off(const std::string& m) { return m == "0" || m == "false" || m == "off" || m == "no"; }
 
-void ensure_cache() {
-    if (g_cache_ready.load(std::memory_order_acquire)) return;
-    std::lock_guard<std::mutex> lk(g_cache_mu);       // the prewarm workers and the render thread may get here together
-    if (g_cache_tried) return;
-    g_cache_tried = true;
-    g_cache_path = config_get_str("nvn", "pipeline_cache", "pipeline_cache.bin");
+void open_store() {
     const std::string raw_save = config_get_str("nvn", "pipeline_cache_save", "auto");
     const std::string norm_save = trim_lower(raw_save);
     if (!norm_save.empty() && norm_save != "auto" && !is_explicit_save_on(norm_save) && !is_explicit_save_off(norm_save))
         NXLOG_W(kTag, "[nvn] pipeline_cache_save = %s is not known: using auto", raw_save.c_str());
     const uint32_t vendor_id = device().gpu().vendor_id;
     const bool save_on = should_save_pipeline_cache(norm_save, vendor_id);
-    g_cache_save_on.store(save_on, std::memory_order_relaxed);
-    if (!g_cache_path.empty() && !save_on) {
-        if (!is_explicit_save_off(norm_save) && vendor_id == 0x8086u)
-            NXLOG_I(kTag, "pipeline cache disk save off by default on Intel GPU (vendor 0x8086, #49 workaround; set [nvn] pipeline_cache_save = true to override)");
-        else
-            NXLOG_I(kTag, "pipeline cache disk save off ([nvn] pipeline_cache_save = %s)", raw_save.c_str());
-    }
-    std::vector<char> data;
-    if (!g_cache_path.empty()) {
-        if (FILE* f = std::fopen(g_cache_path.c_str(), "rb")) {          // one read: the file can be hundreds of MB after a shader preparation
-            std::fseek(f, 0, SEEK_END);
-            const long len = std::ftell(f);
-            std::fseek(f, 0, SEEK_SET);
-            if (len > 0) {
-                data.resize(static_cast<size_t>(len));
-                if (std::fread(data.data(), 1, data.size(), f) != data.size()) data.clear();
-            }
-            std::fclose(f);
-        }
-    }
-    g_cache_big.store(data.size() >= (64u << 20), std::memory_order_relaxed);
-    VkPipelineCacheCreateInfo ci = {VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
-    ci.initialDataSize = data.size();
-    ci.pInitialData = data.empty() ? nullptr : data.data();
-    if (vkCreatePipelineCache(vkdev(), &ci, nullptr, &g_cache) != VK_SUCCESS) {
-        ci.initialDataSize = 0;
-        ci.pInitialData = nullptr;
-        vkCreatePipelineCache(vkdev(), &ci, nullptr, &g_cache);
-    } else if (!data.empty()) {
-        NXLOG_I(kTag, "pipeline cache loaded: %zu bytes from %s", data.size(), g_cache_path.c_str());
-    }
-    g_cache_ready.store(true, std::memory_order_release);
+    const VkPhysicalDeviceProperties& gpu = device().properties();
+    PipelineStore::Maker maker = {gpu.vendorID, gpu.deviceID, gpu.driverVersion};
+    std::memcpy(&maker[3], gpu.pipelineCacheUUID, VK_UUID_SIZE);
+    g_store.open(config_get_str("nvn", "pipeline_cache", "pipeline_cache.bin"), maker, save_on);
+    if (save_on) return;
+    if (!is_explicit_save_off(norm_save) && vendor_id == 0x8086u)
+        NXLOG_I(kTag, "pipeline cache disk save off by default on Intel GPU (vendor 0x8086, #49 workaround; set [nvn] pipeline_cache_save = true to override)");
+    else
+        NXLOG_I(kTag, "pipeline cache disk save off ([nvn] pipeline_cache_save = %s)", raw_save.c_str());
 }
 
-// Separate in-memory cache for runtime GPL shader parts and linked pipelines: keeps library blobs out of the persisted
-// pipeline cache (and out of vkGetPipelineCacheData on drivers where serialising GPL parts crashes, issue #49).
-void ensure_gpl_cache() {
-    if (g_gpl_cache_ready.load(std::memory_order_acquire)) return;
-    ensure_cache();
-    std::lock_guard<std::mutex> lk(g_cache_mu);
-    if (g_gpl_cache_tried) return;
-    g_gpl_cache_tried = true;
-    VkPipelineCacheCreateInfo ci = {VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
-    vkCreatePipelineCache(vkdev(), &ci, nullptr, &g_gpl_cache);
-    if (g_gpl_cache != VK_NULL_HANDLE && g_cache != VK_NULL_HANDLE) {
-        std::shared_lock<std::shared_mutex> cache_lk(g_cache_rw_mu);
-        vkMergePipelineCaches(vkdev(), g_gpl_cache, 1, &g_cache);
-    }
-    g_gpl_cache_ready.store(true, std::memory_order_release);
+PipelineStore& store() {
+    if (g_store_opened.load(std::memory_order_acquire)) return g_store;
+    std::lock_guard<std::mutex> lk(g_store_mu);
+    if (!g_store_opened.load(std::memory_order_relaxed)) open_store();
+    g_store_opened.store(true, std::memory_order_release);
+    return g_store;
 }
 
-void save_cache() {
-    if (!g_cache_save_on.load(std::memory_order_relaxed) || g_cache_path.empty()) return;
-    NXFT("pipe.cache.save");
-    std::vector<char> data;
-    size_t n = 0;
-    std::string path;
-    {
-        std::unique_lock<std::shared_mutex> lk(g_cache_rw_mu);
-        if (!g_cache || g_cache_path.empty() || !g_cache_save_on.load(std::memory_order_relaxed)) return;
-        g_cache_dirty.store(false);
-        g_new_since_save.store(0);
-        if (vkGetPipelineCacheData(vkdev(), g_cache, &n, nullptr) != VK_SUCCESS || !n) return;
-        data.resize(n);
-        if (vkGetPipelineCacheData(vkdev(), g_cache, &n, data.data()) != VK_SUCCESS || !n) return;
-        path = g_cache_path;
-    }
-    std::lock_guard<std::mutex> save_lk(g_save_mu);
-    // written to a temporary file and renamed, so a process that ends in the middle of it leaves the old cache intact
-        const std::string tmp = path + ".tmp";
-    {
-        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-        if (!f) return;
-        f.write(data.data(), static_cast<std::streamsize>(n));
-        if (!f) return;
-    }
-    if (n >= (64u << 20)) g_cache_big.store(true, std::memory_order_relaxed);
-    std::error_code ec;
-    std::filesystem::rename(tmp, path, ec);
-    if (ec) {
-        std::filesystem::remove(path, ec);
-        std::filesystem::rename(tmp, path, ec);
-    }
+void close_store() {
+    std::lock_guard<std::mutex> lk(g_store_mu);
+    g_store.close();
+    g_store_opened.store(false, std::memory_order_release);
 }
 
 }  // namespace
@@ -243,18 +177,16 @@ bool should_save_pipeline_cache(const std::string& mode, uint32_t vendor_id) {
     return vendor_id != 0x8086u;
 }
 
-// A cache of hundreds of MB (the shader preparation's) is rewritten only after thousands of new pipelines: the new ones are few next to it and
-// the write takes seconds. The ordinary small cache is marked dirty when anything new appeared (background saver throttles writes).
-bool pipeline_cache_dirty() {
-    if (!g_cache_save_on.load(std::memory_order_relaxed)) return false;
-    if (!g_cache_dirty.load(std::memory_order_relaxed)) return false;
-    return !g_cache_big.load(std::memory_order_relaxed) || g_new_since_save.load(std::memory_order_relaxed) >= 3000;
+uint64_t pipeline_file_key(char kind, std::initializer_list<uint64_t> parts) {
+    uint64_t key = static_cast<uint8_t>(kind);
+    for (const uint64_t part : parts) {
+        key = (key ^ part) * 0x9e3779b97f4a7c15ull;
+        key ^= key >> 29;
+    }
+    return key ? key : 1;
 }
-void pipeline_cache_save() { save_cache(); }
-// The write at the end of a session: skipped when the cache is the big one of a preparation and little was added.
-void pipeline_cache_flush() {
-    if (!g_cache_big || g_new_since_save.load(std::memory_order_relaxed) >= 300) save_cache();
-}
+
+bool pipeline_is_cached(uint64_t file_key) { return store().contains(file_key); }
 
 bool GraphicsKey::operator==(const GraphicsKey& o) const { return std::memcmp(this, &o, sizeof *this) == 0; }
 // Word by word: byte by byte it was ~300 dependent multiplies a lookup, and the render thread looks up a key for most draws (~1,700 a
@@ -316,6 +248,7 @@ static void fix_glsl_nan_minmax(std::vector<uint32_t>& w) {
 // On other vendors than NVIDIA, min / max / clamp take the console's NaN rule (fix_glsl_nan_minmax): NVIDIA's driver already returns the
 // non-NaN operand, and rewriting there would only change every module's bytes and miss the whole driver pipeline cache once.
 static VkShaderModule create_module(const std::vector<uint32_t>& words, const char* what) {
+    if (words.empty()) return VK_NULL_HANDLE;
     std::vector<uint32_t> fixed;
     const std::vector<uint32_t>* code = &words;
     {
@@ -448,7 +381,7 @@ VkShaderModule shader_module(const ShaderInfo* s) {
     std::lock_guard<std::recursive_mutex> lk(g_module_mu);
     auto it = g_modules.find(s);
     if (it != g_modules.end()) return it->second;
-    VkShaderModule m = create_module(s->spirv, s->hash.c_str());
+    VkShaderModule m = create_module(spirv_of(*s), s->hash.c_str());
     g_modules[s] = m;
     return m;
 }
@@ -461,7 +394,8 @@ static const std::pair<VkShaderModule, uint32_t>& xfb_variant(const ShaderInfo* 
     const auto key = std::make_pair(stage, variant_key);
     auto it = g_xfb_mod.find(key);
     if (it != g_xfb_mod.end()) return it->second;
-    const std::vector<uint32_t>* base = &stage->spirv;
+    const std::vector<uint32_t> own_words = spirv_of(*stage);
+    const std::vector<uint32_t>* base = &own_words;
     std::vector<uint32_t> topo_words;
     if (stage->stage == ShaderStage::Geometry && gs_topo != 0xffu && spirv_gs_input_topology(*base, gs_topo, topo_words)) {
         NXLOG_I(kTag, "%s: geometry input topology rewritten for VkPrimitiveTopology %u (%zu words, xfb)", stage->hash.c_str(), gs_topo, topo_words.size());
@@ -506,7 +440,7 @@ static VkShaderModule no_output_module(const ShaderInfo* fs) {
     if (it != g_no_out.end()) return it->second.first;
     std::vector<uint32_t> patched;
     std::pair<VkShaderModule, bool> e = {VK_NULL_HANDLE, false};
-    if (spirv_outputs_to_private(fs->spirv, patched)) e = {create_module(patched, fs->hash.c_str()), true};
+    if (spirv_outputs_to_private(spirv_of(*fs), patched)) e = {create_module(patched, fs->hash.c_str()), true};
     else e = {shader_module(fs), false};
     g_no_out[fs] = e;
     return e.first;
@@ -517,12 +451,12 @@ static VkShaderModule no_output_module(const ShaderInfo* fs) {
 std::unordered_map<const ShaderInfo*, VkShaderModule> g_hdr_mod;   // file scope: pipeline_hot_shader_changed drops it ([nvn] spv_hot)
 
 static VkShaderModule hdr_fragment_module(const ShaderInfo* fs) {
-    if (!extras::tonemap_variant_wanted() || fs->spirv.size() > 65536) return shader_module(fs);   // Pokopia's composite tone map is about 24.5k words
+    if (!extras::tonemap_variant_wanted() || fs->spirv_words > 65536) return shader_module(fs);   // Pokopia's composite tone map is about 24.5k words
     std::lock_guard<std::recursive_mutex> lk(g_module_mu);
     auto it = g_hdr_mod.find(fs);
     if (it != g_hdr_mod.end()) return it->second;
     std::vector<uint32_t> patched;
-    VkShaderModule m = extras::hdr_tonemap_variant(fs->spirv, fs->hash, patched) ? create_module(patched, fs->hash.c_str()) : shader_module(fs);
+    VkShaderModule m = extras::hdr_tonemap_variant(spirv_of(*fs), fs->hash, patched) ? create_module(patched, fs->hash.c_str()) : shader_module(fs);
     g_hdr_mod[fs] = m;
     return m;
 }
@@ -538,7 +472,7 @@ VkShaderModule fs_int_output_module(const ShaderInfo* fs) {
     auto it = g_int_out_mod.find(fs);
     if (it != g_int_out_mod.end()) return it->second;
     std::vector<uint32_t> patched;
-    VkShaderModule m = spirv_outputs_to_uint(fs->spirv, patched) ? create_module(patched, fs->hash.c_str()) : VK_NULL_HANDLE;
+    VkShaderModule m = spirv_outputs_to_uint(spirv_of(*fs), patched) ? create_module(patched, fs->hash.c_str()) : VK_NULL_HANDLE;
     if (!m) NXLOG_W(kTag, "%s: no integer-output variant (%s; the integer target is written through its float alias instead)",
                         fs->hash.c_str(), spirv_outputs_to_uint_reason());
     else {
@@ -580,7 +514,7 @@ static VkShaderModule dual_source_module(const ShaderInfo* fs) {
     if (it != g_dual_src.end()) return it->second;
     VkShaderModule m = VK_NULL_HANDLE;
     std::vector<uint32_t> patched;
-    if (spirv_dual_source_output(fs->spirv, patched)) {
+    if (spirv_dual_source_output(spirv_of(*fs), patched)) {
         m = create_module(patched, fs->hash.c_str());
     } else {
         NXLOG_W(kTag, "%s: dual-source blending is on but the fragment shader has no second output; the unpatched module is used", fs->hash.c_str());
@@ -629,7 +563,8 @@ static VkShaderModule producer_module(const ShaderInfo* producer, const ShaderIn
     if (it != g_variants.end()) return it->second;
     VkShaderModule m = VK_NULL_HANDLE;
     std::vector<uint32_t> base_words;
-    const std::vector<uint32_t>* words = &producer->spirv;
+    const std::vector<uint32_t> own_words = spirv_of(*producer);
+    const std::vector<uint32_t>* words = &own_words;
     bool gs_patched = false;
     if (check_gs) {
         std::vector<uint32_t> topo_words;
@@ -942,6 +877,8 @@ const ProgLayout* prog_layout(const ShaderInfo* const stages[6]) {
     for (int set = 0; set < 5; ++set) pl.sets[set] = sh->second.sets[set];
     for (int set = 0; set < 4; ++set) pl.templates[set] = sh->second.templates[set];
     pl.layout = sh->second.layout;
+    pl.content_id = 1469598103934665603ull;
+    for (const char byte : sig) pl.content_id = (pl.content_id ^ static_cast<uint8_t>(byte)) * 1099511628211ull;
     pl.push_stages = pcr.stageFlags;
     pl.push_bytes = pcr.size;
     return &g_layouts.emplace(key, std::move(pl)).first->second;
@@ -999,7 +936,7 @@ static VkShaderModule fragment_module(const GraphicsKey& key) {
                             fs_has_unattached_outputs(fs, keep_mask);
     const bool want_uint_smp = key.uint_samplers != 0;
     // the HDR scene shown as SDR: the game's own tone map, with the SDR deband
-    const bool sdr_deband = key.sdr_tone_map && extras::sdr_deband_on() && fs->spirv.size() <= 65536;
+    const bool sdr_deband = key.sdr_tone_map && extras::sdr_deband_on() && fs->spirv_words <= 65536;
 
     if (!want_prune && !want_uint_smp && !sdr_deband) {
         if (key.no_out) return no_output_module(fs);
@@ -1012,7 +949,7 @@ static VkShaderModule fragment_module(const GraphicsKey& key) {
     std::vector<SpvSamplerSlot> slots;
     std::vector<uint32_t> id;
     const uint32_t flags = (key.no_out ? 1u : 0u) | (want_int_out ? 2u : 0u) | (key.dual_src ? 4u : 0u) |
-                           (extras::tonemap_variant_wanted() && !key.sdr_tone_map && fs->spirv.size() <= 65536 ? 8u : 0u) |
+                           (extras::tonemap_variant_wanted() && !key.sdr_tone_map && fs->spirv_words <= 65536 ? 8u : 0u) |
                            (sdr_deband ? 16u : 0u);
     if (flags) id.push_back(0x30000000u | flags);
     if (want_prune) id.push_back(0x50000000u | keep_mask);
@@ -1029,7 +966,7 @@ static VkShaderModule fragment_module(const GraphicsKey& key) {
     std::lock_guard<std::recursive_mutex> lk(g_module_mu);
     if (auto it = g_variants.find({fs, id}); it != g_variants.end()) return it->second;
 
-    std::vector<uint32_t> cur = fs->spirv;
+    std::vector<uint32_t> cur = spirv_of(*fs);
     std::vector<uint32_t> tmp;
     bool changed = false;
     if (key.no_out) {
@@ -1041,7 +978,7 @@ static VkShaderModule fragment_module(const GraphicsKey& key) {
         if (spirv_outputs_to_uint(cur, tmp)) { cur = std::move(tmp); changed = true; }
     } else if (key.dual_src) {
         if (spirv_dual_source_output(cur, tmp)) { cur = std::move(tmp); changed = true; }
-    } else if ((extras::tonemap_variant_wanted() && !key.sdr_tone_map && fs->spirv.size() <= 65536) || sdr_deband) {
+    } else if ((extras::tonemap_variant_wanted() && !key.sdr_tone_map && fs->spirv_words <= 65536) || sdr_deband) {
         if (extras::hdr_tonemap_variant(cur, fs->hash, tmp, key.sdr_tone_map != 0)) { cur = std::move(tmp); changed = true; }
     }
     if (!slots.empty()) {
@@ -1151,54 +1088,93 @@ const void* ubo_robustness() {
     return level == 2 ? &v2 : level == 1 ? &v1 : nullptr;
 }
 
-VkPipelineCache pipeline_cache_handle() {
-    ensure_cache();
-    return g_cache;
-}
-
-VkPipelineCache pipeline_library_cache_handle() {
-    ensure_gpl_cache();
-    return g_gpl_cache;
-}
-
-void note_pipeline_created(double ms, const char* what, bool persisted) {
+void note_pipeline_created(double ms, const char* what) {
     counters().pipelines_created.fetch_add(1);
     g_pipes_created.add(1);
-    if (persisted) {
-        g_cache_dirty.store(true, std::memory_order_relaxed);
-        if (ms >= 2.0) g_new_since_save.fetch_add(1, std::memory_order_relaxed);      // a part the cache already had comes back in well under that
-    }
     NXLOG_D(kTag, "%s created in %.1f ms", what, ms);
 }
 
-VkResult create_graphics_pipeline_tracked(VkDevice dev, VkPipelineCache cache, const VkGraphicsPipelineCreateInfo* gi, VkPipeline* out) {
-    compiles_in_flight().fetch_add(1, std::memory_order_relaxed);
-    const uint64_t t0 = nxrt::hitch_ticks();
-    // Centralised here so whole pipelines, GPL parts and prewarm workers agree.
-    auto info = *gi;
-    std::vector<VkPipelineShaderStageCreateInfo> stages;
-    std::vector<VkPipelineShaderStageRequiredSubgroupSizeCreateInfo> sizes(gi->stageCount);
-    if (gi->stageCount) stages.assign(gi->pStages, gi->pStages + gi->stageCount);
-    for (size_t i = 0; i < stages.size(); ++i) configure_guest_subgroup(stages[i], sizes[i]);
-    info.pStages = stages.data();
-    std::shared_lock<std::shared_mutex> cache_lk(g_cache_rw_mu, std::defer_lock);
-    if (cache != VK_NULL_HANDLE) cache_lk.lock();
-    const VkResult r = vkCreateGraphicsPipelines(dev, cache, 1, &info, nullptr, out);
-    if (nxrt::hitch_on_render_thread()) nxrt::hitch_phase_add(nxrt::kHpRenderPipeline, nxrt::hitch_ticks() - t0);
-    compiles_in_flight().fetch_sub(1, std::memory_order_relaxed);
+namespace {
+// The driver's cache of a single pipeline. It lives only while that pipeline is made: NVIDIA keeps a 2 MiB compression dictionary in each one.
+class SinglePipelineCache {
+public:
+    explicit SinglePipelineCache(const std::vector<char>& saved = {}) {
+        VkPipelineCacheCreateInfo info = {VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+        info.initialDataSize = saved.size();
+        info.pInitialData = saved.data();
+        vkCreatePipelineCache(vkdev(), &info, nullptr, &cache_);
+    }
+    ~SinglePipelineCache() { vkDestroyPipelineCache(vkdev(), cache_, nullptr); }
+    SinglePipelineCache(const SinglePipelineCache&) = delete;
+    SinglePipelineCache& operator=(const SinglePipelineCache&) = delete;
+
+    VkPipelineCache handle() const { return cache_; }
+
+    std::vector<char> read_data() const {
+        size_t size = 0;
+        vkGetPipelineCacheData(vkdev(), cache_, &size, nullptr);
+        std::vector<char> data(size);
+        const VkResult result = vkGetPipelineCacheData(vkdev(), cache_, &size, data.data());
+        data.resize(result == VK_SUCCESS ? size : 0);
+        return data;
+    }
+
+private:
+    VkPipelineCache cache_ = VK_NULL_HANDLE;
+};
+
+VkResult create_plain(const VkGraphicsPipelineCreateInfo& info, VkPipeline* out, VkPipelineCache cache = VK_NULL_HANDLE) { return vkCreateGraphicsPipelines(vkdev(), cache, 1, &info, nullptr, out); }
+VkResult create_plain(const VkComputePipelineCreateInfo& info, VkPipeline* out, VkPipelineCache cache = VK_NULL_HANDLE) { return vkCreateComputePipelines(vkdev(), cache, 1, &info, nullptr, out); }
+
+template <class Info>
+VkResult create_from_file(uint64_t file_key, const Info& info, VkPipeline* out, bool only_from_file) {
+    if (file_key == 0) return create_plain(info, out);
+    PipelineStore& file = store();
+    const bool is_part = (info.flags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR) != 0;
+    const auto kind = is_part ? PipelineStore::Kind::Part : PipelineStore::Kind::Whole;
+    thread_local std::vector<char> saved;         // 2 MiB for each pipeline: allocated once per thread
+    const bool is_saved = file.find(file_key, kind, saved);
+    if (is_saved) {
+        Info without_compiling = info;
+        without_compiling.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+        const SinglePipelineCache cache(saved);
+        const VkResult r = create_plain(without_compiling, out, cache.handle());
+        if (r == VK_SUCCESS) return r;
+    }
+    if (only_from_file) return VK_PIPELINE_COMPILE_REQUIRED;
+    // a graphics key the render thread builds is recorded, and a worker writes it in the next run: no file access during a draw
+    constexpr bool is_graphics = std::is_same_v<Info, VkGraphicsPipelineCreateInfo>;
+    const bool keep = file.is_writable() && !(is_graphics && on_render_thread());
+    if (!keep) return create_plain(info, out);
+    const SinglePipelineCache cache;
+    const VkResult r = create_plain(info, out, cache.handle());
+    if (r == VK_SUCCESS) file.put(file_key, kind, cache.read_data());
     return r;
 }
 
-VkResult create_compute_pipeline_tracked(VkDevice dev, VkPipelineCache cache, const VkComputePipelineCreateInfo* ci, VkPipeline* out) {
+template <class Info>
+VkResult create_counted(uint64_t file_key, const Info& info, VkPipeline* out, bool only_from_file = false) {
     compiles_in_flight().fetch_add(1, std::memory_order_relaxed);
     const uint64_t t0 = nxrt::hitch_ticks();
-    std::shared_lock<std::shared_mutex> cache_lk(g_cache_rw_mu, std::defer_lock);
-    if (cache != VK_NULL_HANDLE) cache_lk.lock();
-    const VkResult r = vkCreateComputePipelines(dev, cache, 1, ci, nullptr, out);
+    const VkResult r = create_from_file(file_key, info, out, only_from_file);
     if (nxrt::hitch_on_render_thread()) nxrt::hitch_phase_add(nxrt::kHpRenderPipeline, nxrt::hitch_ticks() - t0);
     compiles_in_flight().fetch_sub(1, std::memory_order_relaxed);
     return r;
 }
+}  // namespace
+
+VkResult create_graphics_pipeline(uint64_t file_key, const VkGraphicsPipelineCreateInfo& gi, VkPipeline* out, bool only_from_file) {
+    // Centralised here so whole pipelines, GPL parts and prewarm workers agree.
+    auto info = gi;
+    std::vector<VkPipelineShaderStageCreateInfo> stages;
+    std::vector<VkPipelineShaderStageRequiredSubgroupSizeCreateInfo> sizes(gi.stageCount);
+    if (gi.stageCount) stages.assign(gi.pStages, gi.pStages + gi.stageCount);
+    for (size_t i = 0; i < stages.size(); ++i) configure_guest_subgroup(stages[i], sizes[i]);
+    info.pStages = stages.data();
+    return create_counted(file_key, info, out, only_from_file);
+}
+
+VkResult create_compute_pipeline(uint64_t file_key, const VkComputePipelineCreateInfo& ci, VkPipeline* out) { return create_counted(file_key, ci, out); }
 
 void configure_guest_subgroup(VkPipelineShaderStageCreateInfo& stage,
                               VkPipelineShaderStageRequiredSubgroupSizeCreateInfo& size) {
@@ -1218,8 +1194,7 @@ void configure_guest_subgroup(VkPipelineShaderStageCreateInfo& stage,
     }
 }
 
-VkPipeline build_graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout) {
-    ensure_cache();
+VkPipeline build_graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout, bool only_from_file) {
     const auto t0 = std::chrono::steady_clock::now();
 
     VkPipelineShaderStageCreateInfo stages[5] = {};
@@ -1316,7 +1291,8 @@ VkPipeline build_graphics_pipeline(const GraphicsKey& key, const ProgLayout& lay
         NXLOG_I(kTag, "logic-op pipeline: fs %s op %d blend0 %d mask0 %x fmt0 %u", key.stage[1] ? key.stage[1]->hash.c_str() : "-", static_cast<int>(cb.logicOp),
                 static_cast<int>(cba[0].blendEnable), cba[0].colorWriteMask, key.color_format[0]);
     VkPipeline pipe = VK_NULL_HANDLE;
-    const VkResult r = create_graphics_pipeline_tracked(vkdev(), g_cache, &gi, &pipe);
+    const VkResult r = create_graphics_pipeline(graphics_file_key(key), gi, &pipe, only_from_file);
+    if (r == VK_PIPELINE_COMPILE_REQUIRED) return VK_NULL_HANDLE;
     const double ms_taken = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (r != VK_SUCCESS) {
         NXLOG_E(kTag, "graphics pipeline failed (%d): vs %s fs %s, %u colour targets", static_cast<int>(r), key.stage[0] ? key.stage[0]->hash.c_str() : "-",
@@ -1324,8 +1300,6 @@ VkPipeline build_graphics_pipeline(const GraphicsKey& key, const ProgLayout& lay
         pipe = VK_NULL_HANDLE;
     } else {
         counters().pipelines_created.fetch_add(1);
-        g_cache_dirty.store(true, std::memory_order_relaxed);
-    g_new_since_save.fetch_add(1, std::memory_order_relaxed);
         g_pipes_created.add(1);
         NXLOG_D(kTag, "graphics pipeline created in %.1f ms (vs %s fs %s)", ms_taken, key.stage[0] ? key.stage[0]->hash.c_str() : "-",
                 key.stage[1] ? key.stage[1]->hash.c_str() : "-");
@@ -1343,7 +1317,6 @@ VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout, D
         }
         return fs.pipe;
     }
-    ensure_cache();
     auto& bucket = g_gfx[h];
     for (auto& e : bucket)
         if (e.first == key) {
@@ -1365,7 +1338,17 @@ VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout, D
     VkPipeline pipe = VK_NULL_HANDLE;
     std::shared_ptr<PipeUpgrade> later;          // the key file's whole pipeline, still being built: it replaces the linked one
     // compiled ahead on a worker; one being compiled is linked from its parts meanwhile when they are built (else waited for)
-    if (prewarm_take(key, &pipe, [&] { return gpl_ready(key, layout); }, &later)) {
+    auto may_skip = [&] { return !key.xfb && gpl_defer_possible() && (!may_defer || may_defer()); };
+    const PrewarmResult ahead = prewarm_take(key, &pipe, [&] { return gpl_ready(key, layout); }, may_skip, &later);
+    if (ahead == PrewarmResult::Loading) return VK_NULL_HANDLE;
+    if (ahead == PrewarmResult::LoadHere) {
+        const auto started = std::chrono::steady_clock::now();
+        pipe = build_graphics_pipeline(key, layout);
+        const auto spent = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started);
+        g_built_at_draw.fetch_add(1, std::memory_order_relaxed);
+        g_built_at_draw_us.fetch_add(static_cast<uint64_t>(spent.count()), std::memory_order_relaxed);
+    }
+    if (pipe) {
         ++g_pipeline_count;
         g_gfx_keys.add(1);
         bucket.push_back({key, pipe, VK_NULL_HANDLE, nullptr});
@@ -1460,11 +1443,7 @@ VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout, D
     return pipe;
 }
 
-VkPipeline compute_pipeline(const ShaderInfo* cs, const ProgLayout& layout) {
-    ensure_cache();
-    const auto k = std::make_pair(cs, layout.layout);
-    auto it = g_compute.find(k);
-    if (it != g_compute.end()) return it->second;
+static VkPipeline build_compute_pipeline(const ShaderInfo* cs, const ProgLayout& layout) {
     VkShaderModule m = shader_module(cs);
     VkPipeline pipe = VK_NULL_HANDLE;
     if (m) {
@@ -1476,11 +1455,7 @@ VkPipeline compute_pipeline(const ShaderInfo* cs, const ProgLayout& layout) {
         VkPipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup_size{};
         configure_guest_subgroup(ci.stage, subgroup_size);
         ci.layout = layout.layout;
-        const auto tb = std::chrono::steady_clock::now();
-        const VkResult cr = create_compute_pipeline_tracked(vkdev(), g_cache, &ci, &pipe);
-        g_compute_built.fetch_add(1, std::memory_order_relaxed);
-        g_compute_built_us.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - tb).count()),
-                                     std::memory_order_relaxed);
+        const VkResult cr = create_compute_pipeline(compute_file_key(cs), ci, &pipe);
         if (cr != VK_SUCCESS) {
             NXLOG_E(kTag, "compute pipeline failed for %s", cs->hash.c_str());
             pipe = VK_NULL_HANDLE;
@@ -1488,13 +1463,59 @@ VkPipeline compute_pipeline(const ShaderInfo* cs, const ProgLayout& layout) {
             counters().pipelines_created.fetch_add(1);
             ++g_pipeline_count;
             g_pipes_created.add(1);
-            g_cache_dirty.store(true, std::memory_order_relaxed);
-    g_new_since_save.fetch_add(1, std::memory_order_relaxed);
         }
     }
-    g_compute[k] = pipe;                         // new key: the lookup above missed
-    g_compute_keys.add(1);
     return pipe;
+}
+
+static std::shared_ptr<ComputeEntry> compute_entry(const ShaderInfo* cs, const ProgLayout& layout) {
+    std::lock_guard<std::mutex> lk(g_compute_mu);
+    std::shared_ptr<ComputeEntry>& entry = g_compute[{cs, layout.layout}];
+    if (!entry) {
+        entry = std::make_shared<ComputeEntry>();
+        g_compute_keys.add(1);
+    }
+    return entry;
+}
+
+static void build_compute_entry_in_background(ComputeEntry& entry, const ShaderInfo* cs, const ProgLayout& layout) {
+    {
+        std::lock_guard<std::mutex> lk(g_compute_mu);
+        entry.builder = compile_thread_handle();
+        if (entry.dispatch_waits) boost_compile_thread(entry.builder);
+    }
+    entry.pipe = build_compute_pipeline(cs, layout);
+    bool boosted = false;
+    {
+        std::lock_guard<std::mutex> lk(g_compute_mu);
+        entry.builder = nullptr;
+        boosted = entry.dispatch_waits;
+    }
+    if (boosted) set_compile_thread_priority();
+}
+
+VkPipeline compute_pipeline(const ShaderInfo* cs, const ProgLayout& layout) {
+    const std::shared_ptr<ComputeEntry> entry = compute_entry(cs, layout);
+    const bool ready = entry->ready.load(std::memory_order_acquire);
+    if (ready) return entry->pipe;
+    const bool dispatching = on_render_thread();
+    const auto started = std::chrono::steady_clock::now();
+    if (dispatching) {
+        std::lock_guard<std::mutex> lk(g_compute_mu);
+        entry->dispatch_waits = true;
+        if (entry->builder) boost_compile_thread(entry->builder);
+    }
+    std::call_once(entry->once, [&] {
+        if (dispatching) entry->pipe = build_compute_pipeline(cs, layout);
+        else build_compute_entry_in_background(*entry, cs, layout);
+        entry->ready.store(true, std::memory_order_release);
+    });
+    if (dispatching) {
+        const auto waited = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started);
+        g_compute_built.fetch_add(1, std::memory_order_relaxed);
+        g_compute_built_us.fetch_add(static_cast<uint64_t>(waited.count()), std::memory_order_relaxed);
+    }
+    return entry->pipe;
 }
 
 VkBuffer constant_data_buffer(const ShaderInfo* s, VkDeviceSize* range) {
@@ -2109,6 +2130,41 @@ void module_cache_clear() {
     clear_all_shader_modules_locked(vkdev());
 }
 
+// Takes the modules and variants of these shaders out of the caches; each handle once, although several maps can hold the same one.
+static std::unordered_set<VkShaderModule> take_shader_modules(const std::unordered_set<const ShaderInfo*>& shaders) {
+    std::unordered_set<VkShaderModule> taken;
+    {
+        std::lock_guard<std::recursive_mutex> lk(g_module_mu);
+        auto take = [&](auto& map, auto shader_of, auto module_of) {
+            std::erase_if(map, [&](const auto& item) {
+                if (!shaders.contains(shader_of(item.first))) return false;
+                const VkShaderModule module = module_of(item.second);
+                if (module) taken.insert(module);
+                return true;
+            });
+        };
+        auto self = [](const auto& value) { return value; };
+        auto first = [](const auto& pair) { return pair.first; };
+        take(g_modules, self, self);
+        take(g_dual_src, self, self);
+        take(g_int_out_mod, self, self);
+        take(g_hdr_mod, self, self);
+        take(g_no_out, self, first);
+        take(g_xfb_mod, first, first);
+        take(g_variants, first, self);
+    }
+    std::lock_guard<std::mutex> lk(g_module_id_mu);
+    for (VkShaderModule module : taken) {
+        g_module_ids.erase(module);
+        g_module_subgroups.erase(module);
+    }
+    return taken;
+}
+
+void module_cache_drop(const std::unordered_set<const ShaderInfo*>& shaders) {
+    for (VkShaderModule module : take_shader_modules(shaders)) vkDestroyShaderModule(vkdev(), module, nullptr);
+}
+
 uint64_t module_content_id(VkShaderModule m) {
     std::lock_guard<std::mutex> lk(g_module_id_mu);
     auto it = g_module_ids.find(m);
@@ -2139,49 +2195,9 @@ void pipeline_hot_shader_changed(const ShaderInfo* s) {
     auto later_pipeline = [d](VkPipeline p) {
         if (p) defer_destroy([d, p] { vkDestroyPipeline(d, p, nullptr); });
     };
-    {
-        std::lock_guard<std::recursive_mutex> lk(g_module_mu);
-        // The modules are only dropped from the caches, not destroyed: several of those maps hand out the same handle (a variant maker that cannot
-        // rewrite the shader stores shader_module(s) itself), so a destroy per map would destroy one module twice, and the pipeline-library
-        // workers compile parts from these handles on background threads, which a serial deferral does not cover. A module is a few hundred
-        // KiB and a debugging session swaps a handful of times, so they are left to the device teardown (pipeline_shutdown).
-        auto drop = [&](VkShaderModule m) {
-            if (!m) return;
-            std::lock_guard<std::mutex> lk2(g_module_id_mu);
-            g_module_ids.erase(m);
-            g_module_subgroups.erase(m);
-        };
-        auto plain = [&](std::unordered_map<const ShaderInfo*, VkShaderModule>& m) {
-            auto it = m.find(s);
-            if (it == m.end()) return;
-            drop(it->second);
-            m.erase(it);
-        };
-        plain(g_modules);
-        plain(g_dual_src);
-        plain(g_int_out_mod);
-        plain(g_hdr_mod);
-        if (auto it = g_no_out.find(s); it != g_no_out.end()) {                  // (module, owned by this map)
-            if (it->second.second) drop(it->second.first);
-            g_no_out.erase(it);
-        }
-        for (auto it = g_xfb_mod.begin(); it != g_xfb_mod.end();) {                // transform feedback variants: (shader, slots)
-            if (it->first.first != s) {
-                ++it;
-                continue;
-            }
-            drop(it->second.first);
-            it = g_xfb_mod.erase(it);
-        }
-        for (auto it = g_variants.begin(); it != g_variants.end();) {            // producer modules: (shader, slots)
-            if (it->first.first != s) {
-                ++it;
-                continue;
-            }
-            drop(it->second);
-            it = g_variants.erase(it);
-        }
-    }
+    // The modules are only dropped from the caches, not destroyed: the pipeline-library workers compile parts from these handles on background
+    // threads, which a serial deferral does not cover. A module is a few hundred KiB and a debugging session swaps a handful of times.
+    take_shader_modules({s});
     for (auto it = g_gfx.begin(); it != g_gfx.end();) {
         auto& bucket = it->second;
         for (auto e = bucket.begin(); e != bucket.end();) {
@@ -2201,18 +2217,27 @@ void pipeline_hot_shader_changed(const ShaderInfo* s) {
         if (bucket.empty()) it = g_gfx.erase(it);
         else ++it;
     }
-    for (auto it = g_compute.begin(); it != g_compute.end();) {
-        if (it->first.first != s) {
-            ++it;
-            continue;
+    {
+        std::vector<std::shared_ptr<ComputeEntry>> outdated;
+        {
+            std::lock_guard<std::mutex> lk(g_compute_mu);
+            for (auto it = g_compute.begin(); it != g_compute.end();) {
+                if (it->first.first != s) {
+                    ++it;
+                    continue;
+                }
+                outdated.push_back(it->second);
+                it = g_compute.erase(it);
+                g_compute_keys.sub(1);
+            }
         }
-        if (it->second) {
-            later_pipeline(it->second);
+        for (const std::shared_ptr<ComputeEntry>& entry : outdated) {
+            std::call_once(entry->once, [] {});      // waits for a build in progress, which takes g_compute_mu
+            if (!entry->pipe) continue;
+            later_pipeline(entry->pipe);
             g_pipeline_count.sub(1);
             ++dropped;
         }
-        it = g_compute.erase(it);
-        g_compute_keys.sub(1);
     }
     ++g_gfx_fast_gen;
     prewarm_hot_disable();   // the key file's pipelines and the parts built ahead were made from the old words
@@ -2229,7 +2254,6 @@ void pipeline_shutdown() {
     VkDevice d = vkdev();
     prewarm_shutdown();
     gpl_stop();
-    if (!g_cache_big || g_new_since_save.load() >= 300) save_cache();
     for (auto& [h, bucket] : g_gfx)
         for (auto& e : bucket) {
             if (e.second) vkDestroyPipeline(d, e.second, nullptr);
@@ -2239,8 +2263,8 @@ void pipeline_shutdown() {
     g_gfx.clear();
     g_gfx_keys.sub(g_gfx_keys.get());
     gpl_shutdown();                              // the parts the pipelines were linked from
-    for (auto& [k, p] : g_compute)
-        if (p) vkDestroyPipeline(d, p, nullptr);
+    for (auto& [k, entry] : g_compute)
+        if (entry->pipe) vkDestroyPipeline(d, entry->pipe, nullptr);
     g_compute.clear();
     g_compute_keys.sub(g_compute_keys.get());
     g_layouts.clear();
@@ -2263,21 +2287,7 @@ void pipeline_shutdown() {
     g_const_bytes.sub(g_const_bytes.get());
     if (g_driver_const_made) device().destroy_buffer(g_driver_const);
     g_driver_const_made = false;
-    {
-        std::unique_lock<std::shared_mutex> lk(g_cache_rw_mu);
-        if (g_cache) vkDestroyPipelineCache(d, g_cache, nullptr);
-        if (g_gpl_cache) vkDestroyPipelineCache(d, g_gpl_cache, nullptr);
-        g_cache = VK_NULL_HANDLE;
-        g_gpl_cache = VK_NULL_HANDLE;
-        g_cache_tried = false;
-        g_gpl_cache_tried = false;
-        g_cache_ready.store(false);
-        g_gpl_cache_ready.store(false);
-        g_cache_save_on.store(true);
-        g_cache_dirty.store(false);
-        g_new_since_save.store(0);
-        g_cache_path.clear();
-    }
+    close_store();
     g_pipeline_count.sub(g_pipeline_count.get());
 }
 

@@ -5,16 +5,19 @@
 // highest, the job workers next, core 5 on the lowest), with the whole pool as affinity. The render thread (nvn-render, the busiest
 // thread of the process) is a plain host thread: Windows gives it an ideal processor of its own choosing, which can be the SMT sibling
 // of main's. [sched] render_place moves it:
-//   off (default)  leave it to Windows;
+//   auto (default) apart when a core is left over for it (SchedInfo::has_spare_core), off otherwise;
+//   off            leave it to Windows;
 //   core5          ideal processor = console core 5's processor (the system-side core: audio and other light threads), affinity the pool;
 //   apart          as core5, and its affinity leaves out the physical core of console core 0 (main's), so the two busiest threads never
-//                  share a core; main's own affinity is unchanged;
+//                  share a core; main's own affinity is unchanged. The recorder (nvn-record) gets processor 0's physical core as its ideal one,
+//                  when the guest pool leaves that core out; the threads that build pipelines stay off the render thread's core;
 //   <hex mask>     affinity = that mask (ideal = its lowest processor).
 // [sched] place_log = 1 logs every registered host thread's ideal processor once the game runs (diagnostic).
 // A placer thread looks for the named threads in the diag registry every 2 s for the first 120 s (the render thread starts with the
 // first NVN device), applies the setting once to each, and exits.
 #include <windows.h>
 
+#include <bit>
 #include <cctype>
 #include <cstdlib>
 #include <string>
@@ -59,6 +62,13 @@ int ideal_of(HANDLE h) {
     return GetThreadIdealProcessorEx(h, &pn) ? pn.Number : -1;
 }
 
+// The processors of the guest pool on physical cores that no console core has as its ideal one.
+uint64_t spare_processors(const SchedInfo& si) {
+    uint64_t used = 0;
+    for (int i = 0; i < si.cores; ++i) used |= phys_core_of(low_bit(si.host_masks[i]));
+    return si.pool & ~used;
+}
+
 void place(const ThreadRecord& r, const std::string& how, const SchedInfo& si) {
     HANDLE h = OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, FALSE, r.host_tid);
     if (!h) {
@@ -74,9 +84,7 @@ void place(const ThreadRecord& r, const std::string& how, const SchedInfo& si) {
         ideal = low_bit(si.host_masks[last]);
         if (how == "apart") {
             aff &= ~phys_core_of(low_bit(si.host_masks[0]));
-            uint64_t used_phys = 0;
-            for (int i = 0; i < si.cores; ++i) used_phys |= phys_core_of(low_bit(si.host_masks[i]));
-            const uint64_t spare = aff & ~used_phys;
+            const uint64_t spare = spare_processors(si);
             if (spare) {
                 ideal = low_bit(spare);
                 dedicated = true;
@@ -104,6 +112,21 @@ void place(const ThreadRecord& r, const std::string& how, const SchedInfo& si) {
     CloseHandle(h);
 }
 
+// The recorder runs at the same time as the render thread: it gets the physical core the guest pool leaves out (processor 0's), as a preference only.
+void place_recorder(const ThreadRecord& r, const SchedInfo& si) {
+    const uint64_t first_core = phys_core_of(0);
+    const bool is_left_out = (first_core & si.pool) == 0;
+    if (!is_left_out) return;
+    HANDLE h = OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, FALSE, r.host_tid);
+    if (!h) return;
+    SetThreadAffinityMask(h, static_cast<DWORD_PTR>(first_core | si.pool));
+    PROCESSOR_NUMBER pn{};
+    pn.Number = static_cast<BYTE>(63 - std::countl_zero(first_core));
+    SetThreadIdealProcessorEx(h, &pn, nullptr);
+    NXLOG_I("sched", "render_place = apart: %s ideal processor %d", r.name.c_str(), ideal_of(h));
+    CloseHandle(h);
+}
+
 void placer(std::string how, bool log) {
     std::unordered_set<uint32_t> done;
     bool logged = false;
@@ -111,10 +134,14 @@ void placer(std::string how, bool log) {
         Sleep(2000);
         const SchedInfo si = sched_info();
         if (!si.active) return;
+        if (how == "auto") how = si.has_spare_core ? "apart" : "off";
         const std::vector<ThreadRecord> recs = diag_threads();
         if (how != "off")
             for (const ThreadRecord& r : recs)
                 if (r.name == "nvn-render" && done.insert(r.host_tid).second) place(r, how, si);
+        if (how == "apart")
+            for (const ThreadRecord& r : recs)
+                if (r.name == "nvn-record" && done.insert(r.host_tid).second) place_recorder(r, si);
         if (log && !logged && i >= 14) {        // ~30 s in: the game's threads and the runtime's pools exist
             logged = true;
             std::string line;
@@ -128,15 +155,34 @@ void placer(std::string how, bool log) {
             }
             NXLOG_I("sched", "host threads (name=ideal processor/priority):%s", line.c_str());
         }
-        if ((how == "off" || !done.empty()) && (!log || logged)) return;
+        const size_t expected = how == "off" ? 0 : how == "apart" ? 2 : 1;
+        if (done.size() >= expected && (!log || logged)) return;
     }
+}
+
+std::string configured_place() {
+    std::string how = config_get_str("sched", "render_place", "auto");
+    for (char& ch : how) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return how;
 }
 
 }  // namespace
 
+void leave_render_core() {
+    const SchedInfo si = sched_info();
+    const uint64_t spare = spare_processors(si);
+    if (!si.active || !spare) return;
+    const std::string how = configured_place();
+    const bool is_apart = how == "apart" || (how == "auto" && si.has_spare_core);
+    if (!is_apart) return;
+    DWORD_PTR usable = 0, system = 0;
+    GetProcessAffinityMask(GetCurrentProcess(), &usable, &system);
+    const uint64_t others = usable & ~phys_core_of(low_bit(spare));
+    if (others) SetThreadAffinityMask(GetCurrentThread(), static_cast<DWORD_PTR>(others));
+}
+
 void install_host_placement() {
-    std::string how = config_get_str("sched", "render_place", "off");
-    for (char& ch : how) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    const std::string how = configured_place();
     const bool log = config_get_bool("sched", "place_log", false);
     if (how == "off" && !log) return;
     std::thread(placer, how, log).detach();

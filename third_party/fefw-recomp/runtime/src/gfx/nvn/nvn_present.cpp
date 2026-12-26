@@ -135,8 +135,7 @@ void present_on_render_thread(Window* w, int index, bool again, const extras::Wa
     if (!t) return;
     if (!again) counters().presents.fetch_add(1, std::memory_order_relaxed);
     note_display_size(t->b.width, t->b.height);
-    // the freeze watchdog counts presented frames (and the test runner its frames); a frame shown again while the game waits on the player counts too
-    { NXFT("present.frame_tick"); diag_frame_tick(); }
+    diag_progress();                         // a present that shows nothing is still no freeze
     // A movie's pictures go to the player here as well as in its own calls: a player that waits on the output event is then woken by
     // the frame loop instead of depending on a signal only its previous call could have sent (the Switch 1 port's movie_tick).
     { NXFT("present.movie_tick"); media::movie_tick(); }
@@ -164,6 +163,9 @@ void present_on_render_thread(Window* w, int index, bool again, const extras::Wa
             frame_wait = lim->last_wait_ns();
         }
     }
+    // the freeze watchdog counts presented frames (and the test runner its frames); a frame shown again while the game waits on the player counts too.
+    // After the limiter: the time between two ticks is the frame time the player sees, and the game's time step follows it ([xc3] fps_follow)
+    { NXFT("present.frame_tick"); diag_frame_tick(); }
     const uint64_t frame_start = FrameLimiter::now_ns();
     if (!again) {
         const int64_t n = static_cast<int64_t>(counters().presents.load());

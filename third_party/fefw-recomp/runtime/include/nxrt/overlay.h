@@ -17,10 +17,11 @@
 
 namespace nxrt::gfx {
 
-// Background shader work (S24). The threads that compile pipeline parts publish how many jobs are waiting or running; while there are some
-// the overlay shows a small note ("Preparing shaders ..."). Any thread. [nvn] compile_note = false keeps the note off.
-void set_shader_backlog(int pending);
-int shader_backlog();
+// Shader work outside the render thread. Each source publishes how many jobs are waiting or running; while there are some the overlay shows a
+// progress bar with the count. Any thread. [nvn] compile_note = false keeps it off.
+enum class ShaderWork { Parts, Pipelines, Preparation };
+void set_shader_backlog(ShaderWork source, int pending);
+int shader_backlog();                                // of all sources
 
 // 3D ground navigation ribbon vertex & parameters (rendered by native Vulkan pass before ImGui, with depth occlusion).
 struct Ribbon3DVertex {

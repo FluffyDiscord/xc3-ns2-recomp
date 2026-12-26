@@ -6,6 +6,7 @@
 #include <volk.h>
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -25,7 +26,7 @@ bool tonemap_variant_wanted();
 bool sdr_deband_on();
 
 // True when `words` is the game's tone-map fragment shader (the structural match of hdr_tonemap_patch.h); cached by hash. Independent of the HDR scene.
-bool hdr_is_tonemap(const std::vector<uint32_t>& words, const std::string& hash);
+bool hdr_is_tonemap(const std::string& hash, const std::function<std::vector<uint32_t>()>& read_words);   // read_words: only for a hash asked the first time
 
 // True once a clipping LUT tone map (XC3) was given its HDR variant ([hdr] keep_highlights): the game's 8-bit post targets after it (the upscaler's
 // output, the window) are then made float16 so the highlights above 1 reach the output pass.

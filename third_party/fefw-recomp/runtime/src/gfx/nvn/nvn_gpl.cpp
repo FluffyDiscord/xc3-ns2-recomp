@@ -49,6 +49,7 @@
 #include "nxrt/config.h"
 #include "nxrt/ftrace.h"
 #include "nxrt/gauge.h"
+#include "nxrt/kernel.h"
 #include "nxrt/log.h"
 #include "nxrt/overlay.h"
 #include "nvn_gpu_internal.h"
@@ -81,7 +82,7 @@ struct Entry {
 
 std::mutex g_mu;
 std::condition_variable g_cv;
-bool g_inited = false, g_enabled = false, g_stop = false, g_lto = false, g_cold = true;
+bool g_inited = false, g_enabled = false, g_stop = false, g_lto = false, g_cold = false;
 std::atomic<bool> g_on{false};
 std::atomic<bool> g_discard{false};
 std::atomic<bool> g_prepare_cache{false};      // shader preparation keeps what it compiled in the pipeline cache file ([nvn] prepare_cache)
@@ -125,7 +126,11 @@ int g_fail_streak = 0;
 int g_running = 0;                         // jobs being built by the workers right now
 
 // Tells the overlay how much shader work is waiting (queued + running). Caller holds g_mu.
-void publish_backlog_locked() { nxrt::gfx::set_shader_backlog(static_cast<int>(g_exact_q.size() + g_hot_q.size() + g_pre_q.size() + g_cold_q.size() + g_up_q.size()) + g_running + g_up_running); }
+void publish_backlog_locked() {
+    const size_t cold = g_cold ? g_cold_q.size() : 0;        // never run otherwise
+    const size_t queued = g_exact_q.size() + g_hot_q.size() + g_pre_q.size() + cold + g_up_q.size();
+    nxrt::gfx::set_shader_backlog(nxrt::gfx::ShaderWork::Parts, static_cast<int>(queued) + g_running + g_up_running);
+}
 
 thread_local const GraphicsKey* t_link_key = nullptr;      // the draw being linked on this thread, for the log line of a slow part
 
@@ -206,21 +211,20 @@ std::string fo_key(const GraphicsKey& key) {
 }
 
 // ---- the four builders ------------------------------------------------------------------------------------------------------------
-VkPipeline create_part(VkGraphicsPipelineCreateInfo& gi, const char* what) {
+VkPipeline create_part(VkGraphicsPipelineCreateInfo& gi, const char* what, uint64_t file_key = 0) {
     gi.flags |= VK_PIPELINE_CREATE_LIBRARY_BIT_KHR;
     if (g_retain) gi.flags |= VK_PIPELINE_CREATE_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT;
     VkPipeline p = VK_NULL_HANDLE;
     const auto t0 = Clock::now();
-    const bool prepare_to_disk = g_discard.load(std::memory_order_relaxed) && g_prepare_cache.load(std::memory_order_relaxed);
-    const VkPipelineCache cache = g_discard.load(std::memory_order_relaxed)
-                                      ? (prepare_to_disk ? pipeline_cache_handle() : VK_NULL_HANDLE)
-                                      : pipeline_library_cache_handle();
-    const VkResult r = create_graphics_pipeline_tracked(vkdev(), cache, &gi, &p);
+    const bool preparing_driver_only = g_discard.load(std::memory_order_relaxed) && !g_prepare_cache.load(std::memory_order_relaxed);
+    const bool breaks_saving = device().gpu().vendor_id == 0x8086u;      // reading back library parts crashed the driver (issue #49)
+    const bool keep = !preparing_driver_only && !breaks_saving;
+    const VkResult r = create_graphics_pipeline(keep ? file_key : 0, gi, &p);
     if (r != VK_SUCCESS) {
         NXLOG_E(kTag, "pipeline part (%s) failed (%d)", what, static_cast<int>(r));
         return VK_NULL_HANDLE;
     }
-    note_pipeline_created(ms_since(t0), what, prepare_to_disk);
+    note_pipeline_created(ms_since(t0), what);
     return p;
 }
 
@@ -260,7 +264,8 @@ VkPipeline build_pre(VkShaderModule vs, VkShaderModule gs, const ProgLayout& pl,
     gi.pRasterizationState = &rs;
     gi.pDynamicState = pipeline_dynamic_state();
     gi.layout = pl.layout;
-    return create_part(gi, "pre-raster part");
+    const uint64_t raster = r.poly | static_cast<uint64_t>(r.clamp) << 8 | static_cast<uint64_t>(r.neg) << 16;
+    return create_part(gi, "pre-raster part", pipeline_file_key('P', {module_content_id(vs), gs ? module_content_id(gs) : 0, raster, pl.content_id}));
 }
 
 VkPipeline build_fs(VkShaderModule fs, const ProgLayout& pl) {
@@ -279,7 +284,7 @@ VkPipeline build_fs(VkShaderModule fs, const ProgLayout& pl) {
     gi.pDepthStencilState = &ds;
     gi.pDynamicState = pipeline_dynamic_state();
     gi.layout = pl.layout;
-    return create_part(gi, "fragment shader part");
+    return create_part(gi, "fragment shader part", pipeline_file_key('F', {module_content_id(fs), pl.content_id}));
 }
 
 VkPipeline build_vi(const GraphicsKey& key) {
@@ -458,7 +463,7 @@ void predict_int_attributes(GraphicsKey& k) {
     {
         std::lock_guard<std::mutex> lk(g_pred_mu);
         auto it = g_pred_cache.find(k.stage[0]);
-        if (it == g_pred_cache.end()) it = g_pred_cache.emplace(k.stage[0], spirv_predict_int_inputs(k.stage[0]->spirv)).first;
+        if (it == g_pred_cache.end()) it = g_pred_cache.emplace(k.stage[0], spirv_predict_int_inputs(spirv_of(*k.stage[0]))).first;
         slots = it->second;
     }
     const bool sg = g_pred_signed.load(std::memory_order_relaxed);
@@ -501,6 +506,7 @@ void run_job(const Job& j) {
 void worker_main() {
     log_set_thread_name("nvn-gpl");
     set_compile_thread_priority();
+    kernel::leave_render_core();
     for (;;) {
         Job j;
         {
@@ -550,6 +556,7 @@ void worker_main() {
 void upgrade_main() {
     log_set_thread_name("nvn-gpl-up");
     set_compile_thread_priority();
+    kernel::leave_render_core();
     for (;;) {
         UpJob j;
         {
@@ -574,8 +581,8 @@ void upgrade_main() {
                 if (device().features().attachment_feedback_loop_layout)
                     gi.flags |= VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
                 gi.layout = j.layout->layout;
-                if (create_graphics_pipeline_tracked(vkdev(), pipeline_library_cache_handle(), &gi, &p) != VK_SUCCESS) p = VK_NULL_HANDLE;
-                else note_pipeline_created(ms_since(t0), "optimised link", false);
+                if (create_graphics_pipeline(pipeline_file_key('U', {graphics_file_key(j.key)}), gi, &p) != VK_SUCCESS) p = VK_NULL_HANDLE;
+                else note_pipeline_created(ms_since(t0), "optimised link");
             } else {
                 p = build_graphics_pipeline(j.key, *j.layout);
             }
@@ -599,7 +606,7 @@ void init_once() {
     g_stop = false;
     g_enabled = config_get_bool("nvn", "gpl", true) && device().features().graphics_pipeline_library;
     g_lto = config_get_bool("nvn", "gpl_lto", false);
-    g_cold = config_get_bool("nvn", "gpl_cold", true);
+    g_cold = config_get_bool("nvn", "gpl_cold", false);
     {
         const std::string m = config_get_str("nvn", "gpl_upgrade", "whole");
         g_up_mode = (m == "off" || m == "false" || m == "0") ? UpMode::Off : (m == "lto") ? UpMode::Lto : UpMode::Whole;
@@ -640,6 +647,9 @@ void learn_raster(const RasterKey& r) {
 }
 
 }  // namespace
+
+void* compile_thread_handle() { return self_handle(); }
+void boost_compile_thread(void* thread) { boost_thread(thread); }
 
 void set_compile_thread_priority(bool background) {
 #if defined(_WIN32)
@@ -701,7 +711,7 @@ void gpl_program(const ShaderInfo* const stages[6], bool covered) {
     if (g_stop) return;
     ++g_stats.prog_set;
     // A program of one stage (Pokopia sets its vertex and fragment programs apart) says nothing about the pair a draw will use; the parts of
-    // the pairs the key file knows are built from boot (gpl_prebuild), new pairs when a draw first needs them.
+    // the pairs the key file knows are built with its keys (gpl_prebuild), new pairs when a draw first needs them.
     if (!stages[0] || !stages[1]) {
         ++g_stats.prog_single;
         return;
@@ -912,7 +922,8 @@ VkPipeline gpl_link(const GraphicsKey& key, const ProgLayout& layout, std::share
         if (device().features().attachment_feedback_loop_layout)
             gi.flags |= VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
         gi.layout = layout.layout;
-        const VkResult res = create_graphics_pipeline_tracked(vkdev(), pipeline_library_cache_handle(), &gi, &pipe);
+        const uint64_t file_key = g_lto ? pipeline_file_key('L', {graphics_file_key(key)}) : 0;      // a plain link compiles nothing
+        const VkResult res = create_graphics_pipeline(file_key, gi, &pipe);
         if (res != VK_SUCCESS) {
             pipe = VK_NULL_HANDLE;
             ok = false;
@@ -936,7 +947,7 @@ VkPipeline gpl_link(const GraphicsKey& key, const ProgLayout& layout, std::share
     g_fail_streak = 0;
     ++g_stats.linked;
     g_stats.link_ms += ms;
-    note_pipeline_created(ms, "linked pipeline", false);
+    note_pipeline_created(ms, "linked pipeline");
     if (up && g_up_mode != UpMode::Off && !g_stop) {
         UpJob j;
         j.key = key;
@@ -992,12 +1003,13 @@ void prebuild_parts(const GraphicsKey& key, const ProgLayout& pl) {
 }
 }  // namespace
 
-void gpl_prebuild(std::function<bool(GraphicsKey&, const ProgLayout*&)> resolve, bool front) {
+void gpl_prebuild(std::function<bool(GraphicsKey&, const ProgLayout*&)> resolve) {
     if (!gpl_active()) return;
     std::lock_guard<std::mutex> lk(g_mu);
     if (g_stop) return;
-    if (!front) ++g_stats.prebuild_jobs;
+    ++g_stats.prebuild_jobs;
     auto fn = [resolve = std::move(resolve)] {
+        const std::shared_lock<std::shared_mutex> stand_ins = use_stand_in_shaders();
         GraphicsKey k;
         const ProgLayout* pl = nullptr;
         if (!resolve(k, pl) || !pl) return;
@@ -1007,8 +1019,7 @@ void gpl_prebuild(std::function<bool(GraphicsKey&, const ProgLayout*&)> resolve,
         }
         prebuild_parts(k, *pl);
     };
-    if (front) g_pre_q.push_front(std::move(fn));
-    else g_pre_q.push_back(std::move(fn));
+    g_pre_q.push_front(std::move(fn));
     publish_backlog_locked();
     g_cv.notify_one();
 }
@@ -1092,7 +1103,10 @@ void gpl_progress_log() {
             static_cast<unsigned long long>(compute), compute_ms);
 }
 
-void program_bound(const ShaderInfo* const stages[6]) { gpl_program_bound(stages); }
+void program_bound(const ShaderInfo* const stages[6]) {
+    prewarm_program_bound(stages);
+    gpl_program_bound(stages);
+}
 
 GplStats gpl_stats() {
     std::lock_guard<std::mutex> lk(g_mu);
@@ -1154,7 +1168,7 @@ std::string hex16(uint64_t h) {
 
 // The state file next to the program list: which GPU and driver the preparation ran on and whether it finished. The key changes with the
 // GPU, the driver version, the pipeline cache UUID (a driver update changes it) and the version of the part scheme in this file.
-constexpr int kPrepareScheme = 2;
+constexpr int kPrepareScheme = 3;
 std::string prepare_key(uint64_t programs) {
     const VkPhysicalDeviceProperties& p = device().properties();
     char uuid[40];
@@ -1231,11 +1245,8 @@ bool gpl_prepare(const PrepareOptions& o, PrepareResult* res) {
     for (size_t base = 0; base < progs.size() && !cancel.load(); base += kBatch) {
         const size_t end = std::min(progs.size(), base + kBatch);
         std::atomic<size_t> next{base};
-        std::vector<const ShaderInfo*> used;
-        std::mutex used_mu;
         auto work = [&] {
             set_compile_thread_priority(false);
-            std::vector<const ShaderInfo*> mine;
             for (;;) {
                 if (cancel.load()) break;
                 const size_t i = next.fetch_add(1);
@@ -1248,8 +1259,6 @@ bool gpl_prepare(const PrepareOptions& o, PrepareResult* res) {
                     (gs && gs->stage != ShaderStage::Geometry)) {
                     missing.fetch_add(1);
                 } else {
-                    mine.push_back(vs); mine.push_back(fs);
-                    if (gs) mine.push_back(gs);
                     const ShaderInfo* st6[6] = {vs, fs, gs, nullptr, nullptr, nullptr};
                     const ProgLayout* pl = prog_layout(st6);
                     GraphicsKey k;
@@ -1274,8 +1283,6 @@ bool gpl_prepare(const PrepareOptions& o, PrepareResult* res) {
                 done.fetch_add(1);
                 report();
             }
-            std::lock_guard<std::mutex> lk(used_mu);
-            used.insert(used.end(), mine.begin(), mine.end());
         };
         std::vector<std::thread> pool;
         for (int t = 1; t < threads; ++t) pool.emplace_back(work);
@@ -1287,10 +1294,9 @@ bool gpl_prepare(const PrepareOptions& o, PrepareResult* res) {
             std::lock_guard<std::mutex> lk(g_mu);
             g_libs.clear();
         }
-        for (const ShaderInfo* si : used) shader_cache().release_stub_spirv(si);
+        shader_cache().release_stub_spirv();
     }
     g_discard.store(false);
-    if (g_prepare_cache.load() && !cancel.load()) pipeline_cache_save();
     if (o.progress) o.progress(done.load(), r.programs);
     r.fast_parts = g_prep_fast.load();
     r.prepared = prepared.load(); r.missing_shaders = missing.load(); r.failed = failed.load(); r.parts = parts.load();

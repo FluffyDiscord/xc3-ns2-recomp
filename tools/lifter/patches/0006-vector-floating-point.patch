@@ -1,0 +1,181 @@
+diff --git a/recomp/include/nxrecomp/fpexact.h b/recomp/include/nxrecomp/fpexact.h
+index 4e0550f..9142f10 100644
+--- a/recomp/include/nxrecomp/fpexact.h
++++ b/recomp/include/nxrecomp/fpexact.h
+@@ -27,8 +27,7 @@ static inline uint32_t recip_estimate(uint32_t a) {            /* a in 256..511
+ static inline uint32_t recip_sqrt_estimate(uint32_t a) {       /* a in 128..511 */
+     if (a < 256) a = a * 2 + 1;
+     else { a = (a >> 1) << 1; a = (a + 1) * 2; }
+-    uint32_t b = 512;
+-    while ((uint64_t)a * (b + 1) * (b + 1) < (1ull << 28)) b++;
++    uint32_t b = (uint32_t)sqrt((double)((1u << 28) - 1) / a);  /* the largest b with a * b * b < 2^28 */
+     return (b + 1) / 2;
+ }
+ 
+@@ -199,8 +198,12 @@ static inline int fp_snan64b(uint64_t b) { return fp_nan64b(b) && !(b & FP_QBIT6
+ static inline int fp_inf64b(uint64_t b) { return (b & 0x7fffffffffffffffull) == 0x7ff0000000000000ull; }
+ static inline int fp_zero64b(uint64_t b) { return (b & 0x7fffffffffffffffull) == 0; }
+ 
++/* The rules for a NaN result are rare and long: they stay out of line, keep the caller's registers and touch no memory, so the code
++ * around an operation is only the operation and its check. */
++#define FP_RARE static __attribute__((noinline, cold, const, preserve_all))
++
+ /* The NaN result for n operands (ARM order; unused operands are ignored). */
+-static inline float fp_nan_result32(int n, float x0, float x1, float x2) {
++FP_RARE float fp_nan_result32(int n, float x0, float x1, float x2) {
+     uint32_t op[3] = { fp_bits32(x0), fp_bits32(x1), fp_bits32(x2) };
+     uint32_t res = 0x7fc00000u;
+     int i, found = 0;
+@@ -208,7 +211,7 @@ static inline float fp_nan_result32(int n, float x0, float x1, float x2) {
+     for (i = 0; i < n && !found; i++) if (fp_nan32b(op[i])) { res = op[i]; found = 1; }
+     return fp_from_bits32(res);
+ }
+-static inline double fp_nan_result64(int n, double x0, double x1, double x2) {
++FP_RARE double fp_nan_result64(int n, double x0, double x1, double x2) {
+     uint64_t op[3] = { fp_bits64(x0), fp_bits64(x1), fp_bits64(x2) };
+     uint64_t res = 0x7ff8000000000000ull;
+     int i, found = 0;
+@@ -235,24 +238,22 @@ static inline double fp_abs64(double a) { return fp_from_bits64(fp_bits64(a) & 0
+ 
+ /* Fused n * m + a. NaN order is addend, n, m (measured on Unicorn, not the order of the operands in the encoding). A quiet
+  * NaN addend with an invalid product (inf * 0) gives the default NaN, not the addend. */
+-static inline float fp_fma32(float n, float m, float a) {
+-    float r = fmaf(n, m, a);
+-    if (r == r) return r;
++FP_RARE float fp_fma_nan_result32(float n, float m, float a) {
+     uint32_t bn = fp_bits32(n), bm = fp_bits32(m), ba = fp_bits32(a);
+     if (fp_nan32b(ba) && !fp_snan32b(ba) &&
+         ((fp_inf32b(bn) && fp_zero32b(bm)) || (fp_zero32b(bn) && fp_inf32b(bm))))
+         return fp_from_bits32(0x7fc00000u);
+     return fp_nan_result32(3, a, n, m);       /* the addend has the first place (Unicorn, probed), then n, then m */
+ }
+-static inline double fp_fma64(double n, double m, double a) {
+-    double r = fma(n, m, a);
+-    if (r == r) return r;
++static inline float fp_fma32(float n, float m, float a) { float r = fmaf(n, m, a); return r == r ? r : fp_fma_nan_result32(n, m, a); }
++FP_RARE double fp_fma_nan_result64(double n, double m, double a) {
+     uint64_t bn = fp_bits64(n), bm = fp_bits64(m), ba = fp_bits64(a);
+     if (fp_nan64b(ba) && !fp_snan64b(ba) &&
+         ((fp_inf64b(bn) && fp_zero64b(bm)) || (fp_zero64b(bn) && fp_inf64b(bm))))
+         return fp_from_bits64(0x7ff8000000000000ull);
+     return fp_nan_result64(3, a, n, m);
+ }
++static inline double fp_fma64(double n, double m, double a) { double r = fma(n, m, a); return r == r ? r : fp_fma_nan_result64(n, m, a); }
+ 
+ /* FPRecipStepFused (FRECPS) and FPRecipSqrtStepFused (FRSQRTS): the inf * 0 cases are fixed values, else a fused step. */
+ static inline float fp_recps32(float a, float b) {
+diff --git a/recomp/include/nxrecomp/neon.h b/recomp/include/nxrecomp/neon.h
+index 814f337..c48d3f2 100644
+--- a/recomp/include/nxrecomp/neon.h
++++ b/recomp/include/nxrecomp/neon.h
+@@ -77,9 +77,12 @@ static inline double f3d(int op, double acc, double a, double b, uint64_t *mask,
+     return 0;
+ }
+ 
+-/* Floating-point "three same": n elements, upper part of the destination cleared. */
+-static inline void v_f3v(V128 *d, const V128 *pn, const V128 *pm, int op, int dbl, int n) {
+-    V128 a = *pn, b = *pm, acc = *d, r;
++typedef float f32x4 __attribute__((vector_size(16)));
++typedef uint64_t u64x2 __attribute__((vector_size(16)));
++
++/* Floating-point "three same", element by element: n elements, upper part of the destination cleared. */
++static inline void v_f3v_elements(V128 *d, V128 a, V128 b, V128 acc, int op, int dbl, int n) {
++    V128 r;
+     r.d[0] = 0; r.d[1] = 0;
+     if (op == F_ADDP) {
+         if (dbl) { r.df[0] = fp_add64(a.df[0], a.df[1]); if (n == 2) r.df[1] = fp_add64(b.df[0], b.df[1]); }
+@@ -104,11 +107,64 @@ static inline void v_f3v(V128 *d, const V128 *pn, const V128 *pm, int op, int db
+     }
+     *d = r;
+ }
++FP_RARE f32x4 v_f3v_rare(uint64_t a0, uint64_t a1, uint64_t b0, uint64_t b1, uint64_t acc0, uint64_t acc1, int op, int n) {
++    V128 a, b, acc, r;
++    f32x4 result;
++    a.d[0] = a0; a.d[1] = a1; b.d[0] = b0; b.d[1] = b1; acc.d[0] = acc0; acc.d[1] = acc1;
++    v_f3v_elements(&r, a, b, acc, op, 0, n);
++    memcpy(&result, &r, 16);
++    return result;
++}
++
++/* The same. The common single-precision operations run on all lanes at once: a lane without a NaN has the IEEE result, the one the element path
++ * gives. A NaN in one of the n lanes sends the operation to the element path. */
++static inline void v_f3v_single(V128 *d, f32x4 a, f32x4 b, int op, int n) {
++    f32x4 acc, r;
++    memcpy(&acc, d, 16);
++    switch (op) {
++    case F_ADD: r = a + b; break;
++    case F_SUB: r = a - b; break;
++    case F_MUL: r = a * b; break;
++    case F_MLA: r = __builtin_elementwise_fma(a, b, acc); break;
++    case F_MLS: r = __builtin_elementwise_fma(-a, b, acc); break;
++    case F_RECPS: r = __builtin_elementwise_fma(-a, b, (f32x4){2, 2, 2, 2}); break;
++    case F_ADDP:
++        r = n == 4 ? __builtin_shufflevector(a, b, 0, 2, 4, 6) + __builtin_shufflevector(a, b, 1, 3, 5, 7)
++                   : __builtin_shufflevector(a, b, 0, 4, -1, -1) + __builtin_shufflevector(a, b, 1, 5, -1, -1);
++        break;
++    default: {
++        V128 x, y;
++        memcpy(&x, &a, 16); memcpy(&y, &b, 16);
++        v_f3v_elements(d, x, y, *d, op, 0, n);
++        return;
++    }
++    }
++    const int nan_lanes = __builtin_ia32_movmskps((f32x4)(r != r)) & ((1 << n) - 1);
++    if (__builtin_expect(nan_lanes != 0, 0)) {
++        const u64x2 x = (u64x2)a, y = (u64x2)b, z = (u64x2)acc;
++        r = v_f3v_rare(x[0], x[1], y[0], y[1], z[0], z[1], op, n);
++    } else if (n == 2) {
++        r = __builtin_shufflevector(r, (f32x4){0, 0, 0, 0}, 0, 1, 4, 5);
++    }
++    memcpy(d, &r, 16);
++}
++static inline void v_f3v(V128 *d, const V128 *pn, const V128 *pm, int op, int dbl, int n) {
++    f32x4 a, b;
++    if (dbl || n == 1) { v_f3v_elements(d, *pn, *pm, *d, op, dbl, n); return; }
++    memcpy(&a, pn, 16); memcpy(&b, pm, 16);
++    v_f3v_single(d, a, b, op, n);
++}
+ /* Same, with the second operand taken from one element of vm. */
+ static inline void v_f3e(V128 *d, const V128 *pn, const V128 *pm, int idx, int op, int dbl, int n) {
+-    V128 b;
+-    for (int i = 0; i < 4; i++) { if (dbl) b.df[i & 1] = pm->df[idx]; else b.f[i] = pm->f[idx]; }
+-    v_f3v(d, pn, &b, op, dbl, n);
++    if (dbl || n == 1) {
++        V128 b;
++        for (int i = 0; i < 4; i++) { if (dbl) b.df[i & 1] = pm->df[idx]; else b.f[i] = pm->f[idx]; }
++        v_f3v_elements(d, *pn, b, *d, op, dbl, n);
++        return;
++    }
++    f32x4 a, m;
++    memcpy(&a, pn, 16); memcpy(&m, pm, 16);
++    v_f3v_single(d, a, (f32x4){m[idx], m[idx], m[idx], m[idx]}, op, n);
+ }
+ 
+ enum { F1_ABS, F1_NEG, F1_SQRT, F1_RSQRTE, F1_RECPE, F1_SCVTF, F1_UCVTF, F1_CVTZS, F1_CVTZU,
+@@ -347,10 +403,22 @@ static inline void v_dup(V128 *d, uint64_t value, int sz, int n) {
+ }
+ 
+ static inline void v_ext(V128 *d, const V128 *pn, const V128 *pm, int imm, int q) {
+-    V128 a = *pn, b = *pm, r;
+-    int n = q ? 16 : 8;
+-    r.d[0] = 0; r.d[1] = 0;
+-    for (int i = 0; i < n; i++) r.b[i] = (imm + i < n) ? a.b[imm + i] : b.b[imm + i - n];
++    V128 r;
++    int bits = 8 * imm;
++    if (q && imm && imm % 4 == 0) {
++        f32x4 a, b, t;
++        memcpy(&a, pn, 16); memcpy(&b, pm, 16);
++        t = imm == 4 ? __builtin_shufflevector(a, b, 1, 2, 3, 4) : imm == 8 ? __builtin_shufflevector(a, b, 2, 3, 4, 5) : __builtin_shufflevector(a, b, 3, 4, 5, 6);
++        memcpy(&r, &t, 16);
++    } else if (q) {
++        unsigned __int128 a, b;
++        memcpy(&a, pn, 16); memcpy(&b, pm, 16);
++        if (imm) a = (a >> bits) | (b << (128 - bits));
++        memcpy(&r, &a, 16);
++    } else {
++        r.d[0] = imm ? (pn->d[0] >> bits) | (pm->d[0] << (64 - bits)) : pn->d[0];
++        r.d[1] = 0;
++    }
+     *d = r;
+ }
+ 

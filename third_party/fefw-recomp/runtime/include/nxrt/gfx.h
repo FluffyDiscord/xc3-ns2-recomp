@@ -127,6 +127,7 @@ struct DeviceFeatures {
     bool depth_bias_control_force_unorm = false;   // VK_EXT_depth_bias_control (depthBiasControl + leastRepresentableValueForceUnormRepresentation)
     bool early_and_late_fragment_tests_amd = false;
     bool attachment_feedback_loop_layout = false;
+    bool dynamic_rendering_local_read = false;   // VK_KHR_dynamic_rendering_local_read (a barrier may stay inside a dynamic render pass)
     bool extended_dynamic_state3 = false, vertex_input_dynamic_state = false;
     bool graphics_pipeline_library = false;   // VK_EXT_graphics_pipeline_library (pipelines linked from separately compiled parts, S24)
     bool external_memory_host = false, push_descriptor = false;
@@ -161,6 +162,13 @@ struct DeviceLimitsExt {
     uint32_t max_compute_workgroup_subgroups = 0;
     VkShaderStageFlags required_subgroup_size_stages = 0;
     uint32_t max_memory_allocation_count = 0;
+};
+
+// What the GPU was about to run, for the device-lost report: printf format with up to seven %u and the shader's hash, both kept for life.
+struct Checkpoint {
+    const char* format = nullptr;
+    uint32_t values[7] = {};
+    const char* shader = nullptr;
 };
 
 class Device {
@@ -219,7 +227,7 @@ public:
     bool device_lost() const;
     bool note_device_lost(VkResult r, const char* where);
     std::string query_device_fault() const;
-    void cmd_checkpoint(VkCommandBuffer cb, const char* tag) const;
+    void cmd_checkpoint(VkCommandBuffer cb, const Checkpoint& checkpoint) const;
     std::string query_checkpoints() const;
 
     void set_name(VkObjectType type, uint64_t handle, const char* name);     // VK_EXT_debug_utils, no-op without it

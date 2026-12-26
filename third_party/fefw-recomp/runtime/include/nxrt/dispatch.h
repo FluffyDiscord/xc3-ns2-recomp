@@ -3,6 +3,7 @@
 // host functions: imports, run-time handed-out function pointers). The generated code's call_indirect() lands here.
 // Pattern from smo-recomp runtime/core/hostrt.c (fn hash, hostfn_address) and SuperMarioWonderRecomp loader.cpp (thunks).
 #pragma once
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -15,6 +16,9 @@ namespace nxrt {
 // ---- lifted functions ----------------------------------------------------------------------------------------------
 // Registration may happen at any time (module load); lookups are lock free and safe against concurrent registration.
 void fn_register(uint64_t guest_addr, GuestFn fn);
+namespace detail {
+extern std::atomic<uint32_t> g_fn_epoch;   // goes up when a registered function is replaced
+}  // namespace detail
 GuestFn fn_lookup(uint64_t guest_addr);
 size_t fn_count();
 void fn_clear();                                  // tests only: no thread may be inside a lookup

@@ -34,7 +34,7 @@ Default controls (`controls.ini`, `[bindings.all]`):
 
 | setting | where | meaning |
 |---|---|---|
-| `[xc3] fps` | `nxrt.ini` | frame-rate target (60) |
+| `[xc3] fps` | `nxrt.ini` | frame rate: `30` or `60` (default); higher values have no effect, because the game holds itself at 60 |
 | `[gfx] present_mode` | `nxrt.ini` | `fifo` (default), `fifo_relaxed` for VRR |
 | `[dlss] upscaler` | `nxrt.ini` | `taau` (default), `fsr3` or `dlss` |
 | `[upscale] render_quality` | `nxrt.ini` | internal resolution: `native`, `quality`, ... (the F1 page writes it) |

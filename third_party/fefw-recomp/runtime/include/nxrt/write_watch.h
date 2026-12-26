@@ -22,6 +22,9 @@ namespace nxrt::mem::ww {
 
 struct Region;
 
+// Largest host reservation of MapPhysicalMemory (svc_memory.cpp), aligned to its size: what one GetWriteWatch query covers.
+constexpr uint64_t kWatchBlock = 2ull << 20;
+
 // A region over [addr, addr + size) (page aligned down/up). Null when the range is not inside the heap's primary view or the tracker is
 // unavailable. Any thread; the region has one owner thread for the calls below marked "owner".
 Region* region_create(uint64_t addr, uint64_t size);

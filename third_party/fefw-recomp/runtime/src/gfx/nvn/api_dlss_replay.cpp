@@ -23,6 +23,7 @@
 #include <string>
 #include <vector>
 
+#include "../command_recorder.h"
 #include "api_dlss.h"
 #include "extras/framegen.h"
 #include "extras/framewarp.h"
@@ -664,7 +665,10 @@ bool run_sdk(Frame& f, Upscaler u, NetGpu& n, const DlssEval& e, const extras::T
     tf.sharpness = settings().sharpness;
     static const float kIdentity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     for (float* m : {tf.view_to_clip, tf.clip_to_view, tf.clip_to_prev_clip, tf.prev_clip_to_clip}) std::memcpy(m, kIdentity, sizeof kIdentity);
-    if (!be->evaluate(f.cb, tf)) return false;
+    {
+        const gfx::recorder::DirectScope direct;
+        if (!be->evaluate(f.cb, tf)) return false;
+    }
     gpu::memory_barrier(f.cb);
     if (extras::framewarp_requested()) gpu::fw_note_depth(n.sdk[1].img.image, in, tf.depth_inverted);
     // SDK upscalers (notably FSR 4.1.2, issue #96) may leave output.a = 0.0. XC3's DLSS output
@@ -707,6 +711,7 @@ void feed_framegen(Frame& f, NetGpu& n, const extras::TaauPrepFrame& prep, VkExt
     fi.reset = reset;
     fi.depth_inverted = depth_inverted;
     fi.flip_y = gpu::window_origin_mode() == NVN_WINDOW_ORIGIN_MODE_LOWER_LEFT;
+    const gfx::recorder::DirectScope direct;
     extras::framegen_inputs(&device(), f.cb, fi);
     gpu::fg_note_eval();
 }

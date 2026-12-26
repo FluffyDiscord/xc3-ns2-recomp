@@ -5,6 +5,7 @@
 // the same pages. Measured on the RTX 3080 and the UHD 770 with MapViewOfFile views: imports work with 4096-byte alignment,
 // and GPU writes are visible through every view of the section.
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -753,11 +754,32 @@ bool arm_in_budget() {
     return false;
 }
 
+std::atomic<uint64_t> g_arms{0};     // @invariant raised after the pages became valid, never before: a write noted in between must be noted again
+
 bool arm_timed(mem::ww::Region* r, uint64_t first, uint64_t count) {
     const auto t0 = std::chrono::steady_clock::now();
     const bool ok = mem::ww::arm(r, first, count);
+    g_arms.fetch_add(1, std::memory_order_release);
     g_arm_spent_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
     return ok;
+}
+
+struct NotedWrite {
+    uint64_t mirror_id = 0;
+    uint64_t first = 0;
+    uint64_t last = 0;
+    uint64_t serial = 0;
+    uint64_t arms = 0;
+};
+std::array<NotedWrite, 8> g_noted_writes;     // the latest page ranges marked as written by the GPU
+size_t g_next_noted_write = 0;
+
+// XC3 binds storage buffers of 100 MiB for one draw after the other: marking 25,000 pages again changes nothing until a page is armed.
+bool already_noted(const NotedWrite& write) {
+    return std::any_of(g_noted_writes.begin(), g_noted_writes.end(), [&](const NotedWrite& noted) {
+        const bool same_state = noted.mirror_id == write.mirror_id && noted.serial == write.serial && noted.arms == write.arms;
+        return same_state && noted.first <= write.first && write.last <= noted.last;
+    });
 }
 
 std::atomic<int64_t> g_st_dev_binds{0}, g_st_host_binds{0}, g_st_copied{0}, g_st_hot{0}, g_st_live_bytes{0};
@@ -1636,7 +1658,7 @@ bool cap_at_submit() {
     static const bool on = config_get_str("nvn", "mirror_capture_at", "submit") != "replay";
     return on;
 }
-constexpr uint64_t kArenaBytes = 8ull << 20;
+constexpr uint64_t kArenaBytes = 2ull << 20;
 struct CapArena { gfx::Buffer buf; uint64_t used = 0; };
 std::mutex g_arena_mu;
 std::vector<CapArena*> g_arena_free;     // g_arena_mu: kArenaBytes arenas no submission uses any more
@@ -2171,6 +2193,8 @@ bool note_gpu_write(uint64_t gpu_address, uint64_t size, int use) {
     if (off >= pg->size) return false;
     const uint64_t first = off / kPageBytes, last = std::min<uint64_t>((off + size - 1) / kPageBytes, m.npages - 1);
     g_wr_calls[use % 6]++;
+    const NotedWrite write{m.cap_id, first, last, current_serial(), g_arms.load(std::memory_order_acquire)};
+    if (already_noted(write)) return false;
     g_wr_pages[use % 6] += static_cast<int64_t>(last - first + 1);
     // word by word (page by page this was ~3.5 % of the render thread: draws note their storage buffers, MiBs each; notes/rt.md)
     const bool stale = mem::ww::any_valid(m.ww, first, last - first + 1);
@@ -2201,17 +2225,16 @@ bool note_gpu_write(uint64_t gpu_address, uint64_t size, int use) {
             p += block;
         }
     }
-    mem::ww::invalidate(m.ww, first, last - first + 1);
-    {
-        const uint64_t ser = current_serial();
-        for (uint64_t p = first; p <= last; ++p) m.gpu_wr[static_cast<size_t>(p)] = ser;
-    }
+    if (stale) mem::ww::invalidate(m.ww, first, last - first + 1);
+    std::fill(m.gpu_wr.begin() + static_cast<ptrdiff_t>(first), m.gpu_wr.begin() + static_cast<ptrdiff_t>(last + 1), write.serial);
     for (uint64_t p = first; p <= last;) {
         const uint64_t lo = p & 63, hi = std::min<uint64_t>(64, lo + (last + 1 - p));
         const uint64_t mask = (hi - lo == 64) ? ~uint64_t{0} : (((uint64_t{1} << (hi - lo)) - 1) << lo);
         m.want[static_cast<size_t>(p >> 6)] &= ~mask;
         p += hi - lo;
     }
+    g_noted_writes[g_next_noted_write] = write;
+    g_next_noted_write = (g_next_noted_write + 1) % g_noted_writes.size();
     return stale;
 }
 

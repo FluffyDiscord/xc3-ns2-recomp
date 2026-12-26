@@ -61,7 +61,6 @@ $missing = Resolve-Under (Get-Cfg 'run/missing')
 $logs = Resolve-Under (Get-Cfg 'run/logs')
 $gf = if ($Headless) { 'headless' } else { Get-Cfg 'run/gfx' 'window' }
 $fps = if ($Fps -gt 0) { $Fps } else { [int](Get-Cfg 'run/fps' '60') }
-$hz = [int](Get-Cfg 'run/hz' '60')
 if (-not (Test-Path -LiteralPath $exe)) { throw "no exe at $exe (build it first: tools\build\build-release.ps1; the monolithic diagnostic exe is tools\build\build-boot.ps1)" }
 if (-not (Test-Path -LiteralPath $cwd)) { throw "no working directory at $cwd" }
 foreach ($d in $logs, $missing, $save) { if ($d) { New-Item -ItemType Directory -Force -Path $d | Out-Null } }
@@ -101,7 +100,6 @@ if ($Env -is [System.Collections.IDictionary]) {
 }
 foreach ($k in $envPairs.Keys) { Set-Item -Path ('env:' + $k) -Value $envPairs[$k] }
 $env:NXRT_XC3_FPS = "$fps"
-$env:NXRT_NVN_PRESENT_INTERVAL_HZ = "$hz"
 $env:NXRT_FS_ROMFS = $romfs
 $env:NXRT_FS_SAVE_DIR = $save
 $env:NXRT_AOC_DIR = $dlc

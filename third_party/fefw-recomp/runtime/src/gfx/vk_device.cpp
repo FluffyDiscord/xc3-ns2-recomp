@@ -4,6 +4,7 @@
 // Ideas taken from SuperMarioWonderRecomp (MIT) docs/nvn/DEBUG-2.md #69 (ASTC on NVIDIA desktop) and #70 (iGPU listed first):
 // the checks and the GPU rule are written from scratch, see docs/S4b.md.
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <cmath>
@@ -14,8 +15,8 @@
 #include <memory>
 #include <mutex>
 #include <tuple>
-#include <unordered_map>
 
+#include "command_recorder.h"
 #include "nxrt/config.h"
 #include "nxrt/diag.h"
 #include "nxrt/gauge.h"
@@ -282,13 +283,13 @@ struct Device::Impl {
     std::mutex first_error_mu;
     std::string first_error;
 
-    // sticky device-lost latch + cached VK_EXT_device_fault string + interned NV checkpoint tags
+    // sticky device-lost latch + cached VK_EXT_device_fault string + ring of the latest NV checkpoints
     std::atomic<bool> device_lost{false};
     std::mutex fault_mu;
     std::string fault_text;
     bool fault_queried = false;
-    std::mutex cp_mu;
-    std::unordered_map<std::string, std::unique_ptr<char[]>> cp_intern;
+    std::array<Checkpoint, 16384> checkpoints;
+    std::atomic<uint32_t> next_checkpoint{0};
 
     // image-format cache
     struct Key {
@@ -793,6 +794,8 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT afbl = {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES_EXT};
     const bool x_fbl = add_ext(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME, &afbl);
+    VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR adrlr = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR};
+    const bool x_drlr = add_ext(VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME, &adrlr);
     // VK_EXT_device_fault: when the GPU drops the device, the driver can say what it was executing and at which address,
     // instead of only the -4 the submit returned (nvn_gpu.cpp device_fault_text). The feature struct goes into the
     // availability chain with the others, so nothing is enabled that the physical device does not report (issue 10).
@@ -864,6 +867,7 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     features_.fragment_shader_interlock = x_fsi && afsi.fragmentShaderPixelInterlock;
     features_.early_and_late_fragment_tests_amd = x_eal && aeal.shaderEarlyAndLateFragmentTests;
     features_.attachment_feedback_loop_layout = x_fbl && afbl.attachmentFeedbackLoopLayout;
+    features_.dynamic_rendering_local_read = x_drlr && adrlr.dynamicRenderingLocalRead;
     features_.depth_clip_control = x_dcc && adcc.depthClipControl;
     features_.depth_clip_enable = x_dce && adce.depthClipEnable;
     features_.provoking_vertex_last = x_pv && apv.provokingVertexLast;
@@ -973,6 +977,7 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
         vkGetDeviceProcAddr = sl_gdpa;
     }
     volkLoadDevice(device_);
+    recorder::install(config_get_bool("nvn", "render_threads", true));
     vkGetDeviceQueue(device_, queue_family_, 0, &queue_);
     if (fg_queues) extras::ffx_fg_install(*this, fg_queues);
     if (warp_queues) vkGetDeviceQueue(device_, queue_family_, 1 + fg_queues, &present_queue_);
@@ -1363,6 +1368,7 @@ bool Device::submit_once(const std::function<void(VkCommandBuffer)>& fn) {
 
 void Device::wait_idle() {
     if (!device_ || device_lost()) return;
+    recorder::drain();
     VkResult r = VK_SUCCESS;
     {
         std::lock_guard<std::mutex> ql(queue_mutex_);
@@ -1470,25 +1476,12 @@ std::string Device::query_device_fault() const {
     return impl_->fault_text;
 }
 
-void Device::cmd_checkpoint(VkCommandBuffer cb, const char* tag) const {
-    if (!impl_ || !features_.device_diagnostic_checkpoints || !vkCmdSetCheckpointNV || !cb || !tag || !*tag || device_lost()) return;
-    const char* stable = nullptr;
-    {
-        std::lock_guard<std::mutex> lk(impl_->cp_mu);
-        auto it = impl_->cp_intern.find(tag);
-        if (it != impl_->cp_intern.end()) {
-            stable = it->second.get();
-        } else if (impl_->cp_intern.size() < 4096) {
-            const size_t n = std::strlen(tag) + 1;
-            auto buf = std::make_unique<char[]>(n);
-            std::memcpy(buf.get(), tag, n);
-            stable = buf.get();
-            impl_->cp_intern.emplace(tag, std::move(buf));
-        } else {
-            stable = "<checkpoint-cap>";
-        }
-    }
-    vkCmdSetCheckpointNV(cb, stable);
+void Device::cmd_checkpoint(VkCommandBuffer cb, const Checkpoint& checkpoint) const {
+    if (!impl_ || !features_.device_diagnostic_checkpoints || !vkCmdSetCheckpointNV || !cb || device_lost()) return;
+    const uint32_t index = impl_->next_checkpoint.fetch_add(1, std::memory_order_relaxed);
+    Checkpoint& kept = impl_->checkpoints[index % impl_->checkpoints.size()];
+    kept = checkpoint;
+    vkCmdSetCheckpointNV(cb, &kept);
 }
 
 std::string Device::query_checkpoints() const {
@@ -1502,10 +1495,15 @@ std::string Device::query_checkpoints() const {
     vkGetQueueCheckpointDataNV(queue_, &n, cp.data());
     std::string out;
     for (uint32_t i = 0; i < n; ++i) {
-        const char* m = static_cast<const char*>(cp[i].pCheckpointMarker);
+        const auto* checkpoint = static_cast<const Checkpoint*>(cp[i].pCheckpointMarker);
+        char text[160] = "(null)";
+        if (checkpoint && checkpoint->format) {
+            const uint32_t* v = checkpoint->values;
+            std::snprintf(text, sizeof text, checkpoint->format, v[0], v[1], v[2], v[3], v[4], v[5], v[6]);
+        }
+        const char* shader = checkpoint && checkpoint->shader ? checkpoint->shader : "";
         char buf[256];
-        std::snprintf(buf, sizeof buf, "%sstage 0x%x: %s", out.empty() ? "" : "; ",
-                      static_cast<unsigned>(cp[i].stage), m ? m : "(null)");
+        std::snprintf(buf, sizeof buf, "%sstage 0x%x: %s %.8s", out.empty() ? "" : "; ", static_cast<unsigned>(cp[i].stage), text, shader);
         out += buf;
     }
     return out;

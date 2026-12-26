@@ -282,10 +282,8 @@ fn package_command(app: &Path, dir: &Path, exe: &Path) -> Command {
     if let Some(lang) = ini_value(dir, "system", "language") {
         c.env("NXRT_SYSTEM_LANGUAGE", lang);
     }
-    // launch.env may lock NXRT_XC3_FPS=60 and NXRT_NVN_PRESENT_INTERVAL_HZ=60 by default; let [xc3] fps = 0/30 win here.
-    let (xc3_fps, present_hz) = fps_env_for_dir(dir);
-    c.env("NXRT_XC3_FPS", xc3_fps)
-        .env("NXRT_NVN_PRESENT_INTERVAL_HZ", present_hz);
+    // launch.env may lock NXRT_XC3_FPS=60 by default; let [xc3] fps = 0/30 win here.
+    c.env("NXRT_XC3_FPS", fps_env_for_dir(dir));
     // The engine links the game's files into <install>/game/romfs and <install>/game/dlc/<title id>/romfs (setup step ingest);
     // the add-on content is mandatory for this game (it is mounted as aoc1), so both are always handed over.
     c.env("NXRT_FS_ROMFS", dir.join("game").join("romfs"))
@@ -327,11 +325,10 @@ pub fn start(app: &AppHandle, p: &crate::setup::Paths, launcher_dir: &Path, mini
         // leading NAME=value words are environment variables, as in a shell (there is none in between here)
         let n = runner.iter().take_while(|w| w.split_once('=').is_some_and(|(k, _)| !k.is_empty() && !k.contains('/'))).count();
         let (assign, _words) = runner.split_at(n);
-        let present_hz = fps_env_for_dir(&dir).1;
         let mut cmd = match &script {
             Some(script) => {
                 let mut c = Command::new("cmd.exe");
-                c.args(["/d", "/c"]).arg(script).args(["-PresentHz", &present_hz]);
+                c.args(["/d", "/c"]).arg(script);
                 c
             }
             None => package_command(&payload, &dir, &exe),
@@ -439,18 +436,15 @@ fn ini_value(dir: &Path, section: &str, key: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
-/// Maps [xc3] fps in nxrt.ini to (NXRT_XC3_FPS, NXRT_NVN_PRESENT_INTERVAL_HZ).
-fn fps_env_for_dir(dir: &Path) -> (String, String) {
+/// Maps [xc3] fps in nxrt.ini to NXRT_XC3_FPS (0: the console's 30).
+fn fps_env_for_dir(dir: &Path) -> String {
     match ini_value(dir, "xc3", "fps").as_deref() {
-        Some("0") | Some("30") => ("0".into(), "30".into()),
+        Some("0") | Some("30") => "0".into(),
         Some(v) => match v.parse::<u32>() {
-            Ok(n) if (31..=240).contains(&n) => {
-                let s = n.to_string();
-                (s.clone(), s)
-            }
-            _ => ("60".into(), "60".into()),
+            Ok(n) if (31..=240).contains(&n) => n.to_string(),
+            _ => "60".into(),
         },
-        None => ("60".into(), "60".into()),
+        None => "60".into(),
     }
 }
 
@@ -721,20 +715,20 @@ mod tests {
     }
 
     #[test]
-    fn ini_fps_maps_to_30_or_60_hz() {
+    fn ini_fps_maps_to_the_game_rate() {
         let dir = std::env::temp_dir().join(format!("xc3-play-fps-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let ini = dir.join(crate::settings::GAME_INI);
-        assert_eq!(fps_env_for_dir(&dir), ("60".into(), "60".into()));
+        assert_eq!(fps_env_for_dir(&dir), "60");
         std::fs::write(&ini, "[xc3]\nfps = 0\n").unwrap();
-        assert_eq!(fps_env_for_dir(&dir), ("0".into(), "30".into()));
+        assert_eq!(fps_env_for_dir(&dir), "0");
         std::fs::write(&ini, "[xc3]\nfps = 30\n").unwrap();
-        assert_eq!(fps_env_for_dir(&dir), ("0".into(), "30".into()));
+        assert_eq!(fps_env_for_dir(&dir), "0");
         std::fs::write(&ini, "[xc3]\nfps = 90\n").unwrap();
-        assert_eq!(fps_env_for_dir(&dir), ("90".into(), "90".into()));
+        assert_eq!(fps_env_for_dir(&dir), "90");
         std::fs::write(&ini, "[xc3]\nfps = 120\n").unwrap();
-        assert_eq!(fps_env_for_dir(&dir), ("120".into(), "120".into()));
+        assert_eq!(fps_env_for_dir(&dir), "120");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

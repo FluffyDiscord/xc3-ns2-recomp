@@ -3,6 +3,8 @@
 // adapted from SuperMarioWonderRecomp runtime/src/kernel.cpp svc_impl (MIT, Copyright (c) 2026 BelmanteGu; see THIRD_PARTY_NOTICES.md).
 // Argument registers (AArch64): see include/nxrt/svc.h.
 #include <windows.h>
+#include <intrin.h>
+#include <x86intrin.h>
 
 #include <algorithm>
 #include <cstring>
@@ -77,10 +79,22 @@ void svc_start_thread(::Ctx* c) { svc_ret(c, thread_start(static_cast<uint32_t>(
 
 void svc_exit_thread(::Ctx*) { thread_exit(); }
 
+// A thread that yields again and again polls for work of other threads. XC3's main thread does so for milliseconds a frame and takes the job
+// queues' mutexes in every round: each round pauses longer, up to 131072 TSC ticks (28 us at 4.7 GHz), and one with work in it starts over.
+void yield_while_polling() {
+    thread_local uint64_t last_return = 0;
+    thread_local uint64_t pause = 0;
+    const bool is_polling = __rdtsc() - last_return < 524288;
+    pause = is_polling ? std::clamp<uint64_t>(pause * 2, 2048, 131072) : 0;
+    yield_host();
+    if (pause) pause_until_tsc(__rdtsc() + pause);
+    last_return = __rdtsc();
+}
+
 void svc_sleep_thread(::Ctx* c) {              // x0 ns (0, -1, -2 = yield variants)
     int64_t ns = static_cast<int64_t>(X(c, 0));
     if (ns > 0) sleep_ns(ns);
-    else yield_host();
+    else yield_while_polling();
 }
 
 void svc_get_thread_priority(::Ctx* c) {       // w1 handle -> w1 priority

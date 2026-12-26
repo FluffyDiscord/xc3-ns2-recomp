@@ -26,6 +26,7 @@
 #include <unordered_set>
 #include <intrin.h>
 
+#include "../command_recorder.h"
 #include "nxrt/config.h"
 #include "nxrt/diag.h"
 #include "nxrt/frame_limiter.h"
@@ -1541,13 +1542,9 @@ bool ensure_pass(bool depth_ro = false, bool writes = false, bool depth_general 
     }
     (void)last;
     gstamp("pass setup");
-    if (device().features().device_diagnostic_checkpoints) {
-        char cp[96];
-        std::snprintf(cp, sizeof cp, "pass %ux%u c%u:%u d:%u", extent.width, extent.height,
-                      S.ncolor, S.ncolor ? static_cast<unsigned>(P.color_fmt[0]) : 0u,
-                      have_depth ? static_cast<unsigned>(P.depth_fmt) : 0u);
-        device().cmd_checkpoint(F->cb, cp);
-    }
+    device().cmd_checkpoint(F->cb, {"pass %ux%u c%u:%u d:%u",
+                                    {extent.width, extent.height, S.ncolor, S.ncolor ? static_cast<uint32_t>(P.color_fmt[0]) : 0u,
+                                     have_depth ? static_cast<uint32_t>(P.depth_fmt) : 0u}});
     vkCmdBeginRendering(F->cb, &ri);
     P.open = true;
     ++g_pass_serial;                // [nvn] pipe_skip: the targets of this pass are stamped at its first draw
@@ -2231,7 +2228,20 @@ struct FbClone {
     uint64_t last = 0;                                     // serial of the last submission that used the copy
 };
 std::unordered_map<Texture*, FbClone> g_fb_clone;          // attachment -> its copy (same shape, no storage in game memory)
-std::unordered_map<Texture*, Texture*> g_fb_use;           // attachment -> the copy the current draw samples
+class TextureSwaps {                                       // a handful of entries at most: a flat list keeps its memory from draw to draw
+public:
+    void clear() { entries_.clear(); }
+    void add(const Texture* texture, Texture* replacement) { entries_.push_back({texture, replacement}); }
+    Texture* find(const Texture* texture) const {
+        for (const auto& [from, to] : entries_)
+            if (from == texture) return to;
+        return nullptr;
+    }
+
+private:
+    std::vector<std::pair<const Texture*, Texture*>> entries_;
+};
+TextureSwaps g_fb_use;                                     // attachment -> the copy the current draw samples
 std::unordered_set<Texture*> g_fb_valid;                   // attachments whose FbClone snapshot is reusable across consecutive barrier-free feedback draws
 bool g_fb_seen = false;                                    // the last check found a feedback binding: check every draw until it goes away
 // [nvn] fb_memo (round 45): the scan below is the replay's largest remaining cost (~2.2 us/draw, 31% of setup) because the engine
@@ -2357,10 +2367,10 @@ void feedback_prepare(const ProgLayout& pl) {
                 NXLOG_I(kTag, "fb_debug: fs %s binding set%u b%u tex t%s gpu %d feedback %d samples %u used %d ncolor %u",
                         S.stage[kFragment]->hash.c_str(), d.set, d.binding, r.tex ? std::to_string(r.tex->id).c_str() : "-",
                         r.tex ? (tex_gpu(r.tex) ? 1 : 0) : -1, feedback ? 1 : 0,
-                        r.tex ? r.tex->b.samples : 0u, r.tex ? (g_fb_use.count(r.tex) ? 1 : 0) : -1, S.ncolor);
+                        r.tex ? r.tex->b.samples : 0u, r.tex ? (g_fb_use.find(r.tex) ? 1 : 0) : -1, S.ncolor);
             }
         }
-        if (!matches_rt || !tex_gpu(r.tex) || r.tex->b.samples > 1 || g_fb_use.count(r.tex)) continue;
+        if (!matches_rt || !tex_gpu(r.tex) || r.tex->b.samples > 1 || g_fb_use.find(r.tex)) continue;
         any = true;
         // Hardware zero-copy feedback loop (VK_EXT_attachment_feedback_loop_layout): matches Switch NVN's
         // ORDER_FRAGMENTS_TILED | INVALIDATE_TEXTURE (0x14) semantics for opaque G-Buffer self-sampling (e.g. Torna's
@@ -2402,11 +2412,11 @@ void feedback_prepare(const ProgLayout& pl) {
                 for (uint32_t i = 0; i < S.ncolor; ++i) {
                     if (shares_image(r.tex, S.color_tex[i].get())) g_color_feedback |= (1u << i);
                 }
-                g_fb_use[r.tex] = r.tex;
+                g_fb_use.add(r.tex, r.tex);
                 {
-                    static std::set<std::string> told_hw;
+                    static std::unordered_set<const ShaderInfo*> told_hw;
                     const char* fsh = S.stage[kFragment] ? S.stage[kFragment]->hash.c_str() : "-";
-                    if (told_hw.insert(fsh).second)
+                    if (told_hw.insert(S.stage[kFragment]).second)
                         NXLOG_I(kTag, "feedback loop (hw): fs %s samples its own colour attachment %u (%s %dx%d) in-place (zero copy)", fsh, r.tex->id,
                                 r.tex->fmt ? r.tex->fmt->name : "?", r.tex->b.width, r.tex->b.height);
                 }
@@ -2420,7 +2430,7 @@ void feedback_prepare(const ProgLayout& pl) {
         // the snapshot taken before the first draw — matching console texture-cache semantics and avoiding ~96 full-screen
         // 1440p copies and 5-MRT pass breaks per frame (~30 ms GPU saved in Uraya).
         if (fb_reuse && g_fb_valid.count(r.tex)) {
-            g_fb_use[r.tex] = c;
+            g_fb_use.add(r.tex, c);
             continue;
         }
         if (tex_vk_format(r.tex) != tex_vk_format(c)) continue;
@@ -2441,11 +2451,11 @@ void feedback_prepare(const ProgLayout& pl) {
         tex_mark_gpu_written(c);
         tex_transition(c, *F, tex_sampled_layout(c));
         g_fb_valid.insert(r.tex);
-        g_fb_use[r.tex] = c;
+        g_fb_use.add(r.tex, c);
         {   // one line per fragment shader that samples its own colour attachment (HANDOVER 51: which draws the copy covers)
-            static std::set<std::string> told;
+            static std::unordered_set<const ShaderInfo*> told;
             const char* fsh = S.stage[kFragment] ? S.stage[kFragment]->hash.c_str() : "-";
-            if (told.insert(fsh).second)
+            if (told.insert(S.stage[kFragment]).second)
                 NXLOG_I(kTag, "feedback copy: fs %s samples its own colour attachment %u (%s %dx%d): the copy is bound for this draw", fsh, r.tex->id,
                         r.tex->fmt ? r.tex->fmt->name : "?", r.tex->b.width, r.tex->b.height);
         }
@@ -2592,7 +2602,7 @@ void prepare_textures(const ProgLayout& pl) {
                 static std::unordered_map<const ShaderInfo*, bool> s_atomic_scaled;
                 auto it = s_atomic_scaled.find(d.shader);
                 if (it == s_atomic_scaled.end())
-                    it = s_atomic_scaled.emplace(d.shader, spirv_can_scale_frag_image_atomic(d.shader->spirv)).first;
+                    it = s_atomic_scaled.emplace(d.shader, spirv_can_scale_frag_image_atomic(spirv_of(*d.shader))).first;
                 if (it->second) {
                     Texture* rt = S.ncolor && S.color_tex[0] ? S.color_tex[0].get() : S.depth_tex.get();
                     if (rt && r.tex->b.width == rt->b.width && r.tex->b.height == rt->b.height && tex_scale(r.tex) == tex_scale(rt)) {
@@ -3612,12 +3622,9 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
             Texture* r_tex = r_ref.tex;
             bool force_no_layers = false;
             bool hw_fb_loop = false;
-            if (r_tex && !g_fb_use.empty()) {
-                const auto fb = g_fb_use.find(r_tex);
-                if (fb != g_fb_use.end()) {
-                    if (fb->second == r_tex) hw_fb_loop = true;    // VK_EXT_attachment_feedback_loop_layout: sample attachment in-place
-                    else r_tex = fb->second;                       // fallback: sample the FbClone copy made before this draw
-                }
+            if (Texture* swapped = g_fb_use.find(r_tex)) {
+                if (swapped == r_tex) hw_fb_loop = true;           // VK_EXT_attachment_feedback_loop_layout: sample attachment in-place
+                else r_tex = swapped;                              // fallback: sample the FbClone copy made before this draw
             }
             if (r_tex && !g_vol3d_use.empty() && wants_vol3d(b, r_ref)) {   // a sampler3D over 2D storage samples the 3D copy (vol3d_prepare)
                 const auto vc = g_vol3d_use.find(r_tex);
@@ -4014,10 +4021,7 @@ void support_for_draw(const ProgLayout& pl, bool compute) {
         TexResolved tmp;
         Texture* tex = resolve_texture_ref(d, tmp).tex;   // only the texture is used below
         if (!tex) continue;
-        if (!g_fb_use.empty()) {
-            const auto fb = g_fb_use.find(tex);
-            if (fb != g_fb_use.end()) tex = fb->second;
-        }
+        if (Texture* swapped = g_fb_use.find(tex)) tex = swapped;
         float s = tex_scale(tex);
         if (s == 1.0f) continue;
         const int idx = static_cast<int>(b.binding % 64u);
@@ -4185,7 +4189,21 @@ void bind_sets(const ProgLayout& pl, VkPipelineBindPoint bp) {
 
 // ---- draws -------------------------------------------------------------------------------------------------------------------
 const ShaderInfo* tcs_now();   // the program's control shader, or the generated pass-through one (below)
-bool fs_list_matches(const char* key);   // defined with the dynamic state below
+struct ShaderList {   // a config list of fragment shader hash prefixes, with its answer for the last shader asked about
+    const char* key;
+    const char* fallback = "";
+    bool loaded = false;
+    std::vector<std::string> prefixes;
+    const ShaderInfo* last_shader = nullptr;
+    bool last_match = false;
+};
+ShaderList g_wireframe_fs{"wireframe_fs"};
+ShaderList g_cull_off_fs{"cull_off_fs"};
+ShaderList g_depth_off_fs{"depth_off_fs"};
+ShaderList g_depth_write_fs{"depth_write_fs"};
+ShaderList g_depth_func_flip_fs{"depth_func_flip_fs"};
+ShaderList g_earlyz_fs{"earlyz_fs", kEarlyzDefaultFs};
+bool fs_list_matches(ShaderList& list);   // defined with the dynamic state below
 bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
     std::memset(&key, 0, sizeof key);
     key.stage[0] = S.stage[kVertex];
@@ -4305,7 +4323,7 @@ bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
     // [nvn] wireframe_fs = "8f50dea8" (comma list of fragment shader hash prefixes): draw those with lines. The probe for "the
     // draw has sane state and data but covers no pixel" - lines show where its triangles actually are and whether they are
     // degenerate or edge-on (HANDOVER 23).
-    if (fs_list_matches("wireframe_fs")) key.polygon_mode = VK_POLYGON_MODE_LINE;
+    if (fs_list_matches(g_wireframe_fs)) key.polygon_mode = VK_POLYGON_MODE_LINE;
     if (key.polygon_mode != VK_POLYGON_MODE_FILL && !device().features().fill_mode_non_solid) key.polygon_mode = VK_POLYGON_MODE_FILL;
     key.depth_clamp = S.depth_clamp && device().features().depth_clamp;
     key.alpha_to_coverage = S.ms.alpha_to_coverage && S.ms.enable ? 1 : 0;
@@ -4359,54 +4377,29 @@ bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
 // [nvn] depth_write_fs = "8f50dea8" (same shape): those draws get depth writes. Monolith's engine draws the eye layers with
 // depth EQUAL and no depth write, relying on the depth prepass to have written the eye card's own depth; a layer that only
 // shows up once it writes depth itself says the prepass and the fill disagree about that depth (HANDOVER 23).
-bool fs_list_matches(const char* key) {
-    // Fast path: empty config lists (depth_write_fs, depth_func_flip_fs, etc.) return false in O(1) with zero map/string work.
-    static const char* empty_keys[8] = {};
-    const size_t eslot = (reinterpret_cast<uintptr_t>(key) >> 4) & 7u;
-    if (empty_keys[eslot] == key) return false;
-    const std::string* h = S.stage[kFragment] ? &S.stage[kFragment]->hash : nullptr;
-    if (!h) return false;
-    static const char* last_key[8] = {};
-    static const std::string* last_hash[8] = {};
-    static unsigned char last_res[8] = {};
-    const size_t slot = eslot;
-    if (last_key[slot] == key && last_hash[slot] == h) return last_res[slot] != 0;
-    static std::map<std::string, std::vector<std::string>> cache;
-    auto it = cache.find(key);
-    if (it == cache.end()) {
-        std::vector<std::string> v;
-        const std::string s = nxrt::config_get_str("nvn", key, std::strcmp(key, "earlyz_fs") == 0 ? kEarlyzDefaultFs : "");
-        size_t i = 0;
-        while (i < s.size()) {
-            size_t j = s.find(',', i);
-            if (j == std::string::npos) j = s.size();
-            if (j > i) v.push_back(s.substr(i, j - i));
-            i = j + 1;
-        }
-        it = cache.emplace(key, std::move(v)).first;
+bool fs_list_matches(ShaderList& list) {
+    if (!list.loaded) {
+        const std::string configured = nxrt::config_get_str("nvn", list.key, list.fallback);
+        std::stringstream entries(configured);
+        for (std::string prefix; std::getline(entries, prefix, ',');)
+            if (!prefix.empty()) list.prefixes.push_back(prefix);
+        list.loaded = true;
     }
-    if (it->second.empty()) {
-        empty_keys[eslot] = key;
-        return false;
-    }
-    const std::vector<std::string>& list = it->second;
+    if (list.prefixes.empty()) return false;
+    const ShaderInfo* shader = S.stage[kFragment];
+    if (!shader) return false;
+    if (shader == list.last_shader) return list.last_match;
     // "auto" (or "*"): every shader matches. Used by earlyz_fs, whose real gate is the format test in earlyz_mask_rebuild (the
     // light list is an R32G32_UINT colour target with an R32_UINT mask), so a build whose writer hashes differ from the ones
     // this list was written for still gets its mask rebuilt (HANDOVER 90: 3.0.1 binds the list in 281 shaders).
-    if (list.size() == 1 && (list[0] == "auto" || list[0] == "*")) {
-        last_key[slot] = key; last_hash[slot] = h; last_res[slot] = 1;
-        return true;
-    }
-    bool res = false;
-    for (const std::string& p : list)
-        if (!p.empty() && h->compare(0, p.size(), p) == 0) { res = true; break; }
-    last_key[slot] = key;
-    last_hash[slot] = h;
-    last_res[slot] = res ? 1 : 0;
-    return res;
+    const bool every_shader = list.prefixes.size() == 1 && (list.prefixes[0] == "auto" || list.prefixes[0] == "*");
+    list.last_shader = shader;
+    list.last_match = every_shader || std::any_of(list.prefixes.begin(), list.prefixes.end(),
+                                                  [&](const std::string& prefix) { return shader->hash.starts_with(prefix); });
+    return list.last_match;
 }
 
-bool cull_off_for_current_draw() { return fs_list_matches("cull_off_fs"); }
+bool cull_off_for_current_draw() { return fs_list_matches(g_cull_off_fs); }
 
 // ---- [nvn] trace: the state a draw really runs with ---------------------------------------------------------------------
 // The trace used to print the guest's request (the depth-stencil word's bits) and a "depth mode" that is a property of the
@@ -4493,8 +4486,8 @@ struct EffectiveDepth { bool test; bool write; int func; };
 EffectiveDepth effective_depth(const Pass& P) {
     const bool have_depth = P.depth_fmt != VK_FORMAT_UNDEFINED;
     EffectiveDepth e;
-    e.test = have_depth && S.ds.depth_test && !fs_list_matches("depth_off_fs");
-    e.write = have_depth && (fs_list_matches("depth_write_fs") || (!P.depth_ro && S.ds.depth_test && S.ds.depth_write));
+    e.test = have_depth && S.ds.depth_test && !fs_list_matches(g_depth_off_fs);
+    e.write = have_depth && (fs_list_matches(g_depth_write_fs) || (!P.depth_ro && S.ds.depth_test && S.ds.depth_write));
     e.func = effective_depth_func();
     return e;
 }
@@ -4606,31 +4599,16 @@ void set_dynamic_state(uint32_t dirty, VkPrimitiveTopology topo, bool indexed, i
     // [nvn] depth_off_fs = "8f50dea8" (comma list of fragment shader hash prefixes, default empty): those draws get no depth
     // test at all. The experiment for "this decal layer draws nothing while its coplanar neighbour does" - a layer that appears
     // with the test off is rejected by depth, not by geometry or the shader (XC3's eye iris over its eye card, HANDOVER 21).
-    static const std::vector<std::string> depth_off_fs = [] {
-        std::vector<std::string> v;
-        const std::string s = nxrt::config_get_str("nvn", "depth_off_fs", "");
-        size_t i = 0;
-        while (i < s.size()) {
-            size_t j = s.find(',', i);
-            if (j == std::string::npos) j = s.size();
-            if (j > i) v.push_back(s.substr(i, j - i));
-            i = j + 1;
-        }
-        return v;
-    }();
-    bool depth_off = false;
-    if (!depth_off_fs.empty() && S.stage[kFragment])
-        for (const std::string& p : depth_off_fs)
-            if (!p.empty() && S.stage[kFragment]->hash.compare(0, p.size(), p) == 0) { depth_off = true; break; }
+    const bool depth_off = fs_list_matches(g_depth_off_fs);
     static bool depth_off_prev = false;
-    const bool depth_write_on = fs_list_matches("depth_write_fs");
+    const bool depth_write_on = fs_list_matches(g_depth_write_fs);
     static bool depth_write_prev = false;
     // [nvn] depth_func_flip_fs = "48b8ee56" (comma list of fragment shader hash prefixes, default empty): those draws get the
     // depth comparison mirrored (LESS<->GREATER, LEQUAL<->GEQUAL; EQUAL, NOTEQUAL, ALWAYS and NEVER stay). The experiment for
     // "this pass draws nothing while the console lights the same place": a light-volume pass that marks a 640x360 list with
     // "GEQUAL" against the half-res depth (HANDOVER 42.12) is rejected by depth exactly where our depth direction differs from
     // the console's, and the region it should have marked stays dark.
-    const bool depth_flip = fs_list_matches("depth_func_flip_fs");
+    const bool depth_flip = fs_list_matches(g_depth_func_flip_fs);
     static bool depth_flip_prev = false;
     if ((dirty & kDynDepth) || depth_off != depth_off_prev || depth_write_on != depth_write_prev || depth_flip != depth_flip_prev) {
         depth_off_prev = depth_off;
@@ -4780,7 +4758,7 @@ void earlyz_init() {
 // Can this draw be emulated? Every condition is checked against the state that would be submitted; false keeps the draw as it is.
 bool earlyz_wants(const ProgLayout& pl) {
     earlyz_init();
-    if (!g_earlyz_on || !S.stage[kFragment] || !fs_list_matches("earlyz_fs")) return false;
+    if (!g_earlyz_on || !S.stage[kFragment] || !fs_list_matches(g_earlyz_fs)) return false;
     if (!P.open || !P.has_stencil || P.depth_fmt == VK_FORMAT_UNDEFINED || P.ncolor == 0) return false;
     const EffectiveDepth ed = effective_depth(P);
     if (P.depth_ro || !ed.test || !S.ds.stencil_test) return false;   // nothing is rejected, or the game's ops cannot be reproduced
@@ -4830,7 +4808,7 @@ void earlyz_depth_state(bool prepass) {
         vkCmdSetDepthTestEnable(cb, ed.test ? VK_TRUE : VK_FALSE);
         vkCmdSetDepthWriteEnable(cb, ed.write ? VK_TRUE : VK_FALSE);
         const int fn = effective_depth_func();
-        vkCmdSetDepthCompareOp(cb, vk_compare_op(fs_list_matches("depth_func_flip_fs") ? mirrored_depth_func(fn) : fn));
+        vkCmdSetDepthCompareOp(cb, vk_compare_op(fs_list_matches(g_depth_func_flip_fs) ? mirrored_depth_func(fn) : fn));
     } else {         // the decision was taken by the pre-pass: the depth test must not reject anything a second time
         vkCmdSetDepthTestEnable(cb, VK_FALSE);
         vkCmdSetDepthWriteEnable(cb, VK_FALSE);
@@ -5064,7 +5042,7 @@ bool earlyz_mask_init() {
     ci.stage.module = g_ezm.module;
     ci.stage.pName = "main";
     ci.layout = g_ezm.layout;
-    if (create_compute_pipeline_tracked(d, pipeline_cache_handle(), &ci, &g_ezm.pipe) != VK_SUCCESS) return fail("compute pipeline");
+    if (create_compute_pipeline(pipeline_file_key('E', {}), ci, &g_ezm.pipe) != VK_SUCCESS) return fail("compute pipeline");
     g_ezm.ok = true;
     NXLOG_I(kTag, "earlyz_mask: the registration mask is rebuilt from the list after every list draw (the black rectangle's cause)");
     return true;
@@ -5091,7 +5069,7 @@ void earlyz_mask_plan(const ProgLayout& pl) {
         if (r.tex) { img = r.tex; break; }
     }
     if (!img) return;
-    if (!fs_list_matches("earlyz_fs")) {
+    if (!fs_list_matches(g_earlyz_fs)) {
         static std::unordered_set<const ShaderInfo*> s_ezm_miss;
         if (s_ezm_miss.insert(S.stage[kFragment]).second)
             NXLOG_W(kTag, "earlyz_mask: fs %s writes a storage image but is not in earlyz_fs, so the mask is not rebuilt for it",
@@ -5265,8 +5243,12 @@ void temporal_for_draw(const ProgLayout& pl) {
     dr.depth_aspect = true;
     VkImageView dv = tex_sampled_view(depth, dr);
     if (!src || !dv) return;
-    VkImageView out = extras::temporal_evaluate(&device(), F->cb, src, dv, tex_sampled_layout(depth), render, VkExtent2D{te.width, te.height},
-                                                S.depth_mode == NVN_DEPTH_MODE_NEAR_IS_MINUS_W);
+    VkImageView out = VK_NULL_HANDLE;
+    {
+        const gfx::recorder::DirectScope direct;
+        out = extras::temporal_evaluate(&device(), F->cb, src, dv, tex_sampled_layout(depth), render, VkExtent2D{te.width, te.height},
+                                        S.depth_mode == NVN_DEPTH_MODE_NEAR_IS_MINUS_W);
+    }
     g_dirty = kAllDirty;                                                  // the SDKs bind their own compute state
     if (out) {
         g_su_tex = best_r.tex;
@@ -5278,11 +5260,11 @@ void scene_upscale_for_draw(const ProgLayout& pl) {
     g_su_tex = nullptr;
     g_su_view = VK_NULL_HANDLE;
     const ShaderInfo* fs = S.stage[kFragment];
-    if (fs && extras::temporal_wanted() && S.ncolor > 0 && S.color_tex[0] && extras::hdr_is_tonemap(fs->spirv, fs->hash)) {
+    if (fs && extras::temporal_wanted() && S.ncolor > 0 && S.color_tex[0] && extras::hdr_is_tonemap(fs->hash, [fs] { return spirv_of(*fs); })) {
         temporal_for_draw(pl);
         return;
     }
-    if (!fs || !extras::scene_upscale_wanted() || S.ncolor == 0 || !S.color_tex[0] || !extras::hdr_is_tonemap(fs->spirv, fs->hash)) return;
+    if (!fs || !extras::scene_upscale_wanted() || S.ncolor == 0 || !S.color_tex[0] || !extras::hdr_is_tonemap(fs->hash, [fs] { return spirv_of(*fs); })) return;
     Texture* target = S.color_tex[0].get();
     if (!tex_gpu(target)) return;
     const VkExtent3D te = tex_extent(target, 0);
@@ -5395,7 +5377,7 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
     // question is whether that registration is a real light. Skipping it costs nothing else: it is the last draw of the pass, so the
     // stencil bit its ZERO ops would have cleared has no consumer left.
     static const bool skip_light0 = nxrt::config_get_bool("nvn", "skip_light0", false);   // once: this runs for every draw
-    if (skip_light0 && S.stage[kFragment] && fs_list_matches("earlyz_fs") && S.ubo[kFragment][1].addr &&
+    if (skip_light0 && S.stage[kFragment] && fs_list_matches(g_earlyz_fs) && S.ubo[kFragment][1].addr &&
         S.ubo[kFragment][1].size >= 4 && *reinterpret_cast<const uint32_t*>(S.ubo[kFragment][1].addr) == 0) {
         if (first_time_key("skip-light0 " + S.stage[kFragment]->hash)) NXLOG_I(kTag, "skip_light0: dropping light-list draws whose block carries index 0");
         ++counters().draws_skipped;
@@ -5562,7 +5544,7 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
     if (!g_fb_valid.empty()) {
         for (uint32_t i = 0; i < S.ncolor; ++i) {
             Texture* t = S.color_tex[i].get();
-            if (t && !g_fb_use.count(t)) g_fb_valid.erase(t);
+            if (t && !g_fb_use.find(t)) g_fb_valid.erase(t);
         }
     }
     rs_mark(kRsFb);
@@ -5641,7 +5623,7 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
             const EffectiveDepth ed = effective_depth(P);
             TRACE("    depth eff test %d write %d func %d(%s) | guest test %d write %d func %d | pass has depth %d%s%s", ed.test ? 1 : 0, ed.write ? 1 : 0, ed.func,
                   nvn_compare_name(ed.func), S.ds.depth_test ? 1 : 0, S.ds.depth_write ? 1 : 0, S.ds.depth_func, P.depth_fmt != VK_FORMAT_UNDEFINED ? 1 : 0,
-                  P.depth_ro ? " (read-only)" : "", fs_list_matches("depth_off_fs") ? " (depth_off_fs)" : "");
+                  P.depth_ro ? " (read-only)" : "", fs_list_matches(g_depth_off_fs) ? " (depth_off_fs)" : "");
             TraceDrawRec rec;
             rec.n = g_trace_n;
             rec.rt = S.color_tex[0] ? static_cast<int>(S.color_tex[0]->id) : -1;
@@ -7089,11 +7071,7 @@ void do_dispatch(uint32_t x, uint32_t y, uint32_t z, uint64_t indirect) {
         memory_barrier(F->cb);     // the copies into the shadows before the dispatch reads them
         gstamp("shadow in");
     }
-    {
-        char cp[96];
-        std::snprintf(cp, sizeof cp, "cs %s %ux%ux%u%s", cs->hash.substr(0, 8).c_str(), x, y, z, indirect ? " ind" : "");
-        device().cmd_checkpoint(F->cb, cp);
-    }
+    device().cmd_checkpoint(F->cb, {indirect ? "cs %ux%ux%u ind" : "cs %ux%ux%u", {x, y, z}, cs->hash.c_str()});
     if (indirect) {
         vkCmdDispatchIndirect(F->cb, ind.buffer, ind.offset);
     } else {
@@ -7812,13 +7790,9 @@ void do_copy_texture_texture(const P_CopyTexTex& p) {
     const uint32_t mirror = p.flags & (NVN_COPY_FLAGS_MIRROR_X_BIT | NVN_COPY_FLAGS_MIRROR_Y_BIT | NVN_COPY_FLAGS_MIRROR_Z_BIT);
     if (mirror) log_once("copy-mirror", "CopyTextureToTexture with mirror flags: copied as a mirrored blit");
     const bool copy_only = same_size && same_fmt && !mirror;
-    {
-        char cp[96];
-        std::snprintf(cp, sizeof cp, "%s t%u(%ux%u)->t%u(%ux%u)", copy_only ? "copy" : "blit",
-                      s ? s->id : 0u, static_cast<unsigned>(sr.w), static_cast<unsigned>(sr.h),
-                      d ? d->id : 0u, static_cast<unsigned>(dr.w), static_cast<unsigned>(dr.h));
-        device().cmd_checkpoint(F->cb, cp);
-    }
+    device().cmd_checkpoint(F->cb, {copy_only ? "copy t%u(%ux%u)->t%u(%ux%u)" : "blit t%u(%ux%u)->t%u(%ux%u)",
+                                    {s ? static_cast<uint32_t>(s->id) : 0u, static_cast<uint32_t>(sr.w), static_cast<uint32_t>(sr.h),
+                                     d ? static_cast<uint32_t>(d->id) : 0u, static_cast<uint32_t>(dr.w), static_cast<uint32_t>(dr.h)}});
     if (copy_only) {
         VkImageCopy c = {};
         c.srcSubresource = {sa, ss.level, ss.layer, 1};
@@ -8716,15 +8690,15 @@ void run_list(const CmdList& list, int depth) {
                 TRACE("barrier bits %x", pb.bits);
                 g_fb_valid.clear();
                 // With VK_EXT_attachment_feedback_loop_layout active, an NVN tiled-fragment / texture-invalidate barrier
-                // (e.g. 0x14 = ORDER_FRAGMENTS_TILED | INVALIDATE_TEXTURE) only needs a narrow color-to-sampled barrier
-                // between dynamic rendering passes (no FbClone copy, no ALL_COMMANDS stall, and spec-valid without
-                // VK_KHR_dynamic_rendering_local_read).
+                // (e.g. 0x14 = ORDER_FRAGMENTS_TILED | INVALIDATE_TEXTURE) only needs a narrow color-to-sampled barrier:
+                // inside the open pass with VK_KHR_dynamic_rendering_local_read, between two passes without it.
                 if (P.open && P.color_feedback != 0 && !P.depth_ro && P.color_general == 0 &&
                     (pb.bits & ~(0x01u | 0x02u | 0x04u | 0x10u)) == 0) {
                     Texture* fb_color[8] = {};
                     const uint32_t fb_n = std::min<uint32_t>(P.ncolor, 8u);
                     for (uint32_t i = 0; i < fb_n; ++i) fb_color[i] = P.color[i].tex;
-                    end_pass(true);
+                    const bool keeps_pass = device().features().dynamic_rendering_local_read && !g_pass_unsafe;
+                    if (!keeps_pass) end_pass(true);
                     // Only clear the current color attachments covered by the narrow color feedback barrier below;
                     // preserve P.depth and any earlier passes' unflushed entries in g_pending.
                     g_pending.erase(std::remove_if(g_pending.begin(), g_pending.end(), [&](const PendingWrite& w) {
@@ -8737,6 +8711,7 @@ void run_list(const CmdList& list, int depth) {
                     mb.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
                     mb.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
                     VkDependencyInfo di = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+                    di.dependencyFlags = keeps_pass ? VK_DEPENDENCY_BY_REGION_BIT | VK_DEPENDENCY_FEEDBACK_LOOP_BIT_EXT : 0;
                     di.memoryBarrierCount = 1;
                     di.pMemoryBarriers = &mb;
                     vkCmdPipelineBarrier2(F->cb, &di);

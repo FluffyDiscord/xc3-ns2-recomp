@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// FrameLimiter: schedule on QueryPerformanceCounter; coarse wait on a high-resolution waitable timer; spin for the last
+// FrameLimiter: schedule on QueryPerformanceCounter; coarse wait on a high-resolution waitable timer; pause for the last
 // stretch. The behaviour and the thread rules are the contract in include/nxrt/frame_limiter.h.
 #include "nxrt/frame_limiter.h"
 
+#include "nxrt/kernel.h"
 #include "nxrt/log.h"
 
 #include <windows.h>
-#include <emmintrin.h>  // _mm_pause
 
 #include <algorithm>
 #include <atomic>
@@ -102,7 +102,7 @@ struct FrameLimiter::Impl {
                     continue;
                 }
             }
-            while (FrameLimiter::now_ns() < target) _mm_pause();
+            kernel::pause_for(static_cast<int64_t>(remaining));
             return;
         }
     }

@@ -60,8 +60,10 @@ const char* import_name(uint32_t import_id);
 // Guest address host_import(c, import_id) dispatches to: a lifted function of another module or an HLE thunk. 0 for an unknown id.
 // The answer is cached per (module, symbol); registering a module or overriding a symbol invalidates the cache.
 uint64_t import_resolve(uint32_t import_id);
-// Combined resolve + name + import count for host_import(): avoids three separate cross-TU lookups per call.
+// Resolve + name + import count.
 uint64_t import_resolve_named(uint32_t import_id, const char** out_name);
+// host_import(): calls the function behind the id. A lifted function is called directly once it was resolved.
+void import_call(::Ctx* c, uint32_t import_id);
 // Guest address of a DynSym of a registered module (ABI 3: DynSym.value as is), 0 if it is not defined.
 uint64_t nxmodule_symbol_address(const NxModule* nx, int sym);
 // The typeinfo address behind filter `filter` (> 0) of an FDE of module `nx`: types[fde.type_first + filter - 1], or, when that slot
@@ -75,8 +77,4 @@ void import_cache_invalidate();                    // forget every resolved impo
 // Number of host_import calls made through the registry (all ids): end-of-run report. Calls that ended in a logging stub are
 // counted by dispatch.h (hle_list: stub entries with calls).
 uint64_t import_calls();
-namespace detail {
-void count_import();      // abi_glue.cpp: host_import bookkeeping
-}
-
 }  // namespace nxrt

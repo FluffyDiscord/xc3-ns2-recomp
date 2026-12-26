@@ -21,15 +21,23 @@
 #include "nxrt/module.h"
 #include "nxrt/tl_counts.h"
 
+extern "C" uintptr_t nx_fn_flat_host;   // dispatch.cpp
+
 namespace nxrt {
 namespace {
 
 constexpr uint32_t kMaxModules = 1u << (32 - 20);   // NX_IMPORT_ID keeps the module index in the top 12 bits
 
+struct Import {
+    std::atomic<uint64_t> direct{0};                  // function epoch << 32 | offset of the lifted function from nx_fn_flat_host; 0 = ask the registry
+    const char* name = nullptr;
+};
+
 struct Entry {
     const NxModule* nx = nullptr;
     Module* image = nullptr;
     std::unique_ptr<std::atomic<uint64_t>[]> cache;   // per DynSym: resolved target, 0 = not resolved yet
+    std::unique_ptr<Import[]> imports;                // per DynSym, for import_call()
     size_t ncache = 0;
 };
 
@@ -66,7 +74,10 @@ Entry* by_index(uint32_t index) { return index < kMaxModules ? g_by_index[index]
 void invalidate_caches_locked() {
     for (size_t k = 0; k < g_count.load(); k++) {
         Entry* e = g_list[k].load();
-        for (size_t i = 0; i < e->ncache; i++) e->cache[i].store(0, std::memory_order_relaxed);
+        for (size_t i = 0; i < e->ncache; i++) {
+            e->cache[i].store(0, std::memory_order_relaxed);
+            e->imports[i].direct.store(0, std::memory_order_relaxed);
+        }
     }
     std::lock_guard<std::mutex> lk(g_type_lock);
     g_type_cache.clear();
@@ -149,6 +160,8 @@ RegResult nxmodule_register(Module* image, const NxModule* nx, uint32_t abi_vers
     e->image = image;
     e->ncache = static_cast<size_t>(nx->nsyms);
     e->cache = std::make_unique<std::atomic<uint64_t>[]>(e->ncache ? e->ncache : 1);
+    e->imports = std::make_unique<Import[]>(e->ncache);
+    for (size_t i = 0; i < e->ncache; i++) e->imports[i].name = nx->syms[i].name;
     g_by_index[nx->index].store(e.get(), std::memory_order_release);
     size_t n = g_count.load();
     g_list[n].store(e.get(), std::memory_order_release);
@@ -283,15 +296,59 @@ uint64_t import_resolve_named(uint32_t import_id, const char** out_name) {
     return target;
 }
 
+namespace {
+struct ImportScope {
+    Ctx* const c;
+    const char* const saved_name = c->in_import;
+    const uint64_t saved_from = c->import_from;
+    ImportScope(Ctx* ctx, const char* name) : c(ctx) {
+        c->in_import = name;
+        c->import_from = c->x[30] - 4;
+    }
+    void end() {
+        c->in_import = saved_name;
+        c->import_from = saved_from;
+    }
+};
+
+__declspec(noinline) void import_call_through_registry(Ctx* c, uint32_t import_id) {
+    const uint32_t epoch = detail::g_fn_epoch.load(std::memory_order_acquire);
+    const char* name = "";
+    const uint64_t target = import_resolve_named(import_id, &name);
+    if (!target) {
+        char what[96];
+        snprintf(what, sizeof what, "host_import with an unknown import id (module %u, symbol %u)", NX_IMPORT_MODULE(import_id), NX_IMPORT_SYM(import_id));
+        trap(what, import_id);
+    }
+    const uint64_t offset = reinterpret_cast<uintptr_t>(fn_lookup(target)) - nx_fn_flat_host;
+    const bool is_lifted = offset - 1 < UINT32_MAX;
+    if (is_lifted) by_index(NX_IMPORT_MODULE(import_id))->imports[NX_IMPORT_SYM(import_id)].direct.store(uint64_t{epoch} << 32 | offset, std::memory_order_release);
+    ImportScope scope(c, name);
+    dispatch_call(c, target);
+    scope.end();
+}
+}  // namespace
+
+void import_call(Ctx* c, uint32_t import_id) {
+    const Entry* e = by_index(NX_IMPORT_MODULE(import_id));
+    const uint32_t sym = NX_IMPORT_SYM(import_id);
+    if (!e || sym >= e->ncache) return import_call_through_registry(c, import_id);
+    const Import& import = e->imports[sym];
+    const uint64_t direct = import.direct.load(std::memory_order_acquire);
+    const uint32_t offset = static_cast<uint32_t>(direct);
+    const bool is_current = direct >> 32 == detail::g_fn_epoch.load(std::memory_order_acquire);
+    if (!offset || !is_current) return import_call_through_registry(c, import_id);
+    g_import_counts.add(0);
+    ImportScope scope(c, import.name);
+    reinterpret_cast<GuestFn>(nx_fn_flat_host + offset)(c);
+    scope.end();
+}
+
 void import_cache_invalidate() {
     std::lock_guard<std::mutex> lk(g_lock);
     invalidate_caches_locked();
 }
 
 uint64_t import_calls() { return g_import_counts.total(); }
-
-namespace detail {
-void count_import() { g_import_counts.add(0); }
-}  // namespace detail
 
 }  // namespace nxrt

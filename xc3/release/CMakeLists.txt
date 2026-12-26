@@ -78,6 +78,9 @@ target_include_directories(xc3_rt PRIVATE
     "${GFX}/_deps/vma-src/include"
     "${GFX}/_deps/sdl3-src/include")
 target_compile_definitions(xc3_rt PRIVATE XC3_RT_DLL=1 XC3_MODULES_7=1 XC3_BUILD_STAMP="${XC3_BUILD_STAMP}")
+if(NXRT_CPU)
+    target_compile_options(xc3_rt PRIVATE -march=${NXRT_CPU} /clang:-ffp-contract=off)
+endif()
 # libvorbis reaches the DLL through nxrt: runtime/cmake/media_deps.cmake links it PUBLIC, and nxrt is linked below.
 
 target_link_libraries(xc3_rt PRIVATE

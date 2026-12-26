@@ -154,9 +154,11 @@ struct SchedInfo {
     int cores = 3;                       // application cores of the console: 3 (Switch 1), 6 (Switch 2)
     uint64_t host_masks[16] = {};        // host processor per console core (the first `cores` are used): the affinity (strict) or ideal processor (soft)
     uint64_t pool = 0;                   // host processors a guest thread may use under soft (and during a starvation boost under strict)
+    bool has_spare_core = false;         // `pool` holds a core as fast as the others that is no console core's ideal one
     int slot = -1;                       // processor slot taken (-1: shared / explicit mask)
 };
 SchedInfo sched_info();                  // initialises on first use
+void leave_render_core();                // the calling (background) thread stays off the physical core [sched] render_place = apart gives the render thread
 int sched_host_priority(int hos_prio);   // THREAD_PRIORITY_* for a HOS priority under the model (nn::os prio = hos - 28)
 // Which console core the calling thread is on right now: the core of its host processor (strict), or its ideal core (soft, or off-model processor).
 int sched_current_core();
@@ -181,6 +183,8 @@ constexpr uint64_t kTickHzSwitch1 = 19200000;   // Switch 1 system tick (CNTFRQ_
 constexpr uint64_t kTickHzSwitch2 = 31250000;   // Switch 2 system tick (SDK 20.5 for Switch 2 uses 31.25 MHz)
 uint64_t tick_hz();                      // the registered game's platform tick frequency
 void sleep_ns(int64_t ns);               // high-resolution sleep; <= 0 yields
+void pause_for(int64_t ns);              // keeps the processor and waits in it, with few instructions (MWAITX where the processor has it)
+void pause_until_tsc(uint64_t deadline_tsc);
 
 // ---- kernel-level synchronisation (the SVC semantics; kernel_sync.cpp) -------------------------------------------------------
 // ArbitrateLock / WaitProcessWideKeyAtomic / WaitForAddress ... operate on guest memory words. Exposed for tests and for HLE code.

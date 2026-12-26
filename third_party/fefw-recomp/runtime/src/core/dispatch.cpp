@@ -30,6 +30,10 @@ uint64_t nx_fn_flat_n = 0;
 uintptr_t nx_fn_flat_host = 0;
 }
 
+namespace nxrt::detail {
+std::atomic<uint32_t> g_fn_epoch{0};
+}
+
 namespace nxrt {
 namespace {
 
@@ -54,7 +58,7 @@ std::atomic<Table*> g_table{nullptr};
 // frequent thing the guest does, and the hash table of 138,000 functions is 4 MiB: a lookup is a cache miss. The same few hundred
 // targets repeat, so a 1,024-entry table per thread (16 KiB) answers most of them. A cache holds only functions that were found; a
 // registration that replaces a function, and fn_clear, bump the epoch and every thread drops its cache before the next lookup.
-std::atomic<uint32_t> g_fn_epoch{0};
+using detail::g_fn_epoch;
 struct FnCacheEntry {
     uint64_t addr;
     GuestFn fn;

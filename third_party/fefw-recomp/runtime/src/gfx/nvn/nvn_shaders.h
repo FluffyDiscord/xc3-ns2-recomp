@@ -260,7 +260,8 @@ void support_buffer_set_viewport(SupportBuffer& sb, float width, float height, b
 struct ShaderInfo {
     std::string hash;
     ShaderStage stage = ShaderStage::Unknown;  // from the SPIR-V execution model
-    std::vector<uint32_t> spirv;
+    std::vector<uint32_t> spirv;               // empty for a shader of the cache: spirv_of() reads it again (248 MiB for a whole session)
+    size_t spirv_words = 0;                    // its length, also when `spirv` is empty
     ShaderReflection refl;
     ShaderControl control;
     // c[1]: the constant data at code block + control.const_offset. Copied because the game may reuse the pool. The
@@ -290,6 +291,8 @@ struct ShaderInfo {
 bool make_shader_info(const uint8_t* code, const uint8_t* control, std::vector<uint32_t> spirv,
                       const std::string* resources, ShaderInfo& out, std::string* error = nullptr,
                       const ShaderReflection* pre_refl = nullptr);
+
+std::vector<uint32_t> spirv_of(const ShaderInfo& s);   // a copy of `spirv`, or the words read from the cache; empty (logged) when that fails. Any thread
 
 const char* stage_name(ShaderStage s);
 const char* source_name(NvnSource s);
@@ -330,12 +333,15 @@ public:
     // pointer stays valid for the life of the cache; only the SPIR-V words can be dropped (release_stub_spirv) and are read again by
     // load_stub. Null if the hash has no usable .spv. Any thread.
     const ShaderInfo* load_stub(const std::string& hash);
-    void release_stub_spirv(const ShaderInfo* s);   // frees the words; the caller guarantees nobody is using them (single threaded point)
+    // Frees the words of every stub and returns the stubs that had some; the caller guarantees nobody is using them.
+    std::unordered_set<const ShaderInfo*> release_stub_spirv();
     // [nvn] live_translate (nvn_live_translate.cpp): a translation made while the game runs. Writes <hash>.spv (`spv`, the SPIR-V
     // file's bytes), appends `row` to results.tsv on disk and in memory, and forgets the miss of `hash` (find() and load_stub() load it
     // from now on). `row` is in the column order of this cache's results.tsv header. False (logged) when nothing could be written; a
     // hash the cache already knows is not added twice. Any thread; no lock held while it writes the files.
     bool install(const std::string& hash, const std::string& spv, const std::string& row);
+    std::vector<uint32_t> read_words(const ShaderInfo& s);   // see spirv_of
+    void release_untaken();   // called every 30 s: frees the preloaded shaders the game did not ask for once it loads no more
     std::string results_header() const;   // the first line of results.tsv, empty when the cache is not open
     size_t loaded() const;   // ShaderInfos built so far
     size_t missing() const;  // hashes asked for that have no usable .spv (or do not reflect)
@@ -412,6 +418,7 @@ private:
     std::unordered_set<uintptr_t> bad_controls_;                           // malformed control pointers (logged once)
     std::unordered_map<std::string, std::unique_ptr<ShaderInfo>> stubs_;   // load_stub (see there); null: no usable .spv
     size_t loaded_ = 0, missing_ = 0;
+    size_t loaded_before_ = 0;                                              // at the last release_untaken()
 };
 
 // [nvn] live_translate (nvn_live_translate.cpp): a shader block the cache has no translation for is translated by spirv_harness on a
