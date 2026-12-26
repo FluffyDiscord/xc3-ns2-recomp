@@ -2,11 +2,13 @@
 #include "nvn_framewarp.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <functional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -16,22 +18,22 @@
 #include "nxrt/frame_limiter.h"
 #include "nxrt/log.h"
 #include "nxrt/lowlat.h"
-#include "nxrt/platform.h"
 
 namespace nxrt::nvn::be::gpu {
 namespace {
 
 constexpr const char* kTag = "framewarp";
 constexpr int kSlots = 3;   // the newest, the one on screen, the one being filled
-constexpr uint64_t kRepeatWithoutWarpNs = 50000000ull;
+constexpr uint32_t kMarginShare = 8;   // the margin at each edge is this part of the picture
+constexpr uint64_t kRepeatNs = 50000000ull;   // a picture without a successor is shown again this often
 
 struct Slot {
-    TrackedImage finished, hudless, mask, depth;
-    VkExtent2D depth_size = {};
+    TrackedImage finished, depth, ui_mask;    // as the screen shows them; ui_mask: alpha 1 where the UI is
+    TrackedImage hudless, wide_depth;         // with a mirrored margin: a turned picture reaches beyond the screen's edges
     bool depth_inverted = false;
     int depth_mode = 0;    // scene_depth_mode(): 2 and 3 are NVN's -1..1 clip depth
     uint64_t sim = 0;      // the Reflex simulation id of its frame (0: none)
-    bool with_hud = false, has_camera = false;
+    bool with_ui = false, has_camera = false;
     extras::WarpCamera camera;
     VkRect2D picture = {};
     VkCommandBuffer cb = VK_NULL_HANDLE;
@@ -50,6 +52,7 @@ struct DepthSource {
 struct State {
     // render thread
     Slot slots[kSlots];
+    TrackedImage drawn_hudless;   // on its way into a slot
     DepthSource depth;
     VkCommandPool pool = VK_NULL_HANDLE;
     VkSemaphore fill_timeline = VK_NULL_HANDLE, read_timeline = VK_NULL_HANDLE;
@@ -70,12 +73,12 @@ struct State {
     std::thread presenter;
 
     // presenter thread
-    PresentPass pass;
+    PresentPass pass, ui_pass, scene_pass;
     VkFormat pass_format = VK_FORMAT_UNDEFINED;
-    gfx::Image output;
+    gfx::Image output, composed;   // the turned scene with its margin; the UI on top of it
     uint64_t read_value = 0, shown_frame = 0, shown_ns = 0;
-    bool warping = false;
-    bool paced_by_acquire = false;   // FIFO: acquiring the next image waits for the display's refresh
+    // @invariant turned once, when a picture is first shown: turned further at each repeat, near things and then the whole image shake
+    extras::WarpCameras shown_cameras;
     uint64_t warps = 0, repeats = 0, presents = 0, reported_ns = 0;   // since reported_ns
 
     // published by the presenter
@@ -169,37 +172,27 @@ VkRect2D picture_rect(const FwPresent& at, VkExtent2D backbuffer) {
     return {{static_cast<int32_t>((backbuffer.width - w) / 2), static_cast<int32_t>((backbuffer.height - h) / 2)}, {w, h}};
 }
 
-uint64_t refresh_period_ns() {
-    static uint64_t read_ns = 0;
-    static double hz = 60.0;
-    const uint64_t now = FrameLimiter::now_ns();
-    if (now - read_ns > 1000000000ull) {
-        read_ns = now;
-        const double r = nxrt::platform::display_refresh_hz();
-        hz = r >= 30.0 ? r : 60.0;
-    }
-    return static_cast<uint64_t>(1e9 / hz);
-}
+constexpr VkFormat kWarpedFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
 
-bool ensure_output(State& s, VkExtent2D e) {
-    const bool same = s.output.image && s.output.extent.width == e.width && s.output.extent.height == e.height;
+bool ensure_image(State& s, gfx::Image& image, VkExtent2D e, VkImageUsageFlags usage, const char* name) {
+    const bool same = image.image && image.extent.width == e.width && image.extent.height == e.height;
     if (same) return true;
-    if (s.output.image) {
+    if (image.image) {
         wait_timeline(s.read_timeline, s.read_value);
-        device().destroy_image(s.output);
-        s.output = gfx::Image();
+        device().destroy_image(image);
+        image = gfx::Image();
     }
     gfx::ImageDesc d;
-    d.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+    d.format = kWarpedFormat;
     d.width = e.width;
     d.height = e.height;
-    d.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-    d.name = "frame warp output";
+    d.usage = usage;
+    d.name = name;
     std::string why;
-    const VkResult made = device().create_image(d, &s.output, &why);
+    const VkResult made = device().create_image(d, &image, &why);
     if (made == VK_SUCCESS) return true;
-    NXLOG_E(kTag, "frame warp output %ux%u: not made (%s)", e.width, e.height, why.c_str());
-    s.output = gfx::Image();
+    NXLOG_E(kTag, "%s %ux%u: not made (%s)", name, e.width, e.height, why.c_str());
+    image = gfx::Image();
     return false;
 }
 
@@ -230,6 +223,49 @@ void image_barrier(VkCommandBuffer cb, VkImage image, VkImageLayout from, VkImag
     vkCmdPipelineBarrier2(cb, &di);
 }
 
+VkExtent2D margin_of(VkExtent2D picture) {
+    return {picture.width / kMarginShare, picture.height / kMarginShare};
+}
+
+VkExtent2D with_margin(VkExtent2D picture) {
+    const VkExtent2D margin = margin_of(picture);
+    return {picture.width + 2 * margin.width, picture.height + 2 * margin.height};
+}
+
+// The projection (row-vector convention) of the picture with its margin.
+void widen(float view_to_clip[16], VkExtent2D picture) {
+    const VkExtent2D wide = with_margin(picture);
+    for (int row = 0; row < 4; ++row) {
+        view_to_clip[row * 4] *= static_cast<float>(picture.width) / static_cast<float>(wide.width);
+        view_to_clip[row * 4 + 1] *= static_cast<float>(picture.height) / static_cast<float>(wide.height);
+    }
+}
+
+// Copies the picture's rectangle of source into wide (both in GENERAL) with its edges mirrored into the margin.
+void copy_with_margin(VkCommandBuffer cb, VkImage source, VkRect2D picture, VkImage wide) {
+    struct Span { int32_t from, from_end, to, to_end; };
+    const auto spans = [](int32_t start, int32_t size, int32_t margin) {
+        return std::array<Span, 3>{Span{start + margin, start, 0, margin},
+                                   Span{start, start + size, margin, margin + size},
+                                   Span{start + size, start + size - margin, margin + size, 2 * margin + size}};
+    };
+    const VkExtent2D margin = margin_of(picture.extent);
+    const auto columns = spans(picture.offset.x, static_cast<int32_t>(picture.extent.width), static_cast<int32_t>(margin.width));
+    const auto rows = spans(picture.offset.y, static_cast<int32_t>(picture.extent.height), static_cast<int32_t>(margin.height));
+    VkImageBlit regions[9] = {};
+    int count = 0;
+    for (const Span& row : rows)
+        for (const Span& column : columns) {
+            VkImageBlit& region = regions[count++];
+            region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            region.srcOffsets[0] = {column.from, row.from, 0};
+            region.srcOffsets[1] = {column.from_end, row.from_end, 1};
+            region.dstOffsets[0] = {column.to, row.to, 0};
+            region.dstOffsets[1] = {column.to_end, row.to_end, 1};
+        }
+    vkCmdBlitImage(cb, source, VK_IMAGE_LAYOUT_GENERAL, wide, VK_IMAGE_LAYOUT_GENERAL, 9, regions, VK_FILTER_NEAREST);
+}
+
 void show_finished(State& s, const Slot& sl, const gfx::FrameInfo& fi) {
     const VkImage finished = sl.finished.img.image;
     image_barrier(fi.cmd, finished, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -240,34 +276,62 @@ void show_finished(State& s, const Slot& sl, const gfx::FrameInfo& fi) {
     image_barrier(fi.cmd, finished, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
 }
 
+// The turned scene where the mask is clear, the finished picture where the UI is.
+bool compose_ui(State& s, const Slot& sl, const gfx::FrameInfo& fi, const std::function<void(PresentPass&, VkImageView)>& draw_scene) {
+    const VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    const bool image_ready = ensure_image(s, s.composed, fi.extent, usage, "frame warp composed");
+    if (!image_ready) return false;
+    const bool ui_pass_ready = s.ui_pass.initialised() || s.ui_pass.init(device(), kWarpedFormat, PresentWhere::AlphaSet);
+    const bool scene_pass_ready = s.scene_pass.initialised() || s.scene_pass.init(device(), kWarpedFormat, PresentWhere::AlphaClear);
+    if (!ui_pass_ready || !scene_pass_ready) return false;
+    image_barrier(fi.cmd, s.composed.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkImageBlit whole = {};
+    whole.srcSubresource = whole.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    whole.srcOffsets[1] = whole.dstOffsets[1] = {static_cast<int32_t>(fi.extent.width), static_cast<int32_t>(fi.extent.height), 1};
+    vkCmdBlitImage(fi.cmd, sl.ui_mask.img.image, VK_IMAGE_LAYOUT_GENERAL, s.composed.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &whole,
+                   VK_FILTER_NEAREST);
+    image_barrier(fi.cmd, s.composed.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    draw_scene(s.scene_pass, s.composed.view);
+    image_barrier(fi.cmd, s.composed.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    const VkImage finished = sl.finished.img.image;
+    const int32_t uncropped[4] = {0, 0, 0, 0};
+    image_barrier(fi.cmd, finished, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    s.ui_pass.record(fi.cmd, s.composed.view, fi.extent, sl.finished.img.view, fi.extent, uncropped, false);
+    image_barrier(fi.cmd, finished, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
+    image_barrier(fi.cmd, s.composed.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    s.pass.set_flip_y(false);
+    s.pass.record(fi.cmd, fi.view, fi.extent, s.composed.view, fi.extent, uncropped, false);
+    return true;
+}
+
 bool show_warped(State& s, const Slot& sl, const gfx::FrameInfo& fi) {
     const bool same_size = sl.finished.img.extent.width == fi.extent.width && sl.finished.img.extent.height == fi.extent.height;
     if (!same_size) return false;
-    const bool have_output = ensure_output(s, fi.extent);
+    const VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    const bool have_output = ensure_image(s, s.output, with_margin(sl.picture.extent), usage, "frame warp output");
     if (!have_output) return false;
     memory_barrier(fi.cmd);
     image_barrier(fi.cmd, s.output.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
     extras::WarpInputs in;
-    in.hudless = warp_image(sl.with_hud ? sl.hudless.img : sl.finished.img);
-    if (sl.with_hud) {
-        in.backbuffer = warp_image(sl.finished.img);
-        in.ui_color_alpha = warp_image(sl.mask.img);
-    }
-    in.picture = sl.picture;
-    in.depth = warp_image(sl.depth.img);
-    in.depth_size = sl.depth_size;
+    in.hudless = warp_image(sl.hudless.img);
+    in.depth = warp_image(sl.wide_depth.img);
     in.depth_inverted = sl.depth_inverted;
     in.output = warp_image(s.output);
-    in.cameras = extras::framewarp_cameras_now(sl.camera, sl.depth_mode >= 2);
+    in.cameras = s.shown_cameras;
+    widen(in.cameras.rendered_view_to_clip, sl.picture.extent);
+    widen(in.cameras.target_view_to_clip, sl.picture.extent);
     const bool evaluated = extras::framewarp_evaluate(device().device(), fi.cmd, in);
     if (!evaluated) return false;
     memory_barrier(fi.cmd);
     image_barrier(fi.cmd, s.output.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    // @invariant NGX writes only the picture's rectangle: copied back in place with keep_aspect, so the bars are cleared black
-    const VkRect2D& p = sl.picture;
-    const int32_t picture[4] = {p.offset.x, p.offset.y, static_cast<int32_t>(p.extent.width), static_cast<int32_t>(p.extent.height)};
-    s.pass.set_flip_y(false);
-    s.pass.record(fi.cmd, fi.view, fi.extent, s.output.view, fi.extent, picture, true);
+    const auto draw_scene = [&](PresentPass& pass, VkImageView target) {
+        const VkExtent2D margin = margin_of(sl.picture.extent);
+        const int32_t picture[4] = {static_cast<int32_t>(margin.width), static_cast<int32_t>(margin.height),
+                                    static_cast<int32_t>(sl.picture.extent.width), static_cast<int32_t>(sl.picture.extent.height)};
+        pass.record(fi.cmd, target, fi.extent, s.output.view, with_margin(sl.picture.extent), picture, true);
+    };
+    const bool composed = sl.with_ui && compose_ui(s, sl, fi, draw_scene);
+    if (!composed) draw_scene(s.pass, fi.view);
     return true;
 }
 
@@ -286,8 +350,7 @@ void present_slot(State& s, int index, bool fresh) {
     s.width = fi.extent.width;
     s.height = fi.extent.height;
     s.format = static_cast<int>(fi.format);
-    const gfx::PresentMode mode = rend->present_mode();
-    s.paced_by_acquire = mode == gfx::PresentMode::Fifo || mode == gfx::PresentMode::FifoRelaxed;
+    if (fresh && sl.has_camera) s.shown_cameras = extras::framewarp_cameras_now(sl.camera, sl.depth_mode >= 2);
     const bool pass_ready = ensure_pass(s, fi.format);
     const bool warped = pass_ready && sl.has_camera && show_warped(s, sl, fi);
     if (pass_ready && !warped) show_finished(s, sl, fi);
@@ -309,7 +372,6 @@ void present_slot(State& s, int index, bool fresh) {
     rend->end_frame(&pre);
     // @invariant the slot's next fill waits on this value on the GPU: it must be signalled even when the submit failed
     if (!pre.submitted && !device().device_lost()) signal_timeline(s.read_timeline, s.read_value);
-    s.warping = warped;
     s.warps += warped ? 1 : 0;
     s.repeats += fresh ? 0 : 1;
     s.presents += 1;
@@ -328,8 +390,6 @@ void presenter_loop() {
     for (;;) {
         int index = -1;
         bool fresh = false;
-        // @invariant only FIFO's acquire waits for the refresh: mailbox and immediate need the timer or present unbounded
-        const uint64_t refresh = s.paced_by_acquire ? 0 : refresh_period_ns();
         {
             std::unique_lock<std::mutex> lk(s.mu);
             for (;;) {
@@ -348,8 +408,7 @@ void presenter_loop() {
                     break;
                 }
                 const int again = new_picture ? s.shown : s.newest;
-                const bool warp_again = again >= 0 && s.warping && s.slots[again].has_camera;
-                const uint64_t due = s.shown_ns + (warp_again ? refresh : kRepeatWithoutWarpNs);
+                const uint64_t due = s.shown_ns + kRepeatNs;
                 const uint64_t now = FrameLimiter::now_ns();
                 if (again >= 0 && now >= due) {
                     index = again;
@@ -472,21 +531,35 @@ void fw_fill_end(Texture* presented, Frame& f, const gfx::FrameInfo& fi, VkImage
                  const std::function<void(VkImageView, VkImageView)>& draw) {
     State& s = state();
     Slot& sl = s.slots[s.filling];
-    const VkImageUsageFlags picture_usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    const VkImageUsageFlags picture_usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    const VkImageUsageFlags wide_usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+    const auto draw_into = [&](TrackedImage& target, VkImageView source) {
+        target.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        target.to(f.cb, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        draw(source, target.img.view);
+        target.to(f.cb, VK_IMAGE_LAYOUT_GENERAL);
+    };
+    const auto widen_into = [&](TrackedImage& wide, VkImage source, VkRect2D picture, VkFormat format, const char* name) {
+        const bool made = wide.ensure(with_margin(picture.extent), format, wide_usage, name);
+        if (!made) return false;
+        wide.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        wide.to(f.cb, VK_IMAGE_LAYOUT_GENERAL);
+        memory_barrier(f.cb);
+        copy_with_margin(f.cb, source, picture, wide.img.image);
+        memory_barrier(f.cb);
+        return true;
+    };
     const bool made = sl.finished.ensure(fi.extent, fi.format, picture_usage, "frame warp finished");
     if (!made) return;
     memory_barrier(f.cb);
-    sl.finished.layout = VK_IMAGE_LAYOUT_UNDEFINED;
-    sl.finished.to(f.cb, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-    draw(src, sl.finished.img.view);
-    sl.finished.to(f.cb, VK_IMAGE_LAYOUT_GENERAL);
+    draw_into(sl.finished, src);
     s.filled_ok = true;
     const DepthSource depth = s.depth;
     s.depth = DepthSource();
     const bool camera = at.camera && at.camera->valid;
     sl.has_camera = false;
     if (!camera || !depth.image) return;
-    const VkImageUsageFlags depth_usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+    const VkImageUsageFlags depth_usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
     const bool depth_made = sl.depth.ensure(depth.size, VK_FORMAT_R32_SFLOAT, depth_usage, "frame warp depth");
     if (!depth_made) return;
     sl.depth.to(f.cb, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -502,30 +575,30 @@ void fw_fill_end(Texture* presented, Frame& f, const gfx::FrameInfo& fi, VkImage
     vkCmdBlitImage(f.cb, depth.image, VK_IMAGE_LAYOUT_GENERAL, sl.depth.img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b,
                    VK_FILTER_NEAREST);
     sl.depth.to(f.cb, VK_IMAGE_LAYOUT_GENERAL);
-    sl.depth_size = depth.size;
+    const bool wide_depth_made = widen_into(sl.wide_depth, sl.depth.img.image, {{0, 0}, depth.size}, VK_FORMAT_R32_SFLOAT, "frame warp wide depth");
+    if (!wide_depth_made) return;
     sl.depth_inverted = depth.inverted;
     sl.depth_mode = depth.mode;
     sl.camera = *at.camera;
     sl.picture = picture_rect(at, fi.extent);
-    sl.has_camera = true;
+    sl.with_ui = false;
     const VkImageView copy = hudless_view(presented, f, false);
     extras::Taau* taau = extras::Taau::get(device());
     const VkDescriptorSet set = copy && taau ? next_mask_set(s, taau) : VK_NULL_HANDLE;
-    sl.with_hud = false;
-    if (!set) return;
-    const bool hudless_made = sl.hudless.ensure(fi.extent, fi.format, picture_usage, "frame warp hudless");
-    const VkImageUsageFlags mask_usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-    const bool mask_made = hudless_made && sl.mask.ensure(fi.extent, VK_FORMAT_R8G8B8A8_UNORM, mask_usage, "frame warp hud mask");
-    if (!mask_made) return;
-    sl.with_hud = true;
-    sl.hudless.layout = VK_IMAGE_LAYOUT_UNDEFINED;
-    sl.hudless.to(f.cb, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-    draw(copy, sl.hudless.img.view);
-    sl.hudless.to(f.cb, VK_IMAGE_LAYOUT_GENERAL);
-    sl.mask.layout = VK_IMAGE_LAYOUT_UNDEFINED;
-    sl.mask.to(f.cb, VK_IMAGE_LAYOUT_GENERAL);
+    const VkImageUsageFlags mask_usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    const bool hudless_made = set && s.drawn_hudless.ensure(fi.extent, fi.format, picture_usage, "frame warp drawn hudless");
+    const bool mask_made = hudless_made && sl.ui_mask.ensure(fi.extent, VK_FORMAT_R8G8B8A8_UNORM, mask_usage, "frame warp ui mask");
+    if (!mask_made) {
+        sl.has_camera = widen_into(sl.hudless, sl.finished.img.image, sl.picture, fi.format, "frame warp hudless");
+        return;
+    }
+    draw_into(s.drawn_hudless, copy);
+    sl.ui_mask.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    sl.ui_mask.to(f.cb, VK_IMAGE_LAYOUT_GENERAL);
     memory_barrier(f.cb);
-    taau->record_ui_mask(f.cb, set, sl.finished.img.view, sl.hudless.img.view, sl.mask.img.view, fi.extent);
+    taau->record_ui_mask(f.cb, set, sl.finished.img.view, s.drawn_hudless.img.view, sl.ui_mask.img.view, fi.extent);
+    sl.has_camera = widen_into(sl.hudless, s.drawn_hudless.img.image, sl.picture, fi.format, "frame warp hudless");
+    sl.with_ui = sl.has_camera;
 }
 
 void fw_fill_submit(gfx::Renderer::SubmitPrefix* pre) {
@@ -607,17 +680,21 @@ void fw_shutdown() {
     wait_timeline(s.read_timeline, s.read_value);
     wait_timeline(s.fill_timeline, s.fill_value);
     for (Slot& sl : s.slots)
-        for (TrackedImage* t : {&sl.finished, &sl.hudless, &sl.mask, &sl.depth})
+        for (TrackedImage* t : {&sl.finished, &sl.hudless, &sl.ui_mask, &sl.depth, &sl.wide_depth})
             if (t->img.image) device().destroy_image(t->img);
-    if (s.output.image) device().destroy_image(s.output);
-    s.pass.shutdown();
+    if (s.drawn_hudless.img.image) device().destroy_image(s.drawn_hudless.img);
+    s.drawn_hudless = TrackedImage();
+    for (gfx::Image* image : {&s.output, &s.composed}) {
+        if (image->image) device().destroy_image(*image);
+        *image = gfx::Image();
+    }
+    for (PresentPass* pass : {&s.pass, &s.ui_pass, &s.scene_pass}) pass->shutdown();
     if (s.pool) vkDestroyCommandPool(dev, s.pool, nullptr);
     if (s.mask_pool) vkDestroyDescriptorPool(dev, s.mask_pool, nullptr);
     if (s.fill_timeline) vkDestroySemaphore(dev, s.fill_timeline, nullptr);
     if (s.read_timeline) vkDestroySemaphore(dev, s.read_timeline, nullptr);
     extras::framewarp_shutdown();
     for (Slot& sl : s.slots) sl = Slot();
-    s.output = gfx::Image();
     s.pool = VK_NULL_HANDLE;
     s.mask_pool = VK_NULL_HANDLE;
     s.fill_timeline = s.read_timeline = VK_NULL_HANDLE;

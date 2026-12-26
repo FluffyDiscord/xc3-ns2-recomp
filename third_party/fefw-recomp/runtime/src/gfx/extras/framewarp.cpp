@@ -43,7 +43,7 @@ struct State {
     uint32_t width = 0, height = 0;
     unsigned int frame_id = 0;
     uint64_t evaluations = 0;
-    NVSDK_NGX_Resource_VK hudless{}, depth{}, output{}, backbuffer{}, ui{};
+    NVSDK_NGX_Resource_VK hudless{}, depth{}, output{};
     WarpCameras cameras{};
 };
 
@@ -117,17 +117,12 @@ NVSDK_NGX_Resource_VK* resource(NVSDK_NGX_Resource_VK& r, const WarpImage& i, bo
     return &r;
 }
 
-void subrect(NVSDK_NGX_Parameter* p, const char* key, VkRect2D r) {
-    const uint32_t x = static_cast<uint32_t>(r.offset.x), y = static_cast<uint32_t>(r.offset.y), w = r.extent.width, h = r.extent.height;
-    char name[96];
-    std::snprintf(name, sizeof name, "%s.Subrect.Base.X", key);
-    p->Set(name, x);
-    std::snprintf(name, sizeof name, "%s.Subrect.Base.Y", key);
-    p->Set(name, y);
-    std::snprintf(name, sizeof name, "%s.Subrect.Width", key);
-    p->Set(name, w);
-    std::snprintf(name, sizeof name, "%s.Subrect.Height", key);
-    p->Set(name, h);
+void whole_image(NVSDK_NGX_Parameter* p, const char* image) {
+    for (const char* field : {"Base.X", "Base.Y", "Width", "Height"}) {
+        char name[96];
+        std::snprintf(name, sizeof name, "Latewarp.%s.Subrect.%s", image, field);
+        p->Set(name, 0u);
+    }
 }
 
 }  // namespace
@@ -162,26 +157,15 @@ bool framewarp_evaluate(VkDevice device, VkCommandBuffer cb, const WarpInputs& i
         s.height = in.output.height;
         NXLOG_I(kTag, "Frame Warp: feature created at %ux%u", s.width, s.height);
     }
-    const bool with_hud = in.backbuffer.image && in.ui_color_alpha.image;
     p->Set("Latewarp.HudlessColor", static_cast<void*>(resource(s.hudless, in.hudless, false)));
     p->Set("Depth", static_cast<void*>(resource(s.depth, in.depth, false)));
     p->Set("MotionVectors", static_cast<void*>(nullptr));
     p->Set("Latewarp.NoWarpMask", static_cast<void*>(nullptr));
     p->Set("Output", static_cast<void*>(resource(s.output, in.output, true)));
-    p->Set("Latewarp.Backbuffer", static_cast<void*>(with_hud ? resource(s.backbuffer, in.backbuffer, false) : nullptr));
-    p->Set("Latewarp.UIColorAlpha", static_cast<void*>(with_hud ? resource(s.ui, in.ui_color_alpha, false) : nullptr));
-    const uint32_t depth_w = in.depth_size.width ? in.depth_size.width : in.depth.width;
-    const uint32_t depth_h = in.depth_size.height ? in.depth_size.height : in.depth.height;
-    const bool picture_given = in.picture.extent.width && in.picture.extent.height;
-    const VkRect2D picture = picture_given ? in.picture : VkRect2D{{0, 0}, {in.output.width, in.output.height}};
-    const VkRect2D none = {};
-    subrect(p, "Latewarp.Output", picture);
-    subrect(p, "Latewarp.HudlessColor", picture);
-    subrect(p, "Latewarp.Depth", VkRect2D{{0, 0}, {depth_w, depth_h}});
-    subrect(p, "Latewarp.Backbuffer", with_hud ? picture : none);
-    subrect(p, "Latewarp.UIColorAlpha", with_hud ? picture : none);
-    subrect(p, "Latewarp.NoWarpMask", none);
-    subrect(p, "Latewarp.MV", none);
+    p->Set("Latewarp.Backbuffer", static_cast<void*>(nullptr));
+    p->Set("Latewarp.UIColorAlpha", static_cast<void*>(nullptr));
+    // zeros: the whole of each image
+    for (const char* image : {"Output", "HudlessColor", "Depth", "Backbuffer", "UIColorAlpha", "NoWarpMask", "MV"}) whole_image(p, image);
     s.cameras = in.cameras;   // the runtime copies them during the evaluate call
     p->Set("Latewarp.WorldToViewMatrix", static_cast<void*>(s.cameras.target_world_to_view));
     p->Set("Latewarp.ViewToClipMatrix", static_cast<void*>(s.cameras.target_view_to_clip));
@@ -191,8 +175,8 @@ bool framewarp_evaluate(VkDevice device, VkCommandBuffer cb, const WarpInputs& i
     p->Set("Latewarp.DepthInverted", in.depth_inverted ? 1u : 0u);
     p->Set("Latewarp.EvalFlags", 0u);
     p->Set("Latewarp.UsePremultiplyUIAlpha", 0u);
-    // @invariant also for a picture warped again between game frames: marked as a repeat, the warp overshot and snapped back
-    p->Set("Latewarp.IsRenderedFrame", 1u);
+    // @invariant 1 makes the runtime return the picture unturned
+    p->Set("Latewarp.IsRenderedFrame", 0u);
     p->Set("Latewarp.FrameID", ++s.frame_id);
     const NVSDK_NGX_Result r = s.evaluate(cb, s.feature, p, nullptr);
     if (NVSDK_NGX_FAILED(r)) {
@@ -201,7 +185,7 @@ bool framewarp_evaluate(VkDevice device, VkCommandBuffer cb, const WarpInputs& i
         s.off = true;
         return false;
     }
-    if (++s.evaluations == 1) NXLOG_I(kTag, "Frame Warp: first evaluation recorded (%ux%u, depth %ux%u)", s.width, s.height, depth_w, depth_h);
+    if (++s.evaluations == 1) NXLOG_I(kTag, "Frame Warp: first evaluation recorded (%ux%u, depth %ux%u)", s.width, s.height, in.depth.width, in.depth.height);
     return true;
 }
 
@@ -242,43 +226,55 @@ struct StickSample {
     float x = 0.0f, y = 0.0f;   // stick_curve of each axis
 };
 
+// @invariant a turn shows no more than the margin beyond the screen's edges holds (kMarginShare in nvn_framewarp.cpp)
+constexpr float kLargestTurn = 0.085f;    // radians (4.9 degrees)
+constexpr float kLargestSpeed = 2.8f;     // radians a second: kLargestTurn over 30 ms, longer than most pictures take to the screen
+
 struct CameraState {
     std::mutex mu;
     WarpCamera latest;
     std::deque<StickSample> stick;          // the last ~1.5 s of polls
-    float sign_x = 0.0f, sign_y = 0.0f;     // the game's stick = sign * the controller's; 0 = not seen yet
-    float raw_x = 0.0f, raw_y = 0.0f;       // the controller's last poll
+    float seconds_to_screen = 0.02f;        // from the game's turn to the screen, averaged
 };
-
-// From one turn where both values are clear (a third of the way out or more).
-void match_axis(float game, float controller, float* sign, const char* axis) {
-    const bool clear = std::fabs(game) > 0.3f && std::fabs(controller) > 0.3f;
-    if (!clear) return;
-    const float seen = game * controller > 0.0f ? 1.0f : -1.0f;
-    if (seen != *sign) NXLOG_I(kTag, "Frame Warp: the game reads stick %s as %+.0f x the controller", axis, static_cast<double>(seen));
-    *sign = seen;
-}
 
 CameraState& cams() {
     static CameraState s;
     return s;
 }
 
-// The stick's curve values integrated over [from, to] (seconds x curve), held constant between polls.
-void stick_integral(const std::deque<StickSample>& samples, uint64_t from, uint64_t to, float* ix, float* iy) {
-    *ix = *iy = 0.0f;
-    if (to <= from) return;
-    for (size_t i = 0; i < samples.size(); ++i) {
-        const uint64_t start = std::max(samples[i].ns, from);
-        const uint64_t end = std::min(i + 1 < samples.size() ? samples[i + 1].ns : to, to);
-        if (end <= start) continue;
-        const float seconds = static_cast<float>(end - start) * 1e-9f;
-        *ix += samples[i].x * seconds;
-        *iy += samples[i].y * seconds;
+// The speed (radians a second) the warp turns at for a stick curve value: all of a slow turn, less and less towards kLargestSpeed.
+FrameWarpTurn warp_speed(const FrameWarpOrbit& o, float x, float y) {
+    const float yaw = o.yaw_per_second * (o.invert_x ? -x : x);
+    const float pitch = o.pitch_per_second * (o.invert_y ? -y : y);
+    const float wanted = std::hypot(yaw, pitch);
+    const float share = wanted > 1e-6f ? kLargestSpeed * std::tanh(wanted / kLargestSpeed) / wanted : 1.0f;
+    return {yaw * share, pitch * share};
+}
+
+FrameWarpTurn within_limits(const FrameWarpOrbit& o, FrameWarpTurn turn) {
+    const float pitch = std::clamp(o.pitch + turn.pitch, o.pitch_min, o.pitch_max) - o.pitch;
+    return {std::clamp(turn.yaw, -kLargestTurn, kLargestTurn), std::clamp(pitch, -kLargestTurn, kLargestTurn)};
+}
+
+// add(poll, seconds) for every poll of the stick within [from, to], each held until the next.
+template <typename Add>
+void for_stick_between(const CameraState& s, uint64_t from, uint64_t to, Add add) {
+    for (size_t i = 0; i < s.stick.size(); ++i) {
+        const uint64_t start = std::max(s.stick[i].ns, from);
+        const uint64_t end = std::min(i + 1 < s.stick.size() ? s.stick[i + 1].ns : to, to);
+        if (end > start) add(s.stick[i], static_cast<float>(end - start) * 1e-9f);
     }
 }
 
-constexpr float kLargestTurn = 0.6f;      // radians: a warp never turns more (full stick over ~110 ms from input to screen is 0.46)
+FrameWarpTurn turn_between(const FrameWarpOrbit& o, const CameraState& s, uint64_t from, uint64_t to) {
+    FrameWarpTurn turn;
+    for_stick_between(s, from, to, [&](const StickSample& poll, float seconds) {
+        const FrameWarpTurn speed = warp_speed(o, poll.x, poll.y);
+        turn.yaw += speed.yaw * seconds;
+        turn.pitch += speed.pitch * seconds;
+    });
+    return within_limits(o, turn);
+}
 
 // Column-vector 4x4 helpers (row-major storage, m[row * 4 + col]).
 void multiply(const float a[16], const float b[16], float out[16]) {
@@ -324,22 +320,43 @@ void framewarp_note_camera(const float view[16], const float projection[16], con
 }
 
 void framewarp_note_stick(float x, float y) {
-    if (!framewarp_requested()) return;
     CameraState& s = cams();
     const uint64_t now = FrameLimiter::now_ns();
     std::lock_guard<std::mutex> lk(s.mu);
-    s.raw_x = x;
-    s.raw_y = y;
-    s.stick.push_back({now, stick_curve(x), stick_curve(y)});
+    // the game's camera reads both axes the other way round
+    s.stick.push_back({now, stick_curve(-x), stick_curve(-y)});
     while (!s.stick.empty() && now - s.stick.front().ns > 1500000000ull) s.stick.pop_front();
 }
 
-void framewarp_note_game_stick(float x, float y) {
-    if (!framewarp_requested()) return;
+CameraStick camera_stick_now() {
     CameraState& s = cams();
     std::lock_guard<std::mutex> lk(s.mu);
-    match_axis(x, s.raw_x, &s.sign_x, "x");
-    match_axis(y, s.raw_y, &s.sign_y, "y");
+    if (s.stick.empty()) return {};
+    const StickSample& held = s.stick.back();
+    return {held.x, held.y};
+}
+
+CameraStick camera_stick_between(uint64_t from_ns, uint64_t to_ns) {
+    CameraState& s = cams();
+    std::lock_guard<std::mutex> lk(s.mu);
+    float x = 0.0f, y = 0.0f, total = 0.0f;
+    for_stick_between(s, from_ns, to_ns, [&](const StickSample& poll, float seconds) {
+        x += poll.x * seconds;
+        y += poll.y * seconds;
+        total += seconds;
+    });
+    if (total <= 0.0f) return {};
+    return {x / total, y / total};
+}
+
+FrameWarpTurn framewarp_turn_ahead(const FrameWarpOrbit& orbit) {
+    if (!framewarp_available() || !orbit.turning) return {};
+    CameraState& s = cams();
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (s.stick.empty()) return {};
+    const StickSample& held = s.stick.back();
+    const FrameWarpTurn speed = warp_speed(orbit, held.x, held.y);
+    return within_limits(orbit, {speed.yaw * s.seconds_to_screen, speed.pitch * s.seconds_to_screen});
 }
 
 WarpCamera framewarp_frame_camera() {
@@ -357,20 +374,19 @@ WarpCameras framewarp_cameras_now(const WarpCamera& c, bool depth_minus_one) {
     if (o.turning) {
         CameraState& s = cams();
         std::lock_guard<std::mutex> lk(s.mu);
-        float ix = 0.0f, iy = 0.0f;
         const uint64_t since = o.sampled_ns ? o.sampled_ns : c.noted_ns;
         const uint64_t now = FrameLimiter::now_ns();
-        stick_integral(s.stick, since, now, &ix, &iy);
-        ix *= s.sign_x;
-        iy *= s.sign_y;
-        const float game_yaw = o.yaw_per_second * (o.invert_x ? -ix : ix);
-        const float pitch_wanted = o.pitch + o.pitch_per_second * (o.invert_y ? -iy : iy);
-        const float game_pitch = std::clamp(pitch_wanted, o.pitch_min, o.pitch_max) - o.pitch;
-        turn_yaw = std::clamp(game_yaw, -kLargestTurn, kLargestTurn);
-        turn_elevation = std::clamp(game_pitch, -kLargestTurn, kLargestTurn);
+        const float seconds = std::min(static_cast<float>(now - since) * 1e-9f, 0.2f);
+        s.seconds_to_screen += (seconds - s.seconds_to_screen) / 256.0f;
+        // @invariant over the average time to the screen, not this picture's own: its few ms of difference would shake the image
+        const uint64_t until = since + static_cast<uint64_t>(s.seconds_to_screen * 1e9f);
+        const FrameWarpTurn turn = turn_between(o, s, since, until);
+        turn_yaw = std::clamp(turn.yaw - o.drawn_ahead.yaw, -kLargestTurn, kLargestTurn);
+        turn_elevation = std::clamp(turn.pitch - o.drawn_ahead.pitch, -kLargestTurn, kLargestTurn);
     }
     // The camera turned about the pivot: yaw about the world's up axis, elevation about the horizontal axis across the turned
     // eye direction. Its world-to-view matrix is the rendered one times the inverse turn: V' = V * T(p) * R^-1 * T(-p).
+    // @invariant about the pivot, as the game turns it: turned about the eye, the character slides off its place
     const float up[3] = {0.0f, 1.0f, 0.0f};
     float yaw_turn[16], elevation_turn[16];
     rotation(up, -turn_yaw, yaw_turn);

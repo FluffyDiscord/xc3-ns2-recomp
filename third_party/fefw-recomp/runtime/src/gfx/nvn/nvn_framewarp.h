@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Frame Warp at the present: the render thread fills one of three slots per game frame, a presenter thread owns the swapchain and
-// shows the newest slot warped at every display refresh.
+// shows each slot once, warped to the newest camera input.
 #pragma once
 
 #include <functional>

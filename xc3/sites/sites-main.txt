@@ -10,6 +10,8 @@
 # nnMain). It runs once per frame on the main thread: suspend polling, the frame dt clamp to 1/30 s, framework/input/
 # render sync, and post-frame listeners. The frame boundary, the fps counter and the game's own frame pacing come from it.
 entryhook 710148d400
+entryhook 7100fba990  # submit and present the last recorded picture, called at the start of the next one
+inline 710143ca88     # the picture is recorded
 
 # Pin the primary scene size during target creation and reassignment.
 inline 7100fec414
@@ -47,7 +49,9 @@ inline 71002bc504     # its invert-x option in w8
 inline 71002bc518     # its invert-y option in w8
 inline 71002bc5d4     # its yaw turn per step at full stick curve in s0 (radians)
 inline 71002bc608     # its pitch turn per step at full stick curve in s0 (radians)
+inline 71002ba300     # the angles the field camera's eye is built from: s1 = yaw, s0 = -(pitch offset + pitch) (x19 = controller)
 inline 71002ba460     # the field camera's eye (sp+0x50) and orbit target (sp+0x40) after the collision pull (x19 = controller)
+inline 71002bae60     # the same two, final: the step's camera is built from them next (x19 = controller)
 
 # Graphics options ([xc3] keys, xc3_boot.cpp arm_graphics_options), ported from jmars125/xc3-recomp PR 151 (Switch 1 2.2.1
 # patches, re-found in this binary; research/ghidra findings). A hook is registered only when its option is on.

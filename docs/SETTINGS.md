@@ -40,6 +40,7 @@ Default controls (`controls.ini`, `[bindings.all]`):
 | `[upscale] render_quality` | `nxrt.ini` | internal resolution: `native`, `quality`, ... (the F1 page writes it) |
 | `[upscale] fsr_dll`, `dlss_dll` | `nxrt.ini` | where the FSR 3 / Streamline DLLs are, if not in `upscalers\` |
 | `[dlss] frame_gen` | `nxrt.ini` | `0` (default), `dlss`, `fsr3` or `framewarp` (NVIDIA Reflex 2 Frame Warp, with `dlss` upscaling) |
+| `[latency] mode` | `nxrt.ini` | `off` (default), `on` or `boost`: NVIDIA Reflex or AMD Anti-Lag 2; `framewarp` turns Reflex on by itself |
 | `[hdr] mode` | `controls.ini` | HDR output; set from F1 |
 | `[display] window_mode`, `width`, `height` | `controls.ini` | window |
 

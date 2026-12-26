@@ -53,7 +53,7 @@ struct LowLatency::Impl {
     std::atomic<uint64_t> last_present_ns{0};  // when the last present started: the in-flight wait is skipped while nothing is being presented
     uint64_t present_id = 0;                  // id of the present in progress (render thread)
     uint64_t present_sim = 0;                 // simulation id shown by the present in progress (0: none)
-    uint64_t last_present_id = 0;
+    std::atomic<uint64_t> last_present_id{0};
     std::atomic<bool> submit_marked{false};   // RENDERSUBMIT_START was set for the frame in progress
     std::atomic<bool> extra_present{false};   // the present in progress shows a picture again
     std::atomic<bool> shows_given{false};     // the present in progress shows shows_sim (Frame Warp's presenter)
@@ -299,7 +299,10 @@ void LowLatency::wait_in_flight() {
 void LowLatency::sim_begin() {
     if (!impl_->running()) return;
     Impl& s = *impl_;
-    const uint64_t id = s.sim_id.fetch_add(1) + 1;
+    // @invariant a present without a simulated frame (loading, films) takes an id too: the next frame starts above it, or Reflex
+    // never sees the input and the present of one frame under the same id again.
+    const uint64_t id = std::max(s.sim_id.load(), s.last_present_id.load()) + 1;
+    s.sim_id.store(id);
     const uint64_t t0 = FrameLimiter::now_ns();
     if (s.ab_period_s > 0 && t0 >= s.ab_next_ns) {       // A/B test mode: flip the mode, forget the averages
         std::lock_guard<std::mutex> ql(s.dev->queue_mutex());
@@ -393,7 +396,7 @@ void LowLatency::submit_begin() {
     uint64_t id;
     {
         std::lock_guard<std::mutex> lk(s.mu);
-        id = s.pending.empty() ? s.last_present_id + 1 : s.pending.front();
+        id = s.pending.empty() ? s.last_present_id.load() + 1 : s.pending.front();
     }
     s.marker(VK_LATENCY_MARKER_SIMULATION_END_NV, id);
     s.marker(VK_LATENCY_MARKER_RENDERSUBMIT_START_NV, id);
@@ -446,7 +449,7 @@ uint64_t LowLatency::present_begin() {
     }
     // The id for VkPresentIdKHR and the Reflex markers must increase; the probe marks use the simulation id (or 0), so a present without a
     // simulation does not shift every later frame's id.
-    const uint64_t id = std::max(sim, s.last_present_id + 1);
+    const uint64_t id = std::max(sim, s.last_present_id.load() + 1);
     s.present_id = id;
     s.present_sim = sim;
     s.last_present_id = id;

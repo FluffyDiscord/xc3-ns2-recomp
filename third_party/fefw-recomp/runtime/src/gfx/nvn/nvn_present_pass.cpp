@@ -24,7 +24,7 @@ struct PushConstants {
 
 }  // namespace
 
-bool PresentPass::init(gfx::Device& dev, VkFormat color_format) {
+bool PresentPass::init(gfx::Device& dev, VkFormat color_format, PresentWhere where) {
     if (dev_) return true;
     dev_ = &dev;
     format_ = color_format;
@@ -113,7 +113,16 @@ bool PresentPass::init(gfx::Device& dev, VkFormat color_format) {
     VkPipelineMultisampleStateCreateInfo ms = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
     ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
     VkPipelineColorBlendAttachmentState cba = {};
-    cba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    cba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT;
+    where_ = where;
+    if (where == PresentWhere::Everywhere) {
+        cba.colorWriteMask |= VK_COLOR_COMPONENT_A_BIT;
+    } else {
+        const bool alpha_set = where == PresentWhere::AlphaSet;
+        cba.blendEnable = VK_TRUE;
+        cba.srcColorBlendFactor = alpha_set ? VK_BLEND_FACTOR_DST_ALPHA : VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA;
+        cba.dstColorBlendFactor = alpha_set ? VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA : VK_BLEND_FACTOR_DST_ALPHA;
+    }
     VkPipelineColorBlendStateCreateInfo cb = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
     cb.attachmentCount = 1;
     cb.pAttachments = &cba;
@@ -228,7 +237,7 @@ void PresentPass::record(VkCommandBuffer cb, VkImageView dst_view, VkExtent2D ds
     VkRenderingAttachmentInfo att = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
     att.imageView = dst_view;
     att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    att.loadOp = keep_aspect ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    att.loadOp = where_ != PresentWhere::Everywhere ? VK_ATTACHMENT_LOAD_OP_LOAD : keep_aspect ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     att.clearValue.color = {{0.0f, 0.0f, 0.0f, 1.0f}};
     VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO};

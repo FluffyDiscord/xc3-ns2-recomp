@@ -31,7 +31,7 @@ laptop-class NVIDIA GPU). This is a milestone, not a finished port. Only the fir
 - Play through more of the game (field, battles, menus, saves) and fix what shows up, with a log and screenshot for each.
 - Shrink the set of shaders that exist in no file, or make their collection part of normal play.
 - Record results per GPU vendor and driver.
-- Handle the hook sites that have no code yet (frame boundary, frame step, scene targets, tutorial queue, spinlock); see
+- Handle the hook sites that have no code yet (frame step, scene targets, tutorial queue, spinlock); see
   "Sites without a handler" in `docs/XC3-MAIN-SITES.md`. The `main`-relative hooks behind `XC3_ARM_XC3_MAIN_SITES` in
   `xc3_boot.cpp` belong to other game builds.
 - Finish renaming internal identifiers that still carry a `301` suffix (`opus301.cpp`, `audio301.cpp`,

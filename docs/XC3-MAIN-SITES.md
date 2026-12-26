@@ -22,8 +22,44 @@ nnMain
 ```
 
 `main+0x148d400` is the condition function of the frame loop (`while (f_710148d400())`). It is the natural frame
-boundary: it runs exactly once per frame on the main thread. No code handles this site: the frame limiter waits in the
-present call (boot log: `limiter in the present call (no frame update to hook)`).
+boundary: it runs exactly once per frame on the main thread. `arm_frame_boundary()` handles it: the frame limiter and the
+low-latency modes wait there (boot log: `frame boundary: armed at main+0x148d400`).
+
+The game has a logic thread (this loop) and a drawing thread. In one frame the logic thread passes the boundary, starts the
+drawing thread, moves the world (30 times a second, `main+0x143cf50` says if this frame does) and waits in the game's own
+limiter. The drawing thread records the picture of the step before.
+
+As built, the drawing thread submits and presents a picture (`main+0xfba990`) at the start of its *next* frame.
+`arm_present_at_once()` calls that function as soon as the recording ends (`main+0x143ca88`) and skips the late call.
+
+## The Field Camera
+
+The game draws a blend of the last two camera steps (`main+0x146ca60`, reached from `main+0x146c850`), so the picture shows a
+camera 17 to 50 ms old before it is recorded. `arm_field_camera()` keeps the steps and their blend for the camera's place and
+adds the stick's turn in every picture:
+
+1. At the frame boundary the stick's average since the last boundary adds its part of a step (frame time times 30) to the
+   waiting turn. The average follows the stick's whole path, so a change of direction inside a frame does not jump.
+2. When the drawing thread starts a picture, the blended camera turns about its target by the waiting turn.
+3. The next step takes the waiting turn instead of its own reading of the stick, so both always agree and the speed stays
+   the game's. A step takes one full turn at most, and the rest waits for the next step.
+
+The limit in point 3 matters because of the game's check for camera cuts (`main+0x1467df0`): an eye that moves more than 2
+units and turns more than 5 degrees between two steps is a cut, and the game then draws the older step. A full turn at the
+farthest zoom of the field save moves the eye by 1.9 units. If the check still finds a cut and the target did not jump, the
+picture gets its turn from the older step.
+
+Walls are looked for two steps ahead on a held stick, where the camera is when the step is drawn. Only the distance is
+kept from there: the eye then turns back to the step's own angle.
+
+World UI (quest markers) is placed by the logic with its newest step, which is up to 16 degrees behind the drawn camera.
+Each marker keeps its world point, and its draws move to where the drawn camera has that point
+(`project_into_drawn_picture()`, the game's own projection `main+0x1467810`). A marker held at the screen's edge stays there
+until its point is inside again.
+
+Measured on the field save (RTX 4090, 3440x1440 DLAA, no window), from the moment the stick turns the camera to the
+finished picture: 76 ms before, 17 ms now. Over stick swings of 0.3 to 1.1 seconds the drawn camera stays within 0.1 degrees
+of the stick's path at the game's 240 degrees a second.
 
 Every other line was found by cross-referencing a call site against its effect, then confirmed in play:
 
@@ -35,8 +71,11 @@ Every other line was found by cross-referencing a call site against its effect, 
 | `inline 7100649634` (s2), `71007be2b4`, `71008c25b4`, `710096dc08`, `710096eb38` (s0), `71002b1b40` ([x20]), `710077f988` (world points on the canvas) | where each kind of world UI has its point's final canvas x: the quest marker, the enemy label, the name plate, `+0x96dc18`'s widget and the target ring after their own clamps (the ring also picks a side for a target behind the camera there, `+0x96eaf0`), everything else at the shared projection `+0x2b1af0` (leaf `+0x1467810`, always given 1920x1080); `+0x77f988` is a talk bubble that takes a fixed place instead. They only record the point: the canvas spans the whole 3D frame, so the game's own clamps and on-screen tests stay right on `0..1920` |
 | `inline 710114e994` (layout object constructor) | the object in `x19` is new: a mark left by the object that had this memory before is dropped. `[obj+0x3c0]` is the canvas x the object draws at in this frame, which the game moves between the places the setter was given (twice as many frames as places at 60 fps) |
 | `main+0x116ea44` (UI blur target creation, not hooked: the runtime matches it as a return address) | `+0x116e960` creates the menus' blur targets from the size at `+0x818`/`+0x81c` (256x256): the object at `+0x3f8` (return `+0x116ea08`) and the one at `+0x10` (return `+0x116ea44`). A frame trace of the title menu shows the `+0x10` target drawn from the whole 3440x1440 window with five filtered taps per texel, the `+0x3f8` target blurred from it with five taps in texture coordinates, and the panel drawn from the `+0x3f8` target. Not yet confirmed in play |
-| `inline 710127a7e4` (Frame Warp camera) | after `bl 0x11f8960` every matrix of the ScnObjCam in `x22` is current (view `+0x000` and projection `+0x040`, row-major with the translation in the last column, eye `+0x3d4`); the field camera is the view whose eye is one of the last 32 eyes `inline 71002ba460` saw (the newest of equal ones: a still camera repeats its eye), at the screen's aspect, looking at that update's orbit target (about 4 views a frame share the eye). Run on the field save: about 60 such views a second, all facing the target, drawn 20 to 45 ms after their update; the orbit target lands at the screen's centre (within 0.001 of it) (`%TEMP%\xc3-run-fw7.log`, `fw11.log`, `fw16.log`) |
-| `entryhook 71002bc0b0`, `inline 71002bc504`, `71002bc518`, `71002bc5d4`, `71002bc608`, `71002ba460` (Frame Warp turn) | the field camera controller's stick turn (one caller, `71002ba044`; main thread, skipped while bit 0 of `+0x2ed` is set): `x0` = controller (yaw `+0x250` and pitch `+0x258` in radians, pitch limits `+0xec`/`+0xf0` in degrees less `+0x260`, input held off while the float at `+0x294` is above 0), `x1` = the step (seconds `+8`, turn steps `+0xc`); the invert options in `w8` before the `fcsel`/`cmp` at `bc504`/`bc518`; the turn per step at full stick curve, in radians, in `s0` at `bc5d4` (yaw: `lerp(+0x100, +0x104, camera speed / 4)`) and `bc608` (pitch: `+0x10c`, `+0x110`). Then `ba2ec`..`ba438` builds eye = target + d (sin yaw cos e, sin e, cos yaw cos e), e = pitch + `+0x260`, target = `+0x5390` raised; at `ba460` (`x19` = controller, after the collision pull at `ba45c`) the eye is at `sp+0x50` and the target at `sp+0x40`; the stick the turn read is at controller `+0x1b0`/`+0x1b4`. Run on the field save: rates 4.189 rad/s yaw and 2.618 rad/s pitch, the game's stick flipped on both axes against the controller's, and the yaw these rates predict from the controller matched the game's own yaw over 55 turns (`%TEMP%\xc3-run-fw9.log`) |
+| `inline 710127a7e4` (Frame Warp camera) | after `bl 0x11f8960` every matrix of the ScnObjCam in `x22` is current (view `+0x000` and projection `+0x040`, row-major with the translation in the last column, eye `+0x3d4`); the field camera is the view with the eye the turned camera has, at the screen's aspect, looking at its orbit target (about 4 views a frame share the eye) |
+| `entryhook 71002bc0b0`, `inline 71002bc504`, `71002bc518`, `71002bc5d4`, `71002bc608`, `71002ba460` (field camera turn) | the field camera controller's stick turn (one caller, `71002ba044`; main thread, skipped while bit 0 of `+0x2ed` is set): `x0` = controller (yaw `+0x250` and pitch `+0x258` in radians, pitch limits `+0xec`/`+0xf0` in degrees less `+0x260`, input held off while the float at `+0x294` is above 0), `x1` = the step (seconds `+8`, turn steps `+0xc`); the invert options in `w8` before the `fcsel`/`cmp` at `bc504`/`bc518`; the turn per step at full stick curve, in radians, in `s0` at `bc5d4` (yaw: `lerp(+0x100, +0x104, camera speed / 4)`) and `bc608` (pitch: `+0x10c`, `+0x110`). Then `ba2ec`..`ba438` builds eye = target + d (sin yaw cos e, sin e, cos yaw cos e), e = pitch + `+0x260`, target = `+0x5390` raised; at `ba460` (`x19` = controller, after the collision pull at `ba45c`) the eye is at `sp+0x50` and the target at `sp+0x40`; the stick the turn read is at controller `+0x1b0`/`+0x1b4`, its curve in `s8` at `bc5d4` and `s10` at `bc608`. Run on the field save: rates 4.189 rad/s yaw and 2.618 rad/s pitch, the game's stick flipped on both axes against the controller's, and the yaw these rates predict from the controller matched the game's own yaw over 55 turns (`%TEMP%\xc3-run-fw9.log`) |
+| `inline 71002ba300` (field camera, wall two steps ahead) | the angles the field camera's eye is built from, loaded and not yet used: `s1` = yaw, `s0` = -(pitch offset + pitch), `x19` = controller. The controller's own angles stay as they are, and the collision pull at `+0x2bed70` runs after it |
+| `inline 71002bae60` (field camera, final eye) | the eye at `sp+0x50` and the target at `sp+0x40` are final and `x19` is the controller. Every path of the step reaches it. Near the ground the game moves the eye again after `ba460`, so an eye read at `ba460` is not always the one that is drawn |
+| `entryhook 7100fba990`, `inline 710143ca88` (present at once) | `fba990` submits the command set that is *not* the one at `[[main+0x1ae9478]]`, presents its picture and acquires the next; `143ca88` follows the call that ends the recording. The handler points the index at the other set for the call, so the set just recorded is presented |
 | `entryhook 71011f8950`, `71011fec50` (ScnObjCam) | the perspective setter and the projection updater both write the 16:9 constant 1.7778; with the hook the log shows the window aspect (e.g. 2.3889 at 3440×1440) and circles stay circles |
 | `inline 71010749ac` (upscaler output remake) | `+0x1074950` remakes the upscaler's output only when the 3D size differs from the one it stored; at boot it made an 8x8 stand-in and stored the base size, so a 3D set at the base size (`native` render quality) kept the stand-in and DLSS refused it (`slEvaluateFeature failed`, a black scene). The handler lets the remake run when the stored output size is not the wanted one (`[[x19+8]+0x1914]`). Not yet confirmed in play |
 
@@ -47,7 +86,6 @@ behavior there.
 
 | site | what the address is |
 |---|---|
-| `entryhook 710148d400` | the frame boundary (see above) |
 | `inline 7100010d08` | the frame step: `v0` is the vsync interval times the vsync period |
 | `inline 7100fec414`, `7100fed068`, `7100fed098`, `7100fed180`, `entryhook 7101079770`, `710107a170` | creation and reassignment of the primary scene's render targets |
 | `entryhook 7100f71b60` | the tutorial queue, type 8 |

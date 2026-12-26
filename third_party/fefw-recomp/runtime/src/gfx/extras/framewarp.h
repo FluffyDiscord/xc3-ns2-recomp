@@ -26,10 +26,8 @@ struct WarpCameras {
 };
 
 struct WarpInputs {
-    WarpImage hudless, depth, output;        // output: storage image at the output size, every image in VK_IMAGE_LAYOUT_GENERAL
-    WarpImage backbuffer, ui_color_alpha;    // optional pair: the HUD stays where it is
-    VkRect2D picture = {};                   // the 3D picture's rectangle in output, hudless, backbuffer and mask (letterbox bars left out)
-    VkExtent2D depth_size = {};              // the depth's used region (the render size), from its top-left corner
+    // The picture before the UI, with the same margin beyond the screen's edges in each; output: storage image. Every image in GENERAL.
+    WarpImage hudless, depth, output;
     bool depth_inverted = false;
     WarpCameras cameras;
 };
