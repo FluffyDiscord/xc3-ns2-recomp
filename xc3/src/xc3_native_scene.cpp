@@ -174,6 +174,28 @@ uint32_t sum_counts(const uint16_t* counts) {
 uint16_t saturate_count(uint32_t count) { return static_cast<uint16_t>(std::min(count, 0xffffu)); }
 uint32_t align_to_32(uint32_t size) { return size + (-size & 31u); }
 
+void write_solid_rows(const RowWriter& writer, const SolidList* list, InstanceRow* row) {
+    for (; list != nullptr; list = list->next) {
+        for (int32_t i = 0; i < list->count; ++i) writer.write(*list->points[i], *row++);
+    }
+}
+
+void write_faded_rows(const RowWriter& writer, const FadedList* list, InstanceRow* row) {
+    for (; list != nullptr; list = list->next) {
+        for (int32_t i = 0; i < list->count; ++i, ++row) {
+            writer.write(*list->points[i], *row);
+            row->color[3] = list->alphas[i];
+        }
+    }
+}
+
+bool has_points(const FadedList* list) {
+    for (; list != nullptr; list = list->next) {
+        if (list->count > 0) return true;
+    }
+    return false;
+}
+
 int write_instance_rows(Ctx* c, uint64_t, void*) {
     DrawCell& cell = *guest<DrawCell>(c->x[1]);
     if (cell.instance_count == 0) return 1;
@@ -203,21 +225,17 @@ int write_instance_rows(Ctx* c, uint64_t, void*) {
 
     const uint64_t camera = load<uint64_t>(get_engine() + 2824);
     const RowWriter writer(table, load<const View*>(camera + 16)->position, size);
-    InstanceRow* row = rows;
-    for (; solid != nullptr; solid = solid->next) {
-        for (int32_t i = 0; i < solid->count; ++i) writer.write(*solid->points[i], *row++);
-    }
-
-    bool has_faded = false;
-    row = guest<InstanceRow>(reinterpret_cast<uint64_t>(rows) + solid_size);
-    for (; faded != nullptr; faded = faded->next) {
-        for (int32_t i = 0; i < faded->count; ++i, ++row) {
-            writer.write(*faded->points[i], *row);
-            row->color[3] = faded->alphas[i];
-            has_faded = true;
-        }
-    }
+    const bool has_faded = has_points(faded);
     if (has_faded) cell.flags |= 8;
+
+    InstanceRow* const faded_rows = guest<InstanceRow>(to_guest(rows) + solid_size);
+    if (t_postponed_rows != nullptr) {
+        t_postponed_rows->push_back([writer, solid, rows] { write_solid_rows(writer, solid, rows); });
+        if (has_faded) t_postponed_rows->push_back([writer, faded, faded_rows] { write_faded_rows(writer, faded, faded_rows); });
+        return 1;
+    }
+    write_solid_rows(writer, solid, rows);
+    write_faded_rows(writer, faded, faded_rows);
     return 1;
 }
 

@@ -5697,7 +5697,8 @@ int main(int argc, char **argv) {
     // before arm_native_scene: both answer main+0x1025820, and this one has to be asked first
     const bool has_grass_code = has_code({{main_base + 0x1056fc4, 0xa9bb7bfdu}, {main_base + 0x10ea464, 0xa9bc7bfdu}, {main_base + 0x1025d80, 0xb9401868u},
                                           {main_base + 0x1025e24, 0xfc1c0fe8u}, {main_base + 0x101ed44, 0xb40003c8u}, {main_base + 0x101eb84, 0xa9be7bfdu},
-                                          {main_base + 0x10ea604, 0xa9ba7bfdu}, {main_base + 0x10eb1e4, 0xa9bb7bfdu}, {main_base + 0x10eb460, 0x79c0b009u}});
+                                          {main_base + 0x10ea604, 0xa9ba7bfdu}, {main_base + 0x10eb1e4, 0xa9bb7bfdu}, {main_base + 0x10eb460, 0x79c0b009u},
+                                          {main_base + 0x10f0a84, 0xfc1c0fe8u}, {main_base + 0xfc2f10, 0xf9400800u}});
     const bool wants_parallel_scene = nxrt::config_get_bool("xc3", "parallel_scene", true);
     const bool is_parallel = has_grass_code && wants_parallel_scene && xc3::arm_parallel_scene(main_base);
     if (has_grass_code && wants_parallel_scene && !is_parallel) NXLOG_W("xc3", "parallel_scene: main+0x1025820 already has a hook");
@@ -5709,7 +5710,11 @@ int main(int argc, char **argv) {
                                           {main_base + 0x103ddb0, 0xf9455c08u}, {main_base + 0x103ddb4, 0xb7500968u}, {main_base + 0x1035dc0, 0x79562808u}, {main_base + 0x1035dc4, 0x37180248u},
                                           {main_base + 0xfb7fe4, 0xa9bb7bfdu}, {main_base + 0xfb67a4, 0x5400058bu}, {main_base + 0xfb75e4, 0xa9bd7bfdu},
                                           {main_base + 0xfb7684, 0xa9bd7bfdu}, {main_base + 0xfb7704, 0xa9bd7bfdu}, {main_base + 0xfb6104, 0xa9bc7bfdu}});
-    if (has_scene_code) xc3::arm_native_scene(main_base);
+    if (has_scene_code) {
+        xc3::arm_native_scene(main_base);
+        // safe with its hook on main+0x103ddb0, which fills a model's bones before the GPU reads them
+        if (!nxrt::config_has("nvn", "send_ahead")) nxrt::config_set("nvn", "send_ahead", "2");
+    }
     const bool has_blended_objects = has_code({{main_base + 0x1017c9c, 0x52a1041bu}, {main_base + 0x1017d08, 0x52800280u}, {main_base + 0x1017f2c, 0x52a1041bu},
                                                {main_base + 0x1017f6c, 0x52800280u}, {main_base + 0x101800c, 0xf9455e68u}});
     if (has_blended_objects) xc3::arm_blended_objects(main_base);

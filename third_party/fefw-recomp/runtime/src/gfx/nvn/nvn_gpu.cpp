@@ -1086,22 +1086,26 @@ uint64_t submit_on_render_thread(const std::function<void(Frame&)>& record, uint
 // [nvn] replay_ahead: the submission the render thread records while the game still records its lists (prepare). Render thread.
 std::optional<OpenSubmission> g_prepared;
 // g->qmu, by serial: the game's memory as it was when it submitted the last list of a prepared submission
-std::unordered_map<uint64_t, std::shared_ptr<void>> g_final_captures;
-// g->qmu, by serial: [nvn] send_ahead: the memory when the game handed over the parts the GPU starts on early. A worker takes it.
-std::unordered_map<uint64_t, std::future<std::shared_ptr<void>>> g_early_captures;
+std::multimap<uint64_t, std::shared_ptr<void>> g_final_captures;
+// g->qmu, by serial: [nvn] send_ahead: the memory when the game handed over each part that starts the GPU early, in that order.
+// Workers take it.
+using EarlyCapture = std::shared_future<std::shared_ptr<void>>;
+std::multimap<uint64_t, EarlyCapture> g_early_captures;
 // The captures of the game's memory are taken in queue order: capture and queueing are one step under this lock
 std::mutex g_capture_order;
 std::atomic<uint64_t> g_prepared_serial{0};      // written under g_capture_order: the submission that is open on the render thread (0: none)
 std::vector<Ref<CmdList>> g_prepared_lists;      // g_capture_order: its lists so far
 int64_t g_prepared_parts = 0;                    // g_capture_order: how often the game handed over some of them
+int64_t g_parts_before = 0;                      // g_capture_order: how often it did for the submission before
 std::mutex g_open_capture;                       // held while a capture of an open submission is taken, and while the submission closes
 
+// The oldest of the serial
 template <class Capture>
-std::optional<Capture> take_by_serial(std::unordered_map<uint64_t, Capture>& captures, uint64_t serial) {
+std::optional<Capture> take_by_serial(std::multimap<uint64_t, Capture>& captures, uint64_t serial) {
     std::lock_guard<std::mutex> lk(g->qmu);
-    auto found = captures.extract(serial);
-    if (found.empty()) return std::nullopt;
-    return std::move(found.mapped());
+    const auto [first, end] = captures.equal_range(serial);
+    if (first == end) return std::nullopt;
+    return std::move(captures.extract(first).mapped());
 }
 
 // The memory of an open submission. Null once the game submitted it: its next frame may be in the memory already.
@@ -1111,12 +1115,21 @@ std::shared_ptr<void> take_open_capture(uint64_t serial) {
     return mirror_capture_take();
 }
 
-// False: there is none, or it was applied before
-bool apply_early_capture(uint64_t serial) {
+// A worker takes the memory of the open submission, after the workers of the parts before it. Under g_capture_order.
+EarlyCapture start_early_capture(uint64_t serial) {
+    static EarlyCapture last;
+    last = std::async(std::launch::async, [serial, before = last]() mutable {
+        if (before.valid()) before.wait();
+        before = {};
+        return take_open_capture(serial);
+    }).share();
+    return last;
+}
+
+// False: the game had submitted before the worker could take it
+bool apply_early_capture(const EarlyCapture& early) {
     NXFT("send.ahead");
-    std::optional<std::future<std::shared_ptr<void>>> early = take_by_serial(g_early_captures, serial);
-    if (!early) return false;
-    const std::shared_ptr<void> capture = early->get();
+    const std::shared_ptr<void> capture = early.get();
     if (!capture) return false;
     record_submission(*g_prepared, [&](Frame& f) {
         replay_apply_capture(f, capture);
@@ -1131,7 +1144,8 @@ void send_prepared_if_final(uint64_t serial) {
     const std::optional<std::shared_ptr<void>> capture = take_by_serial(g_final_captures, serial);
     if (!g_prepared) return;
     if (capture) {
-        apply_early_capture(serial);  // never after the final one: it holds older bytes
+        // never after the final one: they hold older bytes
+        while (const std::optional<EarlyCapture> early = take_by_serial(g_early_captures, serial)) apply_early_capture(*early);
         record_submission(*g_prepared, [&](Frame& f) { replay_apply_capture(f, *capture); });
     }
     if (!g_prepared->frame.is_capture_late) record_submission(*g_prepared, replay_send_part);
@@ -1149,7 +1163,9 @@ void prepare_on_render_thread(const std::vector<Ref<CmdList>>& lists, uint64_t s
         replay_lists(f, lists);
         replay_pause();
     });
-    const bool is_applied = starts_gpu && apply_early_capture(serial);
+    // none: a part before this one applied them all with the final capture
+    const std::optional<EarlyCapture> early = starts_gpu ? take_by_serial(g_early_captures, serial) : std::nullopt;
+    const bool is_applied = early && apply_early_capture(*early);
     if (is_applied) record_submission(*g_prepared, replay_send_part);
     send_prepared_if_final(serial);
 }
@@ -1310,7 +1326,7 @@ uint64_t queue_end_of_prepared(const std::vector<Ref<CmdList>>& lists) {
     open_capture.unlock();
     {
         std::lock_guard<std::mutex> lk(g->qmu);
-        g_final_captures[serial] = std::move(capture);
+        g_final_captures.emplace(serial, std::move(capture));
     }
     queue_render_job([lists, serial] { finish_prepared_on_render_thread(lists, serial); });
     armed_at(g_prepared_lists, serial);
@@ -1427,19 +1443,22 @@ void prepare(const std::vector<Ref<CmdList>>& lists) {
     if (!g_prepared_serial) {
         std::lock_guard<std::mutex> queue_lock(g->qmu);
         g_prepared_serial = g->reserved.fetch_add(1) + 1;
-        g_prepared_parts = 0;
+        g_parts_before = std::exchange(g_prepared_parts, 0);
     }
     const uint64_t serial = g_prepared_serial;
     g_prepared_lists.insert(g_prepared_lists.end(), lists.begin(), lists.end());
     ++g_prepared_parts;
 
-    // [nvn] send_ahead: the GPU starts on the parts so far while the game still records
-    static const int64_t parts_to_send = config_get_int("nvn", "send_ahead", 0);
-    const bool starts_gpu = g_prepared_parts == parts_to_send;
+    // [nvn] send_ahead: from this part on the GPU starts on each one while the game still records. Not on the last one: the game submits
+    // right after it, and would wait for the worker's capture before it takes its own.
+    static const int64_t first_to_send = config_get_int("nvn", "send_ahead", 0);
+    const bool is_on = first_to_send > 0;
+    const bool is_last = g_prepared_parts == g_parts_before;
+    const bool starts_gpu = is_on && g_prepared_parts >= first_to_send && !is_last;
     if (starts_gpu) {
-        std::future<std::shared_ptr<void>> capture = std::async(std::launch::async, take_open_capture, serial);
+        EarlyCapture capture = start_early_capture(serial);
         std::lock_guard<std::mutex> queue_lock(g->qmu);
-        g_early_captures[serial] = std::move(capture);
+        g_early_captures.emplace(serial, std::move(capture));
     }
     queue_render_job([lists, serial, starts_gpu] { prepare_on_render_thread(lists, serial, starts_gpu); });
 }

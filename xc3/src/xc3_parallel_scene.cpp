@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // main+0x1056fc0 walks the grass zones of a map one by one: stream the zone, test its instances and blocks, write their rows. Here the
 // drawing thread streams every zone first, worker threads run the tests, and the drawing thread then appends what they found zone by zone.
-// @invariant workers only read guest memory. Lists, counters, fades and allocators change on the drawing thread, in the game's order.
+// The rows of the grass and the light grid (main+0x10f0a80) are written by workers beside the drawing thread, until the recording starts.
+// @invariant workers write only those two. Lists, counters, fades and allocators change on the drawing thread, in the game's order.
 // Structs mirror guest memory (guest pointers are host pointers). Only the fields used here have names.
 #include "xc3_parallel_scene.h"
 
@@ -280,10 +281,15 @@ void run_task(uint32_t index) {
 // wakes late finds nothing to claim and never touches a finished batch.
 class WorkerPool {
 public:
-    void open(uint32_t task_count) {
+    using RunTask = void (*)(uint32_t index);
+
+    void open(RunTask run, uint32_t task_count) {
+        finish();
         if (task_count == 0) return;
         if (!has_threads_) start();
         float_mode_ = _mm_getcsr();
+        run_ = run;
+        unfinished_.store(task_count, std::memory_order_relaxed);
         ++batch_;
         ticket_.store((batch_ << (2 * kIndexBits)) | (uint64_t{task_count} << kIndexBits), std::memory_order_release);
         wake_count_.fetch_add(1);
@@ -294,10 +300,17 @@ public:
         uint64_t ticket = ticket_.load(std::memory_order_acquire);
         while ((ticket & kIndexMask) < ((ticket >> kIndexBits) & kIndexMask)) {
             if (!ticket_.compare_exchange_weak(ticket, ticket + 1, std::memory_order_acq_rel, std::memory_order_acquire)) continue;
-            run_task(static_cast<uint32_t>(ticket & kIndexMask));
+            run_(static_cast<uint32_t>(ticket & kIndexMask));
+            unfinished_.fetch_sub(1, std::memory_order_release);
             return true;
         }
         return false;
+    }
+
+    void finish() {
+        while (unfinished_.load(std::memory_order_acquire) != 0) {
+            if (!run_next()) _mm_pause();
+        }
     }
 
 private:
@@ -326,6 +339,8 @@ private:
     alignas(64) std::atomic<uint64_t> ticket_{0};
     alignas(64) std::atomic<uint32_t> wake_count_{0};
     std::atomic<uint32_t> float_mode_{_mm_getcsr()};
+    alignas(64) std::atomic<uint32_t> unfinished_{0};
+    RunTask run_ = nullptr;
     uint64_t batch_ = 0;
     bool has_threads_ = false;
 };
@@ -333,6 +348,22 @@ private:
 WorkerPool& get_workers() {
     static WorkerPool& workers = *new WorkerPool;   // never destroyed, as the tasks
     return workers;
+}
+
+PostponedWork& get_postponed_work() {
+    static PostponedWork& work = *new PostponedWork;
+    return work;
+}
+
+void run_postponed_work(uint32_t index) { get_postponed_work()[index](); }
+
+void open_postponed_work() { get_workers().open(run_postponed_work, static_cast<uint32_t>(get_postponed_work().size())); }
+
+PostponedWork& finish_postponed_work() {
+    get_workers().finish();
+    PostponedWork& work = get_postponed_work();
+    work.clear();
+    return work;
 }
 
 // ---- appending what the workers found, on the drawing thread ---------------------------------------------------------------------------
@@ -460,6 +491,7 @@ public:
 
     void run() {
         static std::vector<PreparedZone>& zones = *new std::vector<PreparedZone>;
+        PostponedWork& rows = finish_postponed_work();
         zones.clear();
         for (GrassZone* zone = map_.first_zone; zone != nullptr; zone = zone->next) {
             map_.resource = zone->resource;
@@ -468,8 +500,11 @@ public:
         const uint64_t last_resource = map_.resource;
 
         g_frame = read_frame_values();
-        workers_.open(task_count_);
+        workers_.open(run_task, task_count_);
+        t_postponed_rows = &rows;
         for (const PreparedZone& prepared : zones) draw(prepared);
+        t_postponed_rows = nullptr;
+        open_postponed_work();
         map_.resource = last_resource;
     }
 
@@ -629,6 +664,36 @@ int select_map_grass(Ctx* c, uint64_t, void*) {
     return 1;
 }
 
+// ---- main+0x10f0a80: the lights of each cell of the view --------------------------------------------------------------------------------
+
+thread_local bool t_is_filling_light_grid = false;
+bool g_has_postponed_light_grid = false;
+
+// The game's own function, with registers and a stack of its own.
+void fill_light_grid(const Ctx& caller) {
+    alignas(16) uint8_t stack[16 * 1024];
+    Ctx context = caller;
+    context.x[31] = to_guest(stack + sizeof stack);
+    t_is_filling_light_grid = true;
+    call_guest(&context, g_main_base + 0x10f0a80, 0x11053c4);
+    t_is_filling_light_grid = false;
+}
+
+// The scene has two grids that share nothing. The first holds nearly all the work, so the second runs where it is.
+int postpone_light_grid(Ctx* c, uint64_t, void*) {
+    if (t_is_filling_light_grid || g_has_postponed_light_grid) return 0;
+    finish_postponed_work().push_back([caller = *c] { fill_light_grid(caller); });
+    open_postponed_work();
+    g_has_postponed_light_grid = true;
+    return 1;
+}
+
+int finish_before_recording(Ctx*, uint64_t, void*) {
+    finish_postponed_work();
+    g_has_postponed_light_grid = false;
+    return 0;
+}
+
 }  // namespace
 
 bool arm_parallel_scene(uint64_t main_base) {
@@ -638,6 +703,8 @@ bool arm_parallel_scene(uint64_t main_base) {
     g_main_base = main_base;
     nxrt::hook_add_entry(block_selection, note_block_selection);
     nxrt::hook_add_entry(main_base + 0x1056fc0, select_map_grass);
+    nxrt::hook_add_entry(main_base + 0x10f0a80, postpone_light_grid);
+    nxrt::hook_add_entry(main_base + 0xfc2f10, finish_before_recording);
     return true;
 }
 
