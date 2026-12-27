@@ -63,6 +63,7 @@
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "xc3ns2/xc3ns2_game.h"
@@ -2085,25 +2086,17 @@ static T guest_load(uint64_t address) {
 // - 3D-tilted menus (UBO 1 perspective camera, p[12..14] != 0) already use the real frame aspect and are left alone.
 // - Full-canvas fades, dims and vignettes keep the full width.
 // - Offscreen UI targets and draws inside an already narrowed clipping viewport are left alone.
-// - Each object the UI draw-list walker draws (main+0x1167ec0: a layout's groups, prompts, panels), its left-hand and right-hand items
-//   apart, moves to that screen edge as a whole when it sits clearly on that side of the 16:9 canvas ([xc3] uw_ui_edges, default on);
-//   everything else stays centred.
+// - Each layout (a top object of the UI draw-list walker main+0x1167ec0) moves as a whole: to a screen edge when all of it is on that
+//   side of the 16:9 canvas (minimap, party list; [xc3] uw_ui_edges, default on), else it stays centred, like every menu.
 // UI placed at a world position moves by the part of that shift its point has, so it stays on its target (uw_placer_entry).
 #define UW_BIND_RET   0xfb80a0ull   // x30 in nvnCommandBufferBindUniformBuffer(s) from the UI wrapper (main+0xfb7fe0)
 #define UW_BIND_LR    0x1175ae8ull  // wrapper's caller return address saved in its frame
 #define UW_CLIP_LR    0x1175474ull  // clipping pane viewport/scissor setter's return address (bl 0xfbbaa0)
 #define UW_ROOT_LR    0x1171130ull  // layout draw loop return address (main+0x1171100; list entry saved at fp+0x58)
 #define UW_FULL_WIDTH 1.9f
-#define UW_EDGE_SIDE  0.33f
 #define UW_EDGE_REACH 0.85f
-#define UW_EDGE_STAY  0.25f
-#define UW_EDGE_BAND  0.2f
-#define UW_NODE_STALE 30
-#define UW_NODE_SETTLED 60
-#define UW_SIDE_HOLD  60
-#define UW_NODE_CENTRES 64
-#define UW_NODE_MOVE  0.004f
-#define UW_MOVE_HOLD  120
+#define UW_MENU_REACH 0.5f
+#define UW_LAYOUT_GONE 30   // frames without a draw
 
 static unsigned g_uw_w = 0, g_uw_h = 0;
 static float g_uw_k = 1.0f;
@@ -2187,25 +2180,6 @@ static int uw_object_chain(const ::Ctx *c, uint64_t *out, int max) {
         }
     }
     return depth;
-}
-
-static float uw_median(const float *v, int n) {
-    float s[UW_NODE_CENTRES];
-    for (int i = 0; i < n; ++i) {
-        int j = i;
-        for (; j > 0 && s[j - 1] > v[i]; --j) s[j] = s[j - 1];
-        s[j] = v[i];
-    }
-    return (n & 1) ? s[n / 2] : (s[n / 2 - 1] + s[n / 2]) * 0.5f;
-}
-
-static int uw_spans(float lw, float rw) { return lw >= UW_EDGE_BAND && rw >= UW_EDGE_BAND; }
-
-static int uw_side_for(int side, float mid, float lo, float hi, int moving) {
-    int want = side && mid * side > UW_EDGE_STAY ? side : mid < -UW_EDGE_SIDE ? -1 : mid > UW_EDGE_SIDE ? 1 : 0;
-    if ((want < 0 && lo > -UW_EDGE_REACH) || (want > 0 && hi < UW_EDGE_REACH)) return 0;
-    if (want && want != side && moving) return 0;
-    return want;
 }
 
 // UI the game places at a world position (quest markers, enemy labels, the target ring, name plates, talk bubbles, field icons). The
@@ -2389,110 +2363,51 @@ static std::optional<UwWorldPoint> uw_find_world_point(const ::Ctx *c, uint64_t 
                         (drawn.y - point.y) / UW_CANVAS_MIDDLE};
 }
 
-// The side of one drawn object (a walker object the item is drawn under), from its items of the last frame: the median item place,
-// unless an item straddles the centre evenly (a centred title, list or window: *straddled).
-#define UW_NODES 1024
-static int uw_object_side(uint64_t node, float lo, float hi, float place, bool centred, int *straddled) {
-    static thread_local struct {
-        uint64_t node;
-        uint32_t frame, born, moved;
-        float c[UW_NODE_CENTRES], lw, rw, lo, hi;
-        float plo, phi, pmid;
-        int n, pn, have, side, hold, straddle, pstraddle;
-    } seen[UW_NODES];
-    *straddled = 0;
-    if (!node) return 0;
-    const uint32_t frame = t_ui_frame;
-    const unsigned home = static_cast<unsigned>(((node >> 4) * 0x9E3779B97F4A7C15ull) >> 54);
-    int i = -1;
-    unsigned victim = home;
-    for (unsigned probe = 0; probe < 8; ++probe) {   // open addressing; a miss takes the slot seen longest ago
-        const unsigned slot = (home + probe) & (UW_NODES - 1);
-        if (seen[slot].node == node) {
-            i = static_cast<int>(slot);
-            break;
-        }
-        if (frame - seen[slot].frame > frame - seen[victim].frame) victim = slot;
-    }
-    if (i < 0) {
-        i = static_cast<int>(victim);
-        std::memset(&seen[i], 0, sizeof seen[i]);
-        seen[i].node = node;
-        seen[i].frame = seen[i].born = frame;
-        seen[i].lo = seen[i].plo = 1.0f;
-        seen[i].hi = seen[i].phi = -1.0f;
-        seen[i].moved = frame - UW_MOVE_HOLD;
-        if (g_uw_trace) NXLOG_I("xc3", "uw: new object %llx first %.3f..%.3f", static_cast<unsigned long long>(node), lo, hi);
-    }
-    if (seen[i].frame != frame) {
-        const int old_side = seen[i].side;
-        const int stale = (frame - seen[i].frame) > UW_NODE_STALE;
-        seen[i].have = (!stale && seen[i].n > 0) ? 1 : 0;
-        if (stale) seen[i].side = seen[i].hold = 0, seen[i].born = frame, seen[i].pn = 0;
-        if (seen[i].have) {
-            const float mid = uw_median(seen[i].c, seen[i].n);
-            if (seen[i].pn == seen[i].n && std::fabs(mid - seen[i].pmid) > UW_NODE_MOVE) seen[i].moved = frame;
-            const float rlo = seen[i].pn ? (std::max)(seen[i].lo, seen[i].plo) : seen[i].lo;
-            const float rhi = seen[i].pn ? (std::min)(seen[i].hi, seen[i].phi) : seen[i].hi;
-            const int want = uw_spans(seen[i].lw, seen[i].rw) || seen[i].straddle ? 0
-                           : uw_side_for(seen[i].side, mid, rlo, rhi, (frame - seen[i].moved) < UW_MOVE_HOLD);
-            // free to change while the object settles after it appears; after that only a change that lasts UW_SIDE_HOLD frames
-            if (want == seen[i].side) seen[i].hold = 0;
-            else if ((frame - seen[i].born) < UW_NODE_SETTLED || ++seen[i].hold >= UW_SIDE_HOLD)
-                seen[i].side = want, seen[i].hold = 0;
-            seen[i].pmid = mid;
-            seen[i].pn = seen[i].n;
-            seen[i].plo = seen[i].lo;
-            seen[i].phi = seen[i].hi;
-            if (g_uw_trace && seen[i].side != old_side) {
-                NXLOG_I("xc3", "uw: object %llx -> side %d (mid %.3f, ends %.3f..%.3f, lw %.2f rw %.2f, n %d)",
-                        static_cast<unsigned long long>(node), seen[i].side, mid, rlo, rhi,
-                        seen[i].lw, seen[i].rw, seen[i].n);
-            }
-        }
-        seen[i].frame = frame;
-        seen[i].n = 0;
-        seen[i].pstraddle = seen[i].straddle;
-        seen[i].straddle = 0;
-        seen[i].lw = seen[i].rw = 0.0f;
-        seen[i].lo = 1.0f;
-        seen[i].hi = -1.0f;
-    }
-    const float centre = (lo + hi) * 0.5f;
-    if (seen[i].n < UW_NODE_CENTRES) seen[i].c[seen[i].n++] = place;
-    if (centre < -UW_EDGE_SIDE && hi - lo > seen[i].lw) seen[i].lw = hi - lo;
-    if (centre > UW_EDGE_SIDE && hi - lo > seen[i].rw) seen[i].rw = hi - lo;
-    if (centred) seen[i].straddle = 1;
-    if (lo < seen[i].lo) seen[i].lo = lo;
-    if (hi > seen[i].hi) seen[i].hi = hi;
-    if (!seen[i].have) {
-        const int old_side = seen[i].side;
-        seen[i].side = uw_spans(seen[i].lw, seen[i].rw) || seen[i].straddle ? 0
-                     : uw_side_for(seen[i].side, uw_median(seen[i].c, seen[i].n), seen[i].lo, seen[i].hi, 0);
-        if (g_uw_trace && seen[i].side != old_side) {
-            NXLOG_I("xc3", "uw: object %llx -> side %d first sight (n %d, ends %.3f..%.3f)",
-                    static_cast<unsigned long long>(node), seen[i].side, seen[i].n, seen[i].lo, seen[i].hi);
-        }
-    }
-    *straddled = seen[i].have ? seen[i].pstraddle : seen[i].straddle;
-    return seen[i].side;
+// What a layout has covered since it appeared. That only grows, so its side can't change back and forth while items move in it.
+struct UwLayout {
+    uint32_t drawn_frame = 0;
+    float lo = 1.0f, hi = -1.0f;
+    int side = 0;
+    bool is_beside_menu = false;    // a menu was on screen when it appeared: the menu's button hints stay with it
+    bool has_inner_items = false;   // false: only items anchored on a screen edge, like the battle frame's corner glows
+};
+static thread_local uint32_t t_uw_menu_frame = 0;
+
+static int uw_find_side(const UwLayout &layout) {
+    if (layout.is_beside_menu) return 0;
+    if (layout.lo > 0.0f && layout.hi >= UW_EDGE_REACH) return 1;
+    if (layout.hi < 0.0f && layout.lo <= -UW_EDGE_REACH) return -1;
+    return 0;
 }
 
-// An item that straddles the centre line evenly (a centred title, list or window): the objects it belongs to are centred. The game's
-// centred items are symmetric to 1 %; a wide box anchored at one side (the loader's, -0.956..0.866) is not.
-static bool uw_straddles_centre(float lo, float hi) {
-    return lo <= -0.1f && hi >= 0.1f && std::fabs(lo + hi) <= 0.02f * (hi - lo);
+static const UwLayout &uw_add_item(uint64_t object, float lo, float hi, bool is_on_edge) {
+    static thread_local std::unordered_map<uint64_t, UwLayout> layouts;
+    UwLayout &layout = layouts[object];
+    const bool is_new = t_ui_frame - layout.drawn_frame > UW_LAYOUT_GONE;
+    if (is_new) {
+        layout = {};
+        layout.is_beside_menu = t_ui_frame - t_uw_menu_frame <= 2;
+    }
+    layout.drawn_frame = t_ui_frame;
+    layout.lo = (std::min)(layout.lo, lo);
+    layout.hi = (std::max)(layout.hi, hi);
+    layout.has_inner_items |= !is_on_edge;
+    const bool is_menu = layout.has_inner_items && layout.lo < -UW_MENU_REACH && layout.hi > UW_MENU_REACH;
+    if (is_menu) t_uw_menu_frame = t_ui_frame;
+    const int side = uw_find_side(layout);
+    if (g_uw_trace && (is_new || side != layout.side)) {
+        NXLOG_I("xc3", "uw: layout %llx -> side %d (%s, ends %.3f..%.3f, beside a menu %d)", static_cast<unsigned long long>(object), side,
+                is_new ? "new" : "changed", layout.lo, layout.hi, layout.is_beside_menu);
+    }
+    layout.side = side;
+    return layout;
 }
 
-// The edge shift of one item: every object it is drawn under learns the item, and the largest of them below the layout's top object
-// (the whole screen; it decides only the items it draws itself) that sits on one side moves it, so a group (a list's bars, texts and
-// highlights; a prompt's icon and label) moves as one; an object that straddles the centre keeps everything under it centred.
-// edge: -1 or 1 for an item anchored on that screen edge (the battle frame's corner glows): it stays on it, whatever its object does.
+// The shift of one item: that of its layout. edge: -1 or 1 for an item anchored on that screen edge.
 struct UwShift { float x = 0.0f, y = 0.0f; };
-static UwShift uw_item_shift(const ::Ctx* c, float lo, float hi, float place, bool centred, int edge, float k) {
+static UwShift uw_item_shift(const ::Ctx* c, float lo, float hi, int edge, float k) {
     uint64_t objects[16];
-    int depth = uw_object_chain(c, objects, 16);
-    const uint64_t layout = uw_node(c);
+    const int depth = uw_object_chain(c, objects, 16);
     for (int d = 0; d < depth; ++d) {
         const std::optional<UwWorldPoint> point = uw_find_world_point(c, objects[d]);
         if (!point) continue;
@@ -2503,22 +2418,9 @@ static UwShift uw_item_shift(const ::Ctx* c, float lo, float hi, float place, bo
         }
         return {point->x * (1.0f - k) + point->shift_x * k, point->shift_y};
     }
-    if (edge) return {static_cast<float>(edge) * (1.0f - k)};
-    if (!g_uw_edges) return {};
-    if (depth == 0) {
-        objects[0] = layout;
-        depth = 1;
-    }
-    int decided = 0;
-    bool settled = false;
-    for (int d = 0; d < depth; ++d) {   // the top object learns every item (its own items, the loader text, decide with the whole screen)
-        int straddled = 0;
-        const int side = uw_object_side(objects[d], lo, hi, place, centred, &straddled);
-        if (settled || (d == 0 && depth > 1)) continue;
-        if (side) decided = side, settled = true;
-        else if (straddled) settled = true;
-    }
-    return {static_cast<float>(decided) * (1.0f - k)};
+    const UwLayout &layout = uw_add_item(depth > 0 ? objects[0] : uw_node(c), lo, hi, edge != 0);
+    const int side = layout.has_inner_items ? (g_uw_edges ? layout.side : 0) : edge;
+    return {static_cast<float>(side) * (1.0f - k)};
 }
 
 static void uw_note_target(int w, int h, bool is_display) {
@@ -2575,12 +2477,8 @@ static void uw_ubo_bind(uint32_t stage, int index, uint64_t addr, uint64_t size)
         lo = hi = f[3];
     }
     const float k = g_uw_k;
-    // where the item sits: a negative x scale draws it leftwards from its origin (right-aligned text: the origin is its place), else
-    // it extends from the origin and its middle is the better guess (text batches keep the glyph offsets in their vertices)
-    const bool leftwards = f[0] < 0.0f;
-    const float place = leftwards ? f[3] : (lo + hi) * 0.5f;
     const int edge = f[3] <= -0.99f ? -1 : f[3] >= 0.99f ? 1 : 0;
-    const UwShift shift = uw_item_shift(c, lo, hi, place, !leftwards && uw_straddles_centre(lo, hi), edge, k);
+    const UwShift shift = uw_item_shift(c, lo, hi, edge, k);
     f[0] *= k;
     f[1] *= k;
     f[3] = f[3] * k + shift.x;
@@ -2602,7 +2500,7 @@ static void uw_rect(float r[4], bool viewport) {
     const float k = g_uw_k;
     const float mid = static_cast<float>(g_uw_w) * 0.5f;
     const float lo = r[0] / mid - 1.0f, hi = (r[0] + r[2]) / mid - 1.0f;
-    const UwShift shift = uw_item_shift(c, lo, hi, (lo + hi) * 0.5f, uw_straddles_centre(lo, hi), 0, k);
+    const UwShift shift = uw_item_shift(c, lo, hi, 0, k);
     const float x = mid + (r[0] - mid) * k + shift.x * mid;
     const float w = r[2] * k;
     r[0] = std::floor(x + 0.5f);
