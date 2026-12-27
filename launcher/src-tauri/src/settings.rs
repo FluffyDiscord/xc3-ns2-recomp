@@ -84,7 +84,7 @@ fn baseline_game_ini() -> Ini {
     ini.set("dlss", "frame_gen", "0");
     ini.set("upscale", "render_quality", "native");
     ini.set("upscale", "lock_render_size", "1");
-    ini.set("xc3", "fps", "60");
+    ini.set("xc3", "fps", "display");
     ini.set("system", "language", "auto");
     ini.set("media", "video_decoder", "library");
     ini.set("media", "movie_timer_poke", "1");
@@ -306,7 +306,7 @@ mod tests {
         assert_eq!(ini.get("dlss", "frame_gen").as_deref(), Some("0"));
         assert_eq!(ini.get("upscale", "render_quality").as_deref(), Some("native"));
         assert_eq!(ini.get("upscale", "lock_render_size").as_deref(), Some("1"));
-        assert_eq!(ini.get("xc3", "fps").as_deref(), Some("60"));
+        assert_eq!(ini.get("xc3", "fps").as_deref(), Some("display"));
         assert_eq!(ini.get("system", "language").as_deref(), Some("auto"));
     }
 
@@ -336,7 +336,7 @@ mod tests {
         assert_eq!(ini.get("dlss", "sharpness").as_deref(), Some("0.50"));
         assert_eq!(ini.get("upscale", "render_quality").as_deref(), Some("native"));
         assert_eq!(ini.get("upscale", "lock_render_size").as_deref(), Some("1"));
-        assert_eq!(ini.get("xc3", "fps").as_deref(), Some("60"));
+        assert_eq!(ini.get("xc3", "fps").as_deref(), Some("display"));
         assert_eq!(ini.get("gfx", "present_mode").as_deref(), Some("fifo"));
         assert_eq!(ini.get("media", "video_decoder").as_deref(), Some("library"));
         let _ = fs::remove_dir_all(&dir);

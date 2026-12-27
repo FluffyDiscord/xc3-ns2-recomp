@@ -1336,6 +1336,8 @@ namespace {
 struct CapWrite { Mirror* m; uint64_t lo, hi, serial; };     // pool offsets [lo, hi) the GPU writes in the copy
 std::vector<CapWrite> g_cap_wr;          // render thread: writes not known to be complete (their write-back may not have run)
 std::vector<CapWrite> g_cap_wb;          // render thread: the submission's writes, copied back to the pool at its end
+std::vector<CapWrite> g_cap_all_wr;      // render thread: every range the submission's commands write in a copy, written back or not
+size_t g_cap_sent_wr = 0;                // render thread: how many of them are in parts that went to the GPU already
 VkCommandBuffer g_cap_pc = VK_NULL_HANDLE;   // the prologue the last first-use copy went into
 enum CapEsc { kEscNoPool, kEscBig, kEscNoMirror, kEscNoChunk, kEscUntracked, kEscNoFrame, kEscUpload, kEscCount };
 int64_t g_cap_esc[kEscCount] = {};       // render thread: bindings served from the pool's live bytes, by reason
@@ -1392,8 +1394,53 @@ bool cap_ensure(Mirror& m, uint64_t first, uint64_t last) {
     g_cap_ensure_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
     return ok;
 }
+// Records the copy of pool bytes [lo, hi) of m, at src of buf, into its copy chunks, without the bytes in `excl` (sorted by their start).
+void cap_put(VkCommandBuffer cb, bool& barrier, Mirror& m, VkBuffer buf, uint64_t src, uint64_t lo, uint64_t hi,
+             const std::vector<std::pair<uint64_t, uint64_t>>& excl) {
+    static std::vector<std::pair<uint64_t, uint64_t>> spans;
+    static std::vector<VkBufferCopy> copies;
+    spans.clear();
+    uint64_t a = lo;
+    for (const auto& e : excl) {
+        if (e.second <= a || e.first >= hi) continue;
+        if (e.first > a) spans.emplace_back(a, e.first);
+        g_cap_excl += static_cast<int64_t>(std::min(e.second, hi) - std::max(e.first, a));
+        a = std::max(a, e.second);
+        if (a >= hi) break;
+    }
+    if (a < hi) spans.emplace_back(a, hi);
+    if (spans.empty()) return;
+    for (size_t ci = 0; ci < m.chunks.size(); ++ci) {
+        if (!m.chunks[ci].buffer) continue;
+        uint64_t c_lo = 0, c_hi = 0;
+        mirror_chunk_bounds(m, ci, &c_lo, &c_hi);
+        if (c_hi <= lo || c_lo >= hi) continue;
+        copies.clear();
+        for (const auto& sp : spans) {
+            const uint64_t sub_lo = std::max(sp.first, c_lo), sub_hi = std::min(sp.second, c_hi);
+            if (sub_lo < sub_hi)
+                copies.push_back(VkBufferCopy{src + (sub_lo - lo), sub_lo - c_lo, sub_hi - sub_lo});
+        }
+        if (copies.empty()) continue;
+        if (!barrier) { memory_barrier(cb); barrier = true; }
+        vkCmdCopyBuffer(cb, buf, m.chunks[ci].buffer, static_cast<uint32_t>(copies.size()), copies.data());
+    }
+}
+
+// What the parts that went to the GPU already wrote in m's copy: the prologue of a later part runs after them.
+void excl_of_sent_parts(const Mirror& m, std::vector<std::pair<uint64_t, uint64_t>>& excl) {
+    excl.clear();
+    for (size_t i = 0; i < g_cap_sent_wr; ++i) {
+        const CapWrite& write = g_cap_all_wr[i];
+        if (write.m == &m) excl.emplace_back(write.lo, write.hi);
+    }
+    std::sort(excl.begin(), excl.end());
+}
+
 bool cap_ensure_slow(Mirror& m, uint64_t first, uint64_t last) {
     if (!g_cur_frame) { g_cap_esc[kEscNoFrame]++; return false; }
+    static std::vector<std::pair<uint64_t, uint64_t>> excl;
+    excl_of_sent_parts(m, excl);
     bool any_copied = false;
     for (uint64_t p = first; p <= last;) {
         if (page_valid(m, p)) { ++p; continue; }
@@ -1406,16 +1453,8 @@ bool cap_ensure_slow(Mirror& m, uint64_t first, uint64_t last) {
         if (!pc) { mem::ww::invalidate(m.ww, p, q - p); g_cap_esc[kEscUpload]++; return false; }
         std::memcpy(u.ptr, m.pg->base + p * kPageBytes, static_cast<size_t>(len));
         if (pc != g_cap_pc) { memory_barrier(pc); g_cap_pc = pc; }   // earlier work on the copy (previous parts) first
-        const uint64_t copy_lo = p * kPageBytes, copy_hi = q * kPageBytes;
-        for (size_t ci = 0; ci < m.chunks.size(); ++ci) {
-            if (!m.chunks[ci].buffer) continue;
-            uint64_t c_lo = 0, c_hi = 0;
-            mirror_chunk_bounds(m, ci, &c_lo, &c_hi);
-            if (c_hi <= copy_lo || c_lo >= copy_hi) continue;
-            const uint64_t sub_lo = std::max(copy_lo, c_lo), sub_hi = std::min(copy_hi, c_hi);
-            const VkBufferCopy c{u.offset + (sub_lo - copy_lo), sub_lo - c_lo, sub_hi - sub_lo};
-            vkCmdCopyBuffer(pc, u.buffer, m.chunks[ci].buffer, 1, &c);
-        }
+        bool has_barrier = true;
+        cap_put(pc, has_barrier, m, u.buffer, u.offset, p * kPageBytes, q * kPageBytes, excl);
         any_copied = true;
         g_cap_first += static_cast<int64_t>(len);
         const uint32_t now_p = presents_now();
@@ -1465,24 +1504,42 @@ bool gfx_subpage_enabled() {
     return on;
 }
 
+// The ranges noted in this submission: draws bind the same ones again and again.
+class SeenRanges {
+public:
+    bool add(const Mirror& m, uint64_t lo, uint64_t hi) {   // false: noted before
+        const uint64_t ser = current_serial();
+        uint64_t h = m.cap_id * 0x9e3779b97f4a7c15ull ^ (lo * 0xbf58476d1ce4e5b9ull) ^ (hi * 0x94d049bb133111ebull);
+        h ^= h >> 30; h *= 0xbf58476d1ce4e5b9ull; h ^= h >> 27;
+        for (size_t probe = 0; probe < 8; ++probe) {
+            Slot& s = slots_[(static_cast<size_t>(h) + probe) & (kSlots - 1)];
+            if (s.ser != ser) {
+                s = {ser, m.cap_id, lo, hi};
+                return true;
+            }
+            if (s.cap_id == m.cap_id && s.lo == lo && s.hi == hi) return false;
+        }
+        return true;
+    }
+
+private:
+    struct Slot { uint64_t ser = 0, cap_id = 0, lo = 0, hi = 0; };
+    static constexpr size_t kSlots = 4096;
+    Slot slots_[kSlots];
+};
+
+void cap_note_any_write(Mirror& m, uint64_t lo, uint64_t hi) {
+    static SeenRanges seen;
+    const bool is_new = seen.add(m, lo, hi);
+    if (is_new) g_cap_all_wr.push_back({&m, lo, hi, current_serial()});
+}
+
 void cap_note_vb(Mirror* m, uint64_t lo, uint64_t hi) {
     if (lo >= hi || (hi - lo) > kVbMaxBytes) return;
-    struct SeenSlot { uint64_t ser = 0, cap_id = 0, lo = 0, hi = 0; };
-    constexpr size_t kSeenSlots = 4096;
-    static SeenSlot seen_tbl[kSeenSlots];
+    static SeenRanges seen;
+    const bool is_new = seen.add(*m, lo, hi);
+    if (!is_new) return;
     const uint64_t ser = current_serial();
-    uint64_t h = m->cap_id * 0x9e3779b97f4a7c15ull ^ (lo * 0xbf58476d1ce4e5b9ull) ^ (hi * 0x94d049bb133111ebull);
-    h ^= h >> 30; h *= 0xbf58476d1ce4e5b9ull; h ^= h >> 27;
-    const size_t idx = static_cast<size_t>(h) & (kSeenSlots - 1);
-    for (size_t probe = 0; probe < 8; ++probe) {
-        SeenSlot& s = seen_tbl[(idx + probe) & (kSeenSlots - 1)];
-        if (s.ser == ser) {
-            if (s.cap_id == m->cap_id && s.lo == lo && s.hi == hi) return;
-        } else {
-            s = {ser, m->cap_id, lo, hi};
-            break;
-        }
-    }
 
     const uint64_t b_first = lo >> kVbBucketShift, b_last = (hi - 1) >> kVbBucketShift;
     const uint64_t cutoff = ser > kVbStaleSerials ? ser - kVbStaleSerials : 0;
@@ -1607,6 +1664,7 @@ BufRef mirror_capture_bind(uint64_t gpu_address, uint64_t size, bool write, bool
     if (!cap_ensure(*m, plan.first_page, plan.last_page)) return resolve_in_pool(gpu_address, req_size, nullptr, nullptr, nullptr, true);
     ++g_cap_binds;
     const uint64_t end_off = std::min<uint64_t>(poff + plan.size, m->npages * kPageBytes);
+    if (write || gfx_no_wb) cap_note_any_write(*m, poff, end_off);
     if (write) { ++g_cap_wbinds; cap_note_write(m, poff, end_off); }
     else if (gfx_no_wb && gfx_subpage_enabled()) { cap_note_gfx_vb_subpage(m, poff, end_off); }
     else if (is_vertex && gfx_subpage_enabled()) { cap_note_vb(m, poff, end_off); }
@@ -1637,6 +1695,7 @@ void mirror_capture_update(VkCommandBuffer cb, uint64_t gpu_address, const void*
         if (poff >= c_lo && end_off <= c_hi) { any = true; break; }
     }
     if (!any) return;
+    cap_note_any_write(m, poff, end_off);
     for (size_t ci = 0; ci < m.chunks.size(); ++ci) {
         if (!m.chunks[ci].buffer) continue;
         uint64_t c_lo = 0, c_hi = 0;
@@ -1755,52 +1814,28 @@ bool mirror_alive(const Mirror* m, uint64_t id) {
     return false;
 }
 
-// Records the copy of pool bytes [lo, hi) of m, at src of buf, into its copy chunks, without the bytes of GPU writes recorded after `done`.
-void cap_put(VkCommandBuffer cb, bool& barrier, Mirror& m, VkBuffer buf, uint64_t src, uint64_t lo, uint64_t hi,
-             const std::vector<std::pair<uint64_t, uint64_t>>& excl) {
-    static std::vector<std::pair<uint64_t, uint64_t>> spans;
-    static std::vector<VkBufferCopy> copies;
-    spans.clear();
-    uint64_t a = lo;
-    for (const auto& e : excl) {
-        if (e.second <= a || e.first >= hi) continue;
-        if (e.first > a) spans.emplace_back(a, e.first);
-        g_cap_excl += static_cast<int64_t>(std::min(e.second, hi) - std::max(e.first, a));
-        a = std::max(a, e.second);
-        if (a >= hi) break;
-    }
-    if (a < hi) spans.emplace_back(a, hi);
-    if (spans.empty()) return;
-    for (size_t ci = 0; ci < m.chunks.size(); ++ci) {
-        if (!m.chunks[ci].buffer) continue;
-        uint64_t c_lo = 0, c_hi = 0;
-        mirror_chunk_bounds(m, ci, &c_lo, &c_hi);
-        if (c_hi <= lo || c_lo >= hi) continue;
-        copies.clear();
-        for (const auto& sp : spans) {
-            const uint64_t sub_lo = std::max(sp.first, c_lo), sub_hi = std::min(sp.second, c_hi);
-            if (sub_lo < sub_hi)
-                copies.push_back(VkBufferCopy{src + (sub_lo - lo), sub_lo - c_lo, sub_hi - sub_lo});
-        }
-        if (copies.empty()) continue;
-        if (!barrier) { memory_barrier(cb); barrier = true; }
-        vkCmdCopyBuffer(cb, buf, m.chunks[ci].buffer, static_cast<uint32_t>(copies.size()), copies.data());
-    }
-}
-
+// GPU writes in m's copy that were recorded after `done`, and those of the recording submission's parts that went ahead of the copies
 void excl_for(const Mirror* mp, uint64_t done, std::vector<std::pair<uint64_t, uint64_t>>& excl) {
-    excl.clear();
+    excl_of_sent_parts(*mp, excl);
+    const uint64_t recording = current_serial();
     for (const CapWrite& w : g_cap_wr)
-        if (w.m == mp && w.serial > done) excl.emplace_back(w.lo, w.hi);
+        if (w.m == mp && w.serial > done && w.serial != recording) excl.emplace_back(w.lo, w.hi);
     std::sort(excl.begin(), excl.end());
 }
 }  // namespace
+
+void mirror_forget_prologue() { g_cap_pc = VK_NULL_HANDLE; }
+
+void mirror_part_sent() {
+    mirror_forget_prologue();
+    g_cap_sent_wr = g_cap_all_wr.size();
+}
 
 // Start of a submission: the pages the CPU wrote (captured at its submit call, or polled now), copied into the copies before anything of it.
 void mirror_capture_begin(Frame& f) {
     NXFT_MIN("mirror.capture", 1000000);
     const auto t0 = std::chrono::steady_clock::now();
-    g_cap_pc = VK_NULL_HANDLE;
+    mirror_forget_prologue();
     cap_log();
     std::shared_ptr<MirrorCapture> cap = std::move(g_cap_next);
     g_cap_next.reset();
@@ -2265,7 +2300,13 @@ void mirror_begin_submit(Frame& f, bool on) {
     g_snap_cache.clear();
     g_snap_blk.clear();
     g_snap_ubo_blk.clear();
-    if (mirror_capture_on()) { mirror_capture_begin(f); return; }
+    if (mirror_capture_on()) {
+        mirror_forget_prologue();
+        g_cap_all_wr.clear();
+        g_cap_sent_wr = 0;
+        if (!f.is_capture_late) mirror_capture_begin(f);
+        return;
+    }
     {
         static uint32_t last = 0;
         if (now - last >= 1200 && cpu_snapshot_on()) {

@@ -520,6 +520,10 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
         if (has_layer(kValidationLayer)) {
             inst_layers.push_back(kValidationLayer);
             validation_ = true;
+            vkEnumerateInstanceExtensionProperties(kValidationLayer, &n, nullptr);   // the global list has no extensions of layers
+            const size_t global_count = iexts.size();
+            iexts.resize(global_count + n);
+            vkEnumerateInstanceExtensionProperties(kValidationLayer, &n, iexts.data() + global_count);
         } else {
             NXLOG_W(kTag, "validation requested but %s is not installed (Vulkan SDK): continuing without", kValidationLayer);
         }
@@ -806,6 +810,8 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     features_.memory_budget = has_dext(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
     if (features_.memory_budget) dev_exts.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
     if (has_dext(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME)) { dev_exts.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME); features_.push_descriptor = true; }
+    features_.calibrated_timestamps = has_dext(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
+    if (features_.calibrated_timestamps) dev_exts.push_back(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
     // robust access per pipeline, for the translated shaders' uniform buffers only (nvn_pipeline.cpp ubo_robustness); robustness2 is
     // enabled for its pipeline behaviour, not its device-wide features (left off: they cost speed)
     const bool x_prb = add_ext(VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME, &aprb);

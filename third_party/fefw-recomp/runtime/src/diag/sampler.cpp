@@ -7,8 +7,8 @@
 // the thread running user code. Samples are written as folded stacks, equal stacks added up, to `[prof] sample_out` (default
 // "prof_samples.folded" in the working folder), now and then and at shutdown:
 //   <label>;<thread>;<outermost frame>;...;<leaf frame> <count>
-// The label is the scene a script marked with `@log SCENE start NAME` (empty when none). Frames in mpr.exe are named from the linker map
-// (lifted game functions are f_<guest address>); frames in other modules show as module!+0x<offset>. `prof_report.py` (local test script) turns the file
+// The label is the scene a script marked with `@log SCENE start NAME` (empty when none). Frames of the exe are named from the linker map
+// or, without one, from the table of lifted functions (f_<guest address>); frames in other modules show as module!+0x<offset>. `prof_report.py` (local test script) turns the file
 // into tables. Cost: a few percent of one core per 100 Hz and 10 threads; each sampled thread is stopped for a few microseconds per sample.
 #include <windows.h>
 
@@ -25,6 +25,7 @@
 
 #include "nxrt/config.h"
 #include "nxrt/diag.h"
+#include "nxrt/dispatch.h"
 #include "nxrt/log.h"
 #include "nxrt/symbols.h"
 #include "stackwalk.h"
@@ -144,6 +145,8 @@ std::string frame_name(uint64_t addr, std::unordered_map<uint64_t, std::string>&
             std::snprintf(b, sizeof b, "+0x%llx", static_cast<unsigned long long>(si.sym_offset));
             n += b;
         }
+    } else if (const uint64_t guest_function = guest_function_of(addr)) {
+        n = symbols_describe_guest(guest_function);   // the release exe has no map
     } else if (si.module != "?" && !si.module.empty()) {
         char b[32];
         std::snprintf(b, sizeof b, "!+0x%llx", static_cast<unsigned long long>(si.offset & ~0xfffull));   // 4 KiB buckets: no symbols for other modules

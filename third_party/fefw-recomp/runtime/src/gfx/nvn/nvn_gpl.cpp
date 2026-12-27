@@ -1024,6 +1024,16 @@ void gpl_prebuild(std::function<bool(GraphicsKey&, const ProgLayout*&)> resolve)
     g_cv.notify_one();
 }
 
+bool gpl_run_in_background(std::function<void()> job) {
+    if (!gpl_active()) return false;
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (g_stop) return false;
+    g_exact_q.push_back(std::move(job));
+    publish_backlog_locked();
+    g_cv.notify_one();
+    return true;
+}
+
 bool gpl_ready(const GraphicsKey& key, const ProgLayout& layout) {
     if (!g_on.load(std::memory_order_acquire) || !link_eligible(key)) return false;
     StageModules sm;

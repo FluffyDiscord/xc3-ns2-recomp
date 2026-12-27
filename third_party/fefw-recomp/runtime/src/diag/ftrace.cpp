@@ -95,11 +95,15 @@ void writer_main() {
 
 }  // namespace
 
+uint64_t counter_to_ns(uint64_t counter) {
+    const uint64_t frequency = qpc_freq();
+    return (counter / frequency) * 1000000000ull + ((counter % frequency) * 1000000000ull) / frequency;
+}
+
 uint64_t now_ns() {
     LARGE_INTEGER c;
     QueryPerformanceCounter(&c);
-    const uint64_t q = static_cast<uint64_t>(c.QuadPart), f = qpc_freq();
-    return (q / f) * 1000000000ull + ((q % f) * 1000000000ull) / f;
+    return counter_to_ns(static_cast<uint64_t>(c.QuadPart));
 }
 
 uint16_t zone_id(const char* name) {

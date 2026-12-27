@@ -64,6 +64,9 @@ using TargetHook = void (*)(int width, int height, bool is_display);
 using UboBindHook = void (*)(uint32_t stage, int index, uint64_t addr, uint64_t size);
 using RectHook = void (*)(float rect[4], bool is_viewport);
 void set_uw_ui_hooks(TargetHook th, UboBindHook uh, RectHook rh);
+// Binds textures to consecutive slots of a shader stage as one command. For native versions of game functions.
+struct TextureWithSampler { int32_t texture_id, sampler_id; };
+void bind_textures(void* command_buffer, uint32_t stage, uint32_t first_slot, uint32_t count, const TextureWithSampler* textures);
 uint32_t guest_present_count();   // presents the game has queued (nvnQueuePresentTexture), a frame counter for the hooks
 void note_guest_present();
 // Applies active NVN scene/output attachment scaling to `gvi` for status display (overlay HUD). Pure and unit-testable.

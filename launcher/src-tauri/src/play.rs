@@ -282,7 +282,7 @@ fn package_command(app: &Path, dir: &Path, exe: &Path) -> Command {
     if let Some(lang) = ini_value(dir, "system", "language") {
         c.env("NXRT_SYSTEM_LANGUAGE", lang);
     }
-    // launch.env may lock NXRT_XC3_FPS=60 by default; let [xc3] fps = 0/30 win here.
+    // A launch.env from an older setup may still pin NXRT_XC3_FPS; [xc3] fps wins here.
     c.env("NXRT_XC3_FPS", fps_env_for_dir(dir));
     // The engine links the game's files into <install>/game/romfs and <install>/game/dlc/<title id>/romfs (setup step ingest);
     // the add-on content is mandatory for this game (it is mounted as aoc1), so both are always handed over.
@@ -436,16 +436,9 @@ fn ini_value(dir: &Path, section: &str, key: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
-/// Maps [xc3] fps in nxrt.ini to NXRT_XC3_FPS (0: the console's 30).
+/// [xc3] fps of nxrt.ini as the game reads it; without one, the display's refresh rate.
 fn fps_env_for_dir(dir: &Path) -> String {
-    match ini_value(dir, "xc3", "fps").as_deref() {
-        Some("0") | Some("30") => "0".into(),
-        Some(v) => match v.parse::<u32>() {
-            Ok(n) if (31..=240).contains(&n) => n.to_string(),
-            _ => "60".into(),
-        },
-        None => "60".into(),
-    }
+    ini_value(dir, "xc3", "fps").unwrap_or_else(|| "display".into())
 }
 
 /// Translate the shader blocks the game dumped because the cache had none (`[nvn] dump_missing`). Idempotent: blocks
@@ -720,15 +713,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let ini = dir.join(crate::settings::GAME_INI);
-        assert_eq!(fps_env_for_dir(&dir), "60");
+        assert_eq!(fps_env_for_dir(&dir), "display");
         std::fs::write(&ini, "[xc3]\nfps = 0\n").unwrap();
         assert_eq!(fps_env_for_dir(&dir), "0");
-        std::fs::write(&ini, "[xc3]\nfps = 30\n").unwrap();
-        assert_eq!(fps_env_for_dir(&dir), "0");
-        std::fs::write(&ini, "[xc3]\nfps = 90\n").unwrap();
-        assert_eq!(fps_env_for_dir(&dir), "90");
-        std::fs::write(&ini, "[xc3]\nfps = 120\n").unwrap();
-        assert_eq!(fps_env_for_dir(&dir), "120");
+        std::fs::write(&ini, "[xc3]\nfps = 165\n").unwrap();
+        assert_eq!(fps_env_for_dir(&dir), "165");
+        std::fs::write(&ini, "[xc3]\nfps = unlimited\n").unwrap();
+        assert_eq!(fps_env_for_dir(&dir), "unlimited");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

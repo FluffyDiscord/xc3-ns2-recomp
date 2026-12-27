@@ -58,8 +58,9 @@ help.
 
 ## The frame rate is wrong
 
-- **Not 60 fps.** `[xc3] fps` in `nxrt.ini` and `[display] fps_limit` in `controls.ini` set the cap; `launch.env`
-  also sets `NXRT_XC3_FPS=60`. F10 shows the counter.
+- **Not your display's rate.** `[xc3] fps` in `nxrt.ini` and `[display] fps_limit` in `controls.ini` set the cap, and
+  the lower one wins. Cutscenes run at `[xc3] cutscene_fps` (60). If the log asks you to run Set up again, the game stays
+  at 60 until you do. F10 shows the counter.
 - **Low everywhere.** Lower `[upscale] render_quality` or the window size. `[gfx] log_fps = 1` shows frame time;
   `[nvn] replay_stats = 60` shows whether the cost is CPU (replay) or GPU.
 - **Stutters.** Look for `hitch:` lines. Slow frames while loading a new area are texture uploads and shader pipeline

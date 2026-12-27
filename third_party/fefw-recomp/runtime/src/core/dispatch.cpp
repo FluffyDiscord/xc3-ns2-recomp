@@ -255,6 +255,11 @@ uint64_t guest_function_of(uint64_t host_rip) {
     if (it == v.begin()) return 0;
     --it;
     if (host_rip - it->first > 0x400000) return 0;
+    // The runtime registers functions of its own too: the code behind them is not the game's.
+    DWORD64 image = 0;
+    const RUNTIME_FUNCTION* function = RtlLookupFunctionEntry(host_rip, &image, nullptr);
+    const bool is_in_later_function = function && image + function->BeginAddress > it->first;
+    if (is_in_later_function) return 0;
     return it->second;
 }
 

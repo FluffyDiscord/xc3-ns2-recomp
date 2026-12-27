@@ -19,6 +19,8 @@ std::atomic<uint64_t> g_serial{0};
 bool active() { return false; }
 bool debug_labels() { return false; }
 uint64_t submit(const std::vector<Ref<CmdList>>& lists) { (void)lists; return ++g_serial; }
+bool can_prepare() { return false; }
+void prepare(const std::vector<Ref<CmdList>>&) {}
 uint64_t flush() { return g_serial.load(); }
 void finish() {}
 uint64_t last_serial() { return g_serial.load(); }

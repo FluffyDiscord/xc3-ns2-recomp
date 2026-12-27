@@ -20,6 +20,10 @@ bool debug_labels();
 // Replays the lists on the render thread, in order, and returns when the commands are recorded into Vulkan (not when the GPU
 // has run them). Returns the serial of the submission: the GPU timeline value that is reached when it has completed.
 uint64_t submit(const std::vector<Ref<CmdList>>& lists);
+// [nvn] replay_ahead: the render thread records these lists already; they reach the GPU, with the game's memory as it is then, at the next
+// submit(), whose lists follow them. Only when can_prepare().
+bool can_prepare();
+void prepare(const std::vector<Ref<CmdList>>& lists);
 // Submits whatever is pending (nothing is pending in this design: submit() always submits) and returns the last serial.
 uint64_t flush();
 // Waits until every submission so far has completed on the GPU and its write-backs are visible to the CPU.

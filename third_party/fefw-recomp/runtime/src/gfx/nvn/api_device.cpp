@@ -36,6 +36,7 @@
 #include "nvn_cmd.h"
 #include "nvn_gpu.h"
 #include "nvn_gpu_internal.h"
+#include "nvn_replay_ahead.h"
 #include "nvn_impl.h"
 #include "nxrt/gauge.h"
 #include "nxrt/log.h"
@@ -296,6 +297,7 @@ void nvnQueueSubmitCommands(NVNqueue* queue, int count, const NVNcommandHandle* 
             else note_unknown_handle(handles[i], count);
         }
     }
+    be::note_submitted_lists(lists);
     be::host_of<be::Queue>(queue)->last_serial.store(be::gpu::submit(lists));
     t_gprof.submit_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(GuestNvnProf::clk::now() - t0).count();
     ++t_gprof.submits;

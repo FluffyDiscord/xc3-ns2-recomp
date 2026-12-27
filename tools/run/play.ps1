@@ -60,7 +60,7 @@ $cache = Resolve-Under (Get-Cfg 'run/shader_cache')
 $missing = Resolve-Under (Get-Cfg 'run/missing')
 $logs = Resolve-Under (Get-Cfg 'run/logs')
 $gf = if ($Headless) { 'headless' } else { Get-Cfg 'run/gfx' 'window' }
-$fps = if ($Fps -gt 0) { $Fps } else { [int](Get-Cfg 'run/fps' '60') }
+$rate = if ($Fps -gt 0) { "$Fps" } else { Get-Cfg 'run/fps' 'display' }
 if (-not (Test-Path -LiteralPath $exe)) { throw "no exe at $exe (build it first: tools\build\build-release.ps1; the monolithic diagnostic exe is tools\build\build-boot.ps1)" }
 if (-not (Test-Path -LiteralPath $cwd)) { throw "no working directory at $cwd" }
 foreach ($d in $logs, $missing, $save) { if ($d) { New-Item -ItemType Directory -Force -Path $d | Out-Null } }
@@ -99,7 +99,7 @@ if ($Env -is [System.Collections.IDictionary]) {
     throw "-Env expects a hashtable or 'KEY=VALUE;KEY2=VALUE2', got $($Env.GetType().Name)"
 }
 foreach ($k in $envPairs.Keys) { Set-Item -Path ('env:' + $k) -Value $envPairs[$k] }
-$env:NXRT_XC3_FPS = "$fps"
+$env:NXRT_XC3_FPS = $rate
 $env:NXRT_FS_ROMFS = $romfs
 $env:NXRT_FS_SAVE_DIR = $save
 $env:NXRT_AOC_DIR = $dlc
@@ -139,7 +139,7 @@ if (-not $exefs -or -not (Test-Path -LiteralPath $exefs)) { throw "no exefs at $
 if (-not (Test-Path -LiteralPath $romfs)) { throw "no romfs at $romfs" }
 
 & pwsh -NoProfile -File (Join-Path $repo 'tools\\run\\build-stamp.ps1') -Exe $exe
-Write-Host ("profile {0}: {1} at {2} fps" -f $profileName, $exe, $fps)
+Write-Host ("profile {0}: {1}, frame rate {2}" -f $profileName, $exe, $rate)
 # A launch sometimes dies before the first frame, in the address allocator's second 60 GiB pass: MapPhysicalMemory
 # answers 0xD401 ("range holds other memory") and svcBreak ends the process (HANDOVER 171). It is a collision between
 # the two setup passes, not a broken build: the same exe starts on the next attempt. Retrying here is what the operator

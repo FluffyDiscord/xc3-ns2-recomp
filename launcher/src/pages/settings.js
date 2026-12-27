@@ -61,13 +61,14 @@ const SECTIONS = [
   {
     title: 'settings.sec.frameRate', icon: 'gauge', file: 'game',
     fields: [
-      // [xc3] fps: 0 or 30 holds 30 fps; the game itself never runs faster than 60.
-      { id: 'fps', type: 'select', label: 'settings.fps.label', sec: 'xc3', key: 'fps', def: '60',
-        options: [['0', 'settings.fps.native'], ['60', 'settings.fps.fps60']],
+      // [xc3] fps also takes any number from 30 up, set in nxrt.ini.
+      { id: 'fps', type: 'select', label: 'settings.fps.label', sec: 'xc3', key: 'fps', def: 'display',
+        options: [['display', 'settings.fps.display'], ['0', 'settings.fps.native'], ['60', 'settings.fps.fps60'],
+          ['unlimited', 'settings.fps.unlimited']],
         normalize: (v) => {
           const s = String(v).trim();
-          if (s === '0' || s === '30') return '0';
-          return '60';
+          if (s === '') return 'display';
+          return s === '30' ? '0' : s;
         },
         hint: 'settings.fps.hint' },
       { id: 'vsync_cap', type: 'toggle', label: 'settings.vsyncCap.label', sec: 'latency', key: 'vsync_cap', def: '1',

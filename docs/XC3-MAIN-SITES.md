@@ -86,20 +86,71 @@ behavior there.
 
 | site | what the address is |
 |---|---|
-| `inline 7100010d08` | the frame step: `v0` is the vsync interval times the vsync period |
 | `inline 7100fec414`, `7100fed068`, `7100fed098`, `7100fed180`, `entryhook 7101079770`, `710107a170` | creation and reassignment of the primary scene's render targets |
 | `entryhook 7100f71b60` | the tutorial queue, type 8 |
 | `entryhook 7100fa36e0` | a busy spin on a guest word |
 
 ## The Game's Frame Limiter
 
-`main+0x1443300` holds the game at 60 fps. It loops until the elapsed time (virtual `+0x98`) reaches
-the vsync period (virtual `+0xc8`) times the vsync interval (0 counts as 2) times 0.997, and it is the only place in `main` that uses
-0.997. In a run with `[xc3] fps = 120` every frame took 16.62 ms, which is 0.997 / 60 s.
+`main+0x1443300` holds the game at 60 fps. It waits for the display's image (`main+0xfa9160`, `nvnSyncWait`), then loops until the
+elapsed time (virtual `+0x98`) reaches the vsync period (virtual `+0xc8`) times the vsync interval (0 counts as 2) times 0.997. It is the
+only place in `main` that uses 0.997. With only this limiter every frame takes 16.62 ms, which is 0.997 / 60 s.
 
 `arm_limiter_sleep()` replaces the function that returns the elapsed time (`main+0x14565d0`). When the limiter calls it,
 the thread waits until the frame is due: it sleeps up to 1 ms before that and pauses the processor for the rest. The game
-does not poll the clock.
+does not poll the clock. Above 60 fps the function reports one second, so the loop ends in its first pass and the wait for the
+image stays. The runtime's own limiter holds the rate then. While that one does not wait (loading, Reflex), this function
+waits for the frame at the higher rate.
+
+## The Frame Rate above 60 fps
+
+`arm_frame_clock()` in `xc3/src/xc3_boot.cpp` compares the instruction word at every site below before it adds a hook. The hooks
+change nothing at 60 fps or less. The addresses and their meaning come from reading the binary. Runs in the field at 60, 72, 90, 144 and
+165 fps confirm the clock: 30 world steps and 60 counter ticks a second at every rate, and UI layouts advance 1.00 s a second (measured
+at 60 and 165 fps). The effects, fades and cutscene flags are not confirmed by a run.
+
+The world moves 30 times a second at any rate: `main+0x148d400` takes the length of the last frame from `[[main+0x1b0ca20]+0x2f9c]`
+and counts down to the next step. The game starts to measure that length after the runtime's limiter has waited, so the frame boundary
+writes the time from frame start to frame start there. At 60 fps the game's own limiter holds the rate, and its value stays. The rest of the game takes 1/60 s a frame, or counts frames:
+
+| site | what the hook does above 60 fps |
+|---|---|
+| `inline 7100010d08` | object step: `s0`, `s1` and `[x19+0x214]` = the frame's length when it is under 1/60 s |
+| `inline 7101149634`, `71011496a8` | UI layouts: the frame's length in `s1`; `s0` = its inverse, or the length times the UI speed `[x19+0xb0]`. The UI manager stores them once per world step, and every layout adds the stored length in every draw |
+| `inline 71004d1aa4`, `71004d1ac0`, `71004d1b40`, `71004d1b84` | effects: `s0` = the mean frame length of the last world step, or 30 times that. This row and the last two change nothing while that mean is 1/60 s or more |
+| `inline 710104aba4`, `710104ac3c`, `710104de74` (`w8`), `7100febdc8` (`w9`) | releases that wait for a number of draws: the counter moves 60 times a second |
+| `entryhook 7100063380` | deletes objects that waited for a number of draws. It runs 60 times a second: at 240 fps the logic thread freed a model's data while the drawing thread still read it |
+| `inline 7100010684`, `7100010874` (`w8`) | launcher shutdown (`main+0x10640`), which waits 3 and 2 frames: the counter moves 60 times a second |
+| `inline 7101157c30`, `71011513f8`, `7101151420` | UI motion between world steps: `s0` = frames in a world step (2.0 at 60 fps) |
+| `inline 7100ffa9dc`, `7100ffaa38`, `7100ffaa98`, `7100ffaaf4` | fades: `s0`, the share of a fade in one draw, times the frame length over 1/60 s |
+
+Cutscenes and films run at `[xc3] cutscene_fps`. Any of these marks one:
+
+- Bit 2 of `[launcher object+0x1fc]`, in `w8` at `main+0x10d08`: a fixed step. `main+0xff70` sets it, from `main+0x40a954`, while an event
+  or a title menu is up. The offset, bit and callers match the Switch 1 game's.
+- The event id at `[[main+0x1b286d8]+0x1e0]`: `main+0x3876a0` stores it when a story event starts and `main+0x387700` clears it at the end.
+- `media::is_movie_playing()` for films.
+
+## Native Scene Code
+
+`xc3/src/xc3_native_scene.cpp` replaces the functions that took most of the drawing thread's time in the field. Each one writes the
+same bytes as the lifted code, or records the same bindings. An instruction word at every address is compared first.
+
+| site | function |
+|---|---|
+| `entryhook 7101027b40` | writes the rows of grass, plants and small objects. The sine and cosine of the one-byte angle come from a table |
+| `entryhook 7101025820`, `71010262c0` | select blocks of instances and single instances: box, distance and fade tests |
+| `entryhook 7101056fc0` | selects the grass, plants and small objects of a map: four workers and the drawing thread run the tests, the drawing thread adds the results in the game's order (`xc3/src/xc3_parallel_scene.cpp`, `[xc3] parallel_scene`) |
+| `entryhook 71010e5b60` | detail level and visibility of map parts. It holds its own copy of the radius change of `[xc3] max_lod` |
+| `entryhook 710103ed00` | scale and world box of a model, from its bones or from its own box. When a value is not a number, the lifted code runs |
+| `entryhook 71010e3c40` | marks the materials and textures of a map's visible meshes, and what still waits for a texture. The two passes over all materials and meshes run only when a texture is missing |
+| `entryhook 7100f9fff0` | the six planes of a turned box. When a side has no length or a value is not a number, the lifted code runs |
+| `entryhook 7101104200` | binds the textures of a material. Neighboring slots go out as one binding. When a stage or slot is out of range, the lifted code runs |
+| `entryhook 7100fb7fe0` | binds a constant buffer at every stage and slot where the current program reads it |
+| `entryhook 7100fb67a0` | copies constants word by word: one copy |
+| `entryhook 7100fb75e0`, `7100fb7680`, `7100fb7700`, `7100fb6100` | find a sampler, constant block, block member or option of a program by its name. The game compares the names one by one through an import (about 2,800 comparisons a frame in the field) |
+| `entryhook 710103ddb0` | moves a model's vertices with its bones. Models out of view are recorded first and get their bones (`main+0x103bbe0`) and matrices (`main+0x103c120`) later, for the shadow views (`main+0x103d830`). The hook calls the game's `main+0x1035dc0` first, which fills them unless bit 3 of `[model+0xb14]` says it is done |
+| `midhook 7101017c9c`, `7101017f2c` | draw the instances of a mesh that blends into the ground (`xc3/src/xc3_blended_objects.cpp`). The second site is the same loop for meshes with their own draw order |
 
 ## Graphics options (PR 151)
 

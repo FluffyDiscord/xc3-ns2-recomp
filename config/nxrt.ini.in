@@ -44,7 +44,7 @@ lock_render_size = 1
 ; on every launch, so the mode the player picked never stuck (issue #57). Set it only to pin one regardless of F1.
 
 [xc3]
-fps = 60
+fps = display
 
 [system]
 language = auto

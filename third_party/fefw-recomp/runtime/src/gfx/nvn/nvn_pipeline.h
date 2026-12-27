@@ -266,6 +266,7 @@ void gpl_program_bound(const ShaderInfo* const stages[6]);           // a comman
 // The parts (all four) of a pipeline the key file holds, built on the background threads. `resolve` runs there and gives the key and layout
 // (false: nothing to build). The newest job runs first (the game just set one of its shaders).
 void gpl_prebuild(std::function<bool(GraphicsKey&, const ProgLayout*&)> resolve);
+bool gpl_run_in_background(std::function<void()> job);                // runs before every other shader job. False: there are no background threads
 // True when the draw can link this key now: eligible, and its two shader parts are built.
 bool gpl_ready(const GraphicsKey& key, const ProgLayout& layout);
 void gpl_progress_log();                                             // one log line when something changed since the last call

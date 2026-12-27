@@ -145,10 +145,21 @@ struct CmdBytes {
         len = need;
         return ptr + at;
     }
+    void swap(CmdBytes& other) {
+        std::swap(ptr, other.ptr);
+        std::swap(len, other.len);
+        std::swap(cap, other.cap);
+    }
     void append_bytes(const uint8_t* src, size_t n) {
         if (!n) return;
         std::memcpy(grow_uninit(n), src, n);
     }
+};
+
+// A list that another one calls
+struct CalledList {
+    uint64_t handle = 0;
+    uint32_t records_before = 0;   // the caller's records before the call
 };
 
 class CmdList : public Obj {
@@ -158,12 +169,16 @@ public:
     CmdBytes bytes;
     std::vector<Ref<Obj>> held;           // objects the payloads point to
     std::vector<Sync*> fence_syncs;       // FenceSync targets (kept alive by held), armed by gpu::submit() on the game's thread
-    std::vector<uint64_t> called_handles; // CallCommands targets, whose fence syncs submit() arms too
+    std::vector<CalledList> called;       // CallCommands targets, whose fence syncs submit() arms too
     uint64_t handle = 0;                  // NVNcommandHandle (0 until EndRecording)
     uint32_t record_count = 0;
     uint32_t draw_count = 0;
     uint64_t mem_start = 0, mem_end = 0;  // command memory the game believes this list occupies (GPU addresses)
     uint64_t hw_bytes = 0;                // command memory the console would have used for it (the model's estimate)
+    int place_in_frame = -1;              // how many lists the game began before it since its last submit (nvn_replay_ahead.h)
+    uint64_t frame_number = 0;            // the game's submits before it began
+    std::vector<Ref<CmdList>> taken;      // the parts replayed ahead of it (nvn_replay_ahead.h), which only a repeated replay runs again
+    mutable uint32_t replays = 0;         // render thread
     CommandBuffer* meter = nullptr;       // the buffer recording it (charged per record), null once recorded and for host-made lists
     std::atomic<uint64_t> calls{0};
 
@@ -210,7 +225,8 @@ public:
         bytes.clear();
         held.clear();
         fence_syncs.clear();
-        called_handles.clear();
+        called.clear();
+        taken.clear();
         record_count = draw_count = 0;
         handle = 0;
     }
@@ -259,6 +275,15 @@ private:
 };
 
 // ---- command buffers and handles ------------------------------------------------------------------------------------
+// The replay of a primitive counter's reset looks for the draws up to its report in the same list; no other counter needs its list whole.
+inline uint32_t get_counter_bit(uint32_t type) {
+    if (type == NVN_COUNTER_TYPE_PRIMITIVES_GENERATED) return 1;
+    if (type == NVN_COUNTER_TYPE_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN) return 2;
+    return 0;
+}
+// The primitive counters the game has reported at least once. XC3 resets both in every frame and reads neither.
+inline std::atomic<uint32_t> g_reported_counters{0};
+
 struct CommandBuffer : Obj {
     static constexpr Kind kKind = Kind::CommandBuffer;
     CommandBuffer() : Obj(kKind) {}
@@ -267,6 +292,8 @@ struct CommandBuffer : Obj {
     // NVN2 nvnCommandBufferSetRecordingMode (the sdk keeps it at cmdbuf+0x18). It picks how the driver encodes the commands (a per-mode
     // header word ahead of each packet; a mode-2 buffer drops Barrier), not what they do, so the replay only keeps the value.
     int32_t recording_mode = 0;
+    uint32_t open_counters = 0;       // a bit per primitive counter the game reports: it was reset and not reported yet (nvn_replay_ahead.h)
+    std::thread::id recorder;         // the thread that began the recording (nvn_replay_ahead.h)
     TexturePool* tpool = nullptr;     // the texture pool set in the list being recorded (the list holds it); background texture preparation resolves handles with it
     int64_t copy_row_stride = 0, copy_image_stride = 0;
     uint64_t callback = 0, callback_data = 0;       // guest function pointer and its data

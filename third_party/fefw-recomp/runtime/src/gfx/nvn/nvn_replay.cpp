@@ -45,6 +45,7 @@
 #include "nvn_format.h"
 #include "nvn_mask_clear.h"
 #include "nvn_gpu_internal.h"
+#include "nvn_ordered_pixels.h"
 #include "nvn_tess_gen.h"
 #include "nxrt/lowlat.h"
 #include "extras/hdr_live.h"
@@ -160,9 +161,10 @@ uint64_t g_wm_last_addr = 0, g_wm_last_size = 0;
 // does not end with a barrier: its written attachments are remembered here, and the next command that could depend on them gets one. A
 // layout change of such an image is that barrier for the image (narrow masks, set_narrow_barriers); a later pass that renders to it again in
 // the same layout, and every command other than a pass or a layout change, get a full barrier first (end_pass).
-struct PendingWrite { Ref<Texture> tex; VkImageLayout layout; };
+struct PendingWrite { Ref<Texture> tex; Target part; VkImageLayout layout; };
 std::vector<PendingWrite> g_pending;
 bool g_tracked = false;         // this submission uses tracked barriers
+bool g_owes_barrier = false;    // a game barrier recorded less than a full barrier: the next draw that writes memory waits for the reads before it
 bool g_pass_unsafe = false;     // a draw of the open pass may write memory other than its attachments
 bool g_prog_writes = false;     // the bound program has storage buffer or storage image bindings
 bool g_mirror_stale = false;    // a GPU write made pages of a pool copy stale while a draw was being set up: bind again at the next draw
@@ -177,9 +179,22 @@ inline void flush_write_mem_barrier() {
         g_wm_last_addr = g_wm_last_size = 0;
     }
 }
+void forget_owed_barriers() {
+    g_pending.clear();
+    g_owes_barrier = false;
+    g_pending_write_mem = false;
+    g_wm_last_addr = g_wm_last_size = 0;
+}
+void wait_for_all_writes() {
+    memory_barrier(F->cb);
+    forget_owed_barriers();
+}
 void flush_pending_reports();
+bool pending_report_overlaps(uint64_t addr, uint64_t size);
+extern bool g_texels_read_reports;
 void flush_pending_reports_if_overlaps(uint64_t addr, uint64_t size);
 void flush_pending_reports_for_query(VkQueryPool qp, uint32_t slot);
+void prepare_sample_query();
 // This submission's descriptor sets by content key: open addressing, emptied by moving the generation (an unordered_map's node per set
 // and its lookups were ~1.7 % of the render thread; rt agent, notes/rt.md). Grows when half full.
 struct SetCache {
@@ -263,7 +278,11 @@ struct BoundDynState {
     }
 };
 BoundDynState g_bound_dyn;
+VkPrimitiveTopology g_topo = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
+bool g_restart = false, g_restart_valid = false;
 inline void invalidate_bound_state() {
+    g_topo = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
+    g_restart_valid = false;
     g_bound_ds_cb = VK_NULL_HANDLE;
     g_bound_ds_layout = VK_NULL_HANDLE;
     for (VkDescriptorSet& d : g_bound_ds) d = VK_NULL_HANDLE;
@@ -435,9 +454,7 @@ void gpu_wrote(uint64_t addr, uint64_t size, int use) {
 }
 const ProgLayout* g_pl = nullptr;
 VkPipeline g_pipe = VK_NULL_HANDLE;
-VkPrimitiveTopology g_topo = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
 VkPrimitiveTopology g_pipe_topo = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
-bool g_restart = false, g_restart_valid = false;
 uint32_t g_key_attr_count = 0;
 uint8_t g_key_binding[16] = {};
 uint8_t g_key_bind_align[16] = {};  // required component alignment (1/2/4/8) per binding for [nvn] vb_realign
@@ -596,15 +613,31 @@ bool vb_realign_stream(uint32_t binding, const GState::Bind& vb, VkDeviceSize br
     *out_stride = eff_stride;
     return true;
 }
-// Occlusion counter (NVN_COUNTER_TYPE_SAMPLES_PASSED): ResetCounter starts a Vulkan occlusion query outside any pass; it stays active across
-// the passes that follow (the console counts continuously); ReportCounter ends it and copies its 64-bit result into the report.
+// Occlusion counter (NVN_COUNTER_TYPE_SAMPLES_PASSED): every draw between ResetCounter and ReportCounter gets a Vulkan occlusion query of its
+// own, inside its pass; the report is their sum. For about 0.3 s every 5 s in the first minute after a start, one query around several draws
+// holds only the last draw's samples with NVIDIA's driver (621.47): XC3's clouds vanished for that time.
 constexpr uint32_t kOccSlots = 4096;
 constexpr uint32_t kOccBlock = 512;
+struct QueryRange { uint32_t first = 0, count = 0; };   // slots of the ring g_occ_pool, one after the other
+struct SampleCounter {
+    QueryRange draws;
+    bool is_counting = false;
+    bool is_first = false;      // started by the submission's first reset
+    bool is_reported = false;
+};
+SampleCounter g_samples;
+// XC3 resets every counter when a frame starts and the samples counter again before its first use: the ~2400 draws in between were counted for
+// nothing. A first window that ended without a report is not counted in later submissions, until one is reported after all.
+struct FirstSampleWindow {
+    uint64_t serial = 0;        // the submission whose first reset was seen
+    bool is_unused = false;
+    bool was_reported = false;
+};
+FirstSampleWindow g_first_window;
 VkQueryPool g_occ_pool = VK_NULL_HANDLE;
 bool g_occ_tried = false;
 uint32_t g_occ_next = 0;
 uint32_t g_occ_reset_block = UINT32_MAX;
-int32_t g_occ_active = -1, g_occ_last = -1;
 gfx::Buffer g_rep_scratch;
 
 bool occ_ready() {
@@ -852,11 +885,25 @@ void draw_occ_end(uint32_t q) {
     if (!told) { told = true; NXLOG_I(kTag, "draw_occ: queries recorded on command buffer %p", static_cast<void*>(F->cb)); }
     g_docc_list.push_back({g_trace_n, q});
 }
+bool begin_sample_query(uint32_t* query) {
+    if (!g_samples.is_counting) return false;
+    const uint32_t slot = g_occ_next % kOccSlots;
+    if (slot / kOccBlock != g_occ_reset_block) return false;   // prepare_sample_query found no room
+    ++g_occ_next;
+    ++g_samples.draws.count;
+    *query = slot;
+    vkCmdBeginQuery(F->cb, g_occ_pool, slot, device().features().occlusion_query_precise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
+    return true;
+}
+// Around the draw command of every game draw: the game's own samples counter, or [nvn] draw_occ (one occlusion query at a time is legal).
 struct DrawOccScope {
-    bool on;
-    uint32_t q = 0;
-    DrawOccScope() : on(draw_occ_begin(&q)) {}
-    ~DrawOccScope() { if (on) draw_occ_end(q); }
+    uint32_t q = 0;   // before the flags, whose initializers set it
+    bool is_counted, on;
+    DrawOccScope() : is_counted(begin_sample_query(&q)), on(!is_counted && draw_occ_begin(&q)) {}
+    ~DrawOccScope() {
+        if (is_counted) vkCmdEndQuery(F->cb, g_occ_pool, q);
+        if (on) draw_occ_end(q);
+    }
 };
 void draw_occ_report() {
     if (!g_docc_on || !g_docc_pool || g_docc_list.empty()) return;
@@ -1111,11 +1158,9 @@ void split_maybe();   // [nvn] split_draws, defined after end_pass
 bool end_pass(bool to_pass = false) {
     if (!P.open) {
         if (!to_pass) {
-            if (!g_pending.empty()) {
-                memory_barrier(F->cb);
-                g_pending.clear();
-                g_pending_write_mem = false;
-                g_wm_last_addr = g_wm_last_size = 0;
+            const bool owes_barrier = g_owes_barrier || !g_pending.empty();
+            if (owes_barrier) {
+                wait_for_all_writes();
                 return true;
             }
             flush_write_mem_barrier();
@@ -1138,22 +1183,23 @@ bool end_pass(bool to_pass = false) {
     }
     bool barrier_emitted = false;
     if (to_pass && g_tracked && !g_pass_unsafe) {
-        auto remember = [](Texture* t, VkImageLayout l) {
-            if (!t || !tex_gpu(t)) return;
-            for (const PendingWrite& w : g_pending) if (w.tex.get() == t) return;
-            g_pending.push_back({Ref<Texture>::share(t), l});
+        auto remember = [](const Target& part, VkImageLayout l) {
+            if (!part.tex || !tex_gpu(part.tex)) return;
+            for (PendingWrite& w : g_pending) {
+                if (!(w.part == part)) continue;
+                w.layout = l;
+                return;
+            }
+            g_pending.push_back({Ref<Texture>::share(part.tex), part, l});
         };
         for (uint32_t i = 0; i < P.ncolor; ++i)
-            remember(P.color[i].tex, (P.color_general >> i & 1u)
-                                         ? VK_IMAGE_LAYOUT_GENERAL
-                                         : ((P.color_feedback >> i & 1u) ? VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT
-                                                                         : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL));
-        if (!P.depth_ro) remember(P.depth.tex, depth_pass_layout(P.depth_ro, P.depth_general));
+            remember(P.color[i], (P.color_general >> i & 1u)
+                                     ? VK_IMAGE_LAYOUT_GENERAL
+                                     : ((P.color_feedback >> i & 1u) ? VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT
+                                                                     : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL));
+        if (!P.depth_ro) remember(P.depth, depth_pass_layout(P.depth_ro, P.depth_general));
     } else {
-        memory_barrier(F->cb);
-        g_pending.clear();
-        g_pending_write_mem = false;
-        g_wm_last_addr = g_wm_last_size = 0;
+        wait_for_all_writes();
         barrier_emitted = true;
     }
     g_pass_unsafe = false;
@@ -1169,12 +1215,23 @@ bool end_pass(bool to_pass = false) {
 // split_flush) and the recording continues in a new command buffer, so the GPU works on the frame's early passes while the replay records
 // the rest (NS1's split_draws; the present and the game's fences still see one submission, signalled by its last part).
 uint64_t g_split_since = 0;
+bool hand_over_recorded() {
+    flush_pending_reports();
+    if (!split_flush(*F)) return false;
+    mirror_part_sent();
+    invalidate_bound_state();
+    g_dirty = kAllDirty;      // a fresh command buffer: no bound pipeline, no descriptor sets, no dynamic state
+    g_vb_dirty_mask = 0xFFFF;
+    g_vb_bound_in_cb = false;
+    forget_owed_barriers();   // the new part starts with a full barrier
+    return true;
+}
 std::chrono::steady_clock::time_point g_split_t0{};
 void split_maybe() {
     static const int64_t n = nxrt::config_get_int("nvn", "split_draws", 0);
     static const bool force_split = nxrt::config_get_bool("nvn", "force_split_draws", false);
     static const int64_t min_us = std::max<int64_t>(0, nxrt::config_get_int("nvn", "split_us", 0));
-    if (n <= 0 || (!force_split && mirror_capture_on()) || !F || g_xfb_active || g_split_since < static_cast<uint64_t>(n)) return;
+    if (n <= 0 || (!force_split && mirror_capture_on()) || !F || F->is_capture_late || g_xfb_active || g_split_since < static_cast<uint64_t>(n)) return;
     if (min_us > 0) {
         const auto now = std::chrono::steady_clock::now();
         if (g_split_t0.time_since_epoch().count() != 0 &&
@@ -1182,23 +1239,20 @@ void split_maybe() {
             return;
         g_split_t0 = now;
     }
-    flush_pending_reports();
-    if (!split_flush(*F)) return;
-    g_split_since = 0;
-    invalidate_bound_state();
-    g_dirty = kAllDirty;      // a fresh command buffer: no bound pipeline, no descriptor sets, no dynamic state
-    g_vb_dirty_mask = 0xFFFF;
-    g_pending.clear();        // the barrier that starts the new part covers these writes
-    g_pending_write_mem = false;
-    g_wm_last_addr = g_wm_last_size = 0;
+    if (hand_over_recorded()) g_split_since = 0;
 }
 
-// A pass is about to use `t` as an attachment in `layout`. An earlier pass that ended without a barrier wrote it, and no layout change
-// (which would carry the dependency) happens in between: the two passes need a barrier.
-bool pending_conflict(Texture* t, VkImageLayout layout) {
-    if (!t || g_pending.empty()) return false;
-    for (const PendingWrite& w : g_pending)
-        if (same_image(w.tex.get(), t) && tex_layout(t) == w.layout && layout == w.layout) return true;
+// A pass is about to use `part` of a texture as an attachment in `layout`. An earlier pass that ended without a barrier wrote the same level and
+// layer, and no layout change (which would carry the dependency) happens in between: the two passes need a barrier. A pass that also reads
+// the texture in place (any other layout) may read every level and layer.
+bool pending_conflict(const Target& part, VkImageLayout layout) {
+    if (!part.tex || g_pending.empty()) return false;
+    const bool only_writes = layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL || layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    for (const PendingWrite& w : g_pending) {
+        const bool is_same_part = w.part.level == part.level && w.part.layer < part.layer + part.layers && part.layer < w.part.layer + w.part.layers;
+        const bool overlaps = is_same_part || !only_writes;
+        if (overlaps && same_image(w.tex.get(), part.tex) && tex_layout(part.tex) == w.layout && layout == w.layout) return true;
+    }
     return false;
 }
 
@@ -1415,10 +1469,10 @@ bool ensure_pass(bool depth_ro = false, bool writes = false, bool depth_general 
         for (uint32_t i = 0; i < S.ncolor && !conflict; ++i) {
             const VkImageLayout want_cl = (color_general >> i & 1u) ? VK_IMAGE_LAYOUT_GENERAL
                 : ((cf >> i & 1u) ? VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-            conflict = pending_conflict(S.color_tex[i].get(), want_cl);
+            conflict = pending_conflict(make_target(S.color_tex[i].get(), S.color_view[i], S.color_has_view[i]), want_cl);
         }
         if (!conflict && S.depth_tex)
-            conflict = pending_conflict(S.depth_tex.get(), depth_pass_layout(depth_ro, depth_general));
+            conflict = pending_conflict(make_target(S.depth_tex.get(), S.depth_view, S.depth_has_view), depth_pass_layout(depth_ro, depth_general));
         if (conflict) {
             VkMemoryBarrier2 mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
             mb.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
@@ -2245,6 +2299,17 @@ private:
 TextureSwaps g_fb_use;                                     // attachment -> the copy the current draw samples
 std::unordered_set<Texture*> g_fb_valid;                   // attachments whose FbClone snapshot is reusable across consecutive barrier-free feedback draws
 bool g_fb_seen = false;                                    // the last check found a feedback binding: check every draw until it goes away
+// Draws ordered per pixel (nvn_ordered_pixels.h) read and write their targets' copies as storage images, next to the targets themselves.
+std::unordered_set<Texture*> g_ordered_valid;              // attachments whose copy holds the same pixels
+Texture* g_ordered_targets[8] = {};                        // the current draw's copies, by attachment
+bool g_is_ordered_draw = false;
+constexpr uint32_t kOrderedDrawBarrier = 0x14;             // ORDER_FRAGMENTS_TILED | INVALIDATE_TEXTURE
+bool g_draw_reads_targets = false;                         // the game recorded that barrier right before this draw
+
+void forget_target_copies() {
+    g_fb_valid.clear();
+    g_ordered_valid.clear();
+}
 // [nvn] fb_memo (round 45): the scan below is the replay's largest remaining cost (~2.2 us/draw, 31% of setup) because the engine
 // rebinds the program between draws, which sets kDesc and therefore runs the scan again for the same layout and the same bindings.
 // xc3-recomp 0.1.13 does the same scan once per (shader, texture bindings, pass) in runtime/vk_exec_draw.c feedback_scan (1310).
@@ -2281,6 +2346,7 @@ Texture* feedback_clone(Texture* t) {
               (c->gpu && (tex_scale(c.get()) != tex_scale(t) || tex_vk_format(c.get()) != want_fmt)))) {
         c = Ref<Texture>();                                 // the game made another texture at this address (or promoted it to HDR float16)
         g_fb_valid.erase(t);
+        g_ordered_valid.erase(t);
     }
     if (!c) {
         Texture* n = new Texture();
@@ -3289,10 +3355,16 @@ constexpr uint32_t kTsrCacheSlots = 16;
 TsrUboCacheEntry g_tsr_cache[kTsrCacheSlots];
 uint32_t g_tsr_cache_n = 0;
 uint32_t g_tsr_cache_next = 0;
+std::vector<std::function<void()>> g_late_copies;   // replay_ahead: copies of game memory to make again once the game submitted
+
+void copy_now_and_late(std::function<void()> copy) {
+    copy();
+    if (F && F->is_capture_late) g_late_copies.push_back(std::move(copy));
+}
+
 inline void tsr_cache_clear() { g_tsr_cache_n = 0; g_tsr_cache_next = 0; }
 // Temporal upscaling: a copy of a vertex slot 0 camera block with this frame's jitter added (extras::temporal_jitter_block). False: left alone.
-bool tsr_jitter(uint32_t* words, size_t n_words) {
-    Texture* d = S.depth_tex.get();
+bool tsr_jitter(uint32_t* words, size_t n_words, Texture* d) {
     if (!d || !tex_gpu(d)) return false;
     const VkExtent3D e = tex_image_extent(d, 0);
     return extras::temporal_jitter_block(words, n_words, e.width, e.height, g_tsr_frame);
@@ -3444,8 +3516,13 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                                         if (did_jit) {
                                             u = F->upload(n, std::max<VkDeviceSize>(align, 256));
                                             if (u) {
-                                                std::memcpy(u.ptr, hdr, sizeof hdr);
-                                                if (n > sizeof hdr) std::memcpy(u.ptr + sizeof hdr, src + sizeof hdr, static_cast<size_t>(n - sizeof hdr));
+                                                copy_now_and_late([src, to = u.ptr, n, de, frame = g_tsr_frame] {
+                                                    uint32_t camera[68];
+                                                    std::memcpy(camera, src, sizeof camera);
+                                                    extras::temporal_jitter_block(camera, 68, de.width, de.height, frame);
+                                                    std::memcpy(to, camera, sizeof camera);
+                                                    if (n > sizeof camera) std::memcpy(to + sizeof camera, src + sizeof camera, static_cast<size_t>(n - sizeof camera));
+                                                });
                                                 bi = {u.buffer, u.offset, n};
                                                 bound_tsr = true;
                                             }
@@ -3465,16 +3542,18 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                             const VkDeviceSize n = std::min<VkDeviceSize>({want, br.avail, 65536});
                             UploadAlloc u = F->upload(n, std::max<VkDeviceSize>(align, 256));
                             if (u) {
-                                std::memcpy(u.ptr, host_ptr(bind.addr), n);
-                                if (tsr && n >= 272) tsr_jitter(reinterpret_cast<uint32_t*>(u.ptr), static_cast<size_t>(n / 4));   // temporal upscaling
                                 const uint32_t mask = ufs != 1.0f ? nxrt::gfx::tuning().ufs_mask.load(std::memory_order_relaxed) : 0u;
-                                for (uint32_t i = 0; i < 32; ++i) {
-                                    if (!(mask & (1u << i)) || (i + 1) * 4 > n) continue;
-                                    float v;
-                                    std::memcpy(&v, static_cast<uint8_t*>(u.ptr) + i * 4, 4);
-                                    v *= ufs;
-                                    std::memcpy(static_cast<uint8_t*>(u.ptr) + i * 4, &v, 4);
-                                }
+                                copy_now_and_late([from = bind.addr, to = u.ptr, n, mask, ufs, jitters = tsr && n >= 272, depth = S.depth_tex] {
+                                    std::memcpy(to, host_ptr(from), n);
+                                    if (jitters) tsr_jitter(reinterpret_cast<uint32_t*>(to), static_cast<size_t>(n / 4), depth.get());   // temporal upscaling
+                                    for (uint32_t i = 0; i < 32; ++i) {
+                                        if (!(mask & (1u << i)) || (i + 1) * 4 > n) continue;
+                                        float v;
+                                        std::memcpy(&v, to + i * 4, 4);
+                                        v *= ufs;
+                                        std::memcpy(to + i * 4, &v, 4);
+                                    }
+                                });
                                 bi = {u.buffer, u.offset, n};
                             }
                         } else if (br.ok && (br.offset % align) == 0) {
@@ -3484,7 +3563,7 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                             const VkDeviceSize n = std::min<VkDeviceSize>({want, br.avail, 65536});
                             UploadAlloc u = F->upload(n, std::max<VkDeviceSize>(align, 256));
                             if (u) {
-                                std::memcpy(u.ptr, host_ptr(bind.addr), n);
+                                copy_now_and_late([from = bind.addr, to = u.ptr, n] { std::memcpy(to, host_ptr(from), n); });
                                 bi = {u.buffer, u.offset, n};
                             }
                         }
@@ -3773,6 +3852,20 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
         } else if (d.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
             const VkFormat shader_fmt = image_format_vk(b.image.format);
             VkDescriptorImageInfo ii = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL};
+            if (b.nvn.source == NvnSource::OrderedTarget) {
+                ViewRequest whole;
+                whole.level_count = whole.layer_count = 1;
+                ii.imageView = tex_sampled_view(g_ordered_targets[b.nvn.index], whole);
+                if (use_tpl) {
+                    tpl_slots[tpl_idx++].img = ii;
+                } else {
+                    p_iinfo->push_back(ii);
+                    w.pImageInfo = &p_iinfo->back();
+                    p_writes->push_back(w);
+                }
+                mix(reinterpret_cast<uint64_t>(ii.imageView));
+                continue;
+            }
             if (g_earlyz_scratch) {
                 const VkExtent2D ext = P.extent.width && P.extent.height ? P.extent
                                        : VkExtent2D{S.color_tex[0] ? static_cast<uint32_t>(std::max(S.color_tex[0]->b.width, 1)) : 1024u,
@@ -3840,6 +3933,7 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                 if (mv) v = mv;
                 else log_once("out-texel", "a draw reads a compute result held in the pool copy as a texel buffer the copy cannot serve: it reads the pool");
             }
+            if (v && pending_report_overlaps(addr, bytes)) g_texels_read_reports = true;
             if (v && storage) gpu_wrote(addr, bytes, kWriteStorage);      // an image buffer may be written by the shader
             if (!v) {
                 if (r.tex && first_time_key("texel-buffer " + d.shader->hash + " " + b.name + " " + std::to_string(r.tex->id)))
@@ -5024,55 +5118,74 @@ void earlyz_prepass_end(const ProgLayout& pl) {
 
 // ---- [nvn] earlyz_mask: the mask rebuild itself (HANDOVER 45.2; the why is at the globals) -------------------------------------
 #include "earlyz_mask_shaders.inc"   // kEarlyzMaskComp, generated by scripts/gen_earlyz_mask_shaders.py
+#include "nvn_sum_samples_shader.inc"
 
-struct EarlyzMaskPipe {
+// A compute shader of the replay's own: one descriptor set with one kind of descriptor, and push constants.
+struct ReplayCompute {
+    const char* name;
+    const char* without_it;   // what the log says about running without it
+    char file_key;
+    const uint32_t* code;
+    size_t code_bytes;
+    VkDescriptorType type;
+    uint32_t bindings, push_bytes;
+
     VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkPipeline pipe = VK_NULL_HANDLE;
     VkShaderModule module = VK_NULL_HANDLE;
     bool tried = false, ok = false;
-};
-EarlyzMaskPipe g_ezm;
 
-bool earlyz_mask_init() {
-    if (g_ezm.tried) return g_ezm.ok;
-    g_ezm.tried = true;
+    bool init();
+    void bind(VkDescriptorSet set) const {
+        vkCmdBindPipeline(F->cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+        vkCmdBindDescriptorSets(F->cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, nullptr);
+    }
+};
+ReplayCompute g_ezm = {"earlyz_mask", "the registration mask stays as the shaders leave it", 'E', kEarlyzMaskComp, sizeof kEarlyzMaskComp,
+                       VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2, 8};
+ReplayCompute g_sum_samples = {"samples counter", "a counter around several draws reports only its first draw", 'S', kSumSamplesComp, sizeof kSumSamplesComp,
+                               VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, 12};
+
+bool ReplayCompute::init() {
+    if (tried) return ok;
+    tried = true;
     const VkDevice d = vkdev();
-    auto fail = [](const char* what) {
-        NXLOG_W(kTag, "earlyz_mask: %s failed: the registration mask stays as the shaders leave it", what);
+    auto fail = [this](const char* what) {
+        NXLOG_W(kTag, "%s: %s failed: %s", name, what, without_it);
         return false;
     };
     VkDescriptorSetLayoutBinding b[2] = {};
-    for (uint32_t i = 0; i < 2; ++i) {
+    for (uint32_t i = 0; i < bindings; ++i) {
         b[i].binding = i;
         b[i].descriptorCount = 1;
-        b[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        b[i].descriptorType = type;
         b[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     }
     VkDescriptorSetLayoutCreateInfo sl = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    sl.bindingCount = 2;
+    sl.bindingCount = bindings;
     sl.pBindings = b;
-    if (vkCreateDescriptorSetLayout(d, &sl, nullptr, &g_ezm.set_layout) != VK_SUCCESS) return fail("descriptor set layout");
-    VkPushConstantRange pcr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 8};
+    if (vkCreateDescriptorSetLayout(d, &sl, nullptr, &set_layout) != VK_SUCCESS) return fail("descriptor set layout");
+    VkPushConstantRange pcr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, push_bytes};
     VkPipelineLayoutCreateInfo pli = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     pli.setLayoutCount = 1;
-    pli.pSetLayouts = &g_ezm.set_layout;
+    pli.pSetLayouts = &set_layout;
     pli.pushConstantRangeCount = 1;
     pli.pPushConstantRanges = &pcr;
-    if (vkCreatePipelineLayout(d, &pli, nullptr, &g_ezm.layout) != VK_SUCCESS) return fail("pipeline layout");
+    if (vkCreatePipelineLayout(d, &pli, nullptr, &layout) != VK_SUCCESS) return fail("pipeline layout");
     VkShaderModuleCreateInfo mi = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-    mi.codeSize = sizeof kEarlyzMaskComp;
-    mi.pCode = kEarlyzMaskComp;
-    if (vkCreateShaderModule(d, &mi, nullptr, &g_ezm.module) != VK_SUCCESS) return fail("shader module");
+    mi.codeSize = code_bytes;
+    mi.pCode = code;
+    if (vkCreateShaderModule(d, &mi, nullptr, &module) != VK_SUCCESS) return fail("shader module");
     VkComputePipelineCreateInfo ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
     ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-    ci.stage.module = g_ezm.module;
+    ci.stage.module = module;
     ci.stage.pName = "main";
-    ci.layout = g_ezm.layout;
-    if (create_compute_pipeline(pipeline_file_key('E', {}), ci, &g_ezm.pipe) != VK_SUCCESS) return fail("compute pipeline");
-    g_ezm.ok = true;
-    NXLOG_I(kTag, "earlyz_mask: the registration mask is rebuilt from the list after every list draw (the black rectangle's cause)");
+    ci.layout = layout;
+    if (create_compute_pipeline(pipeline_file_key(file_key, {}), ci, &pipe) != VK_SUCCESS) return fail("compute pipeline");
+    ok = true;
+    NXLOG_I(kTag, "%s: on", name);
     return true;
 }
 
@@ -5125,7 +5238,7 @@ void earlyz_mask_rebuild() {
     g_earlyz_mask_ready = false;
     Texture* list = S.color_tex[0] ? S.color_tex[0].get() : nullptr;
     Texture* mask = g_earlyz_mask_tex.get();
-    if (!list || !mask || list == mask || !tex_gpu(list) || !tex_gpu(mask) || !earlyz_mask_init()) return;
+    if (!list || !mask || list == mask || !tex_gpu(list) || !tex_gpu(mask) || !g_ezm.init()) return;
     if (P.color_fmt[0] != VK_FORMAT_R32G32_UINT || tex_vk_format(mask) != VK_FORMAT_R32_UINT) return;   // not the light list
     ViewRequest q;
     q.format = VK_FORMAT_R32G32_UINT;
@@ -5156,8 +5269,7 @@ void earlyz_mask_rebuild() {
     const VkExtent3D e = tex_image_extent(list, 0);
     if (first_time_key("earlyz_mask extent"))
         NXLOG_I(kTag, "earlyz_mask: rebuild dispatch extent %ux%u", e.width, e.height);
-    vkCmdBindPipeline(F->cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_ezm.pipe);
-    vkCmdBindDescriptorSets(F->cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_ezm.layout, 0, 1, &ds, 0, nullptr);
+    g_ezm.bind(ds);
     const uint32_t ext[2] = {e.width, e.height};
     vkCmdPushConstants(F->cb, g_ezm.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof ext, ext);
     vkCmdDispatch(F->cb, (e.width + 7) / 8, (e.height + 7) / 8, 1);
@@ -5240,7 +5352,7 @@ void temporal_gbuffer_note() {
     if (!u.addr || u.size < 272) return;
     uint32_t w[68];
     std::memcpy(w, host_ptr(u.addr), sizeof w);
-    tsr_jitter(w, 68);                                                    // the camera as the draw sees it (the bound copy is jittered the same way)
+    tsr_jitter(w, 68, S.depth_tex.get());                                                    // the camera as the draw sees it (the bound copy is jittered the same way)
     extras::temporal_note_gbuffer(w, 68);
     if (extras::temporal_camera_ready()) g_tsr_depth = S.depth_tex;
 }
@@ -5429,6 +5541,8 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
     if (!vs) { log_once("draw-no-vs", "draw without a vertex shader skipped"); return false; }
     if (!S.render_enable) return false;
     ++g_draw_idx;
+    g_draw_reads_targets = false;
+    prepare_sample_query();
     if (S.stage[kFragment] && skip_fs_draw(S.stage[kFragment]->hash)) return false;
     // [nvn] skip_light0 (diagnostic, default 0): drop the light-list draw whose per-light block (fs bank c4) carries index 0.
     // The game emits exactly one of those per list pass - the last draw, with no mark before it and its depth test off - and the
@@ -5606,6 +5720,8 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         hudless_capture(*F, S.color_tex[0].get());
         g_dirty |= kPipe;   // from here on the window's alpha keeps the scene's share (record_scene_share)
     }
+    const bool writes_memory = g_prog_writes || g_xfb_active;
+    if (writes_memory && g_owes_barrier) end_pass();
     if (g_fb_seen || (g_dirty & (kDesc | kPipe))) feedback_prepare(*pl);
     if (!g_fb_valid.empty()) {
         for (uint32_t i = 0; i < S.ncolor; ++i) {
@@ -5613,6 +5729,8 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
             if (t && !g_fb_use.find(t)) g_fb_valid.erase(t);
         }
     }
+    if (!g_is_ordered_draw && !g_ordered_valid.empty())
+        for (uint32_t i = 0; i < S.ncolor; ++i) g_ordered_valid.erase(S.color_tex[i].get());
     rs_mark(kRsFb);
     if (!ensure_pass(g_want_depth_ro, g_prog_writes, g_depth_general, g_color_general, g_color_feedback)) {
         // which draw, and what its targets are (the first of each vertex/fragment shader pair)
@@ -5631,7 +5749,7 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         }
         return false;
     }
-    if (g_prog_writes || g_xfb_active) g_pass_unsafe = true;
+    if (writes_memory) g_pass_unsafe = true;
     rs_mark(kRsPass);
     const VkPrimitiveTopology topo = vk_topology(mode);
     if (g_draw_uint_samplers != (g_pipe_key_valid ? g_pipe_key.uint_samplers : 0ull)) g_dirty |= kPipe;
@@ -5640,7 +5758,7 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         ++g_rs.keys;
         GraphicsKey key;
         { RsScope rs(kRsKey); build_key(key, topo); }
-        { RsScope rs(kRsLookup); g_pipe = graphics_pipeline(key, *pl, draw_may_defer); }
+        { RsScope rs(kRsLookup); g_pipe = graphics_pipeline(key, *pl, g_is_ordered_draw ? nullptr : draw_may_defer); }   // an ordered draw always has the game's own way to fall back on
         g_pipe_key = key;             // [nvn] earlyz: the depth pre-pass runs this key with the colour writes masked off
         g_pipe_key_valid = true;
         g_pipe_xfb = key.xfb != 0;
@@ -5710,7 +5828,8 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
             if (S.nvp) std::snprintf(vps, sizeof vps, "%.1f,%.1f %.1fx%.1f (of %u)", static_cast<double>(S.vp[0][0]), static_cast<double>(S.vp[0][1]),
                                      static_cast<double>(S.vp[0][2]), static_cast<double>(S.vp[0][3]), S.nvp);
             if (S.nsc) std::snprintf(scs, sizeof scs, "%d,%d %dx%d (of %u)", S.sc[0][0], S.sc[0][1], S.sc[0][2], S.sc[0][3], S.nsc);
-            TRACE("    viewport %s | scissor %s", vps, scs);
+            TRACE("    viewport %s | scissor %s | depth range %g..%g bounds %d %g..%g", vps, scs, static_cast<double>(S.dr[0][0]), static_cast<double>(S.dr[0][1]),
+                  S.depth_bounds ? 1 : 0, static_cast<double>(S.db_near), static_cast<double>(S.db_far));
         }
         // The state a draw disappears in without a warning: a stencil test that fails everywhere, an alpha test, a sample mask, primitive
         // restart, a front-face flip. Not covered by the draw line above, so a hole in the frame can be read straight off the trace.
@@ -6297,7 +6416,10 @@ bool quad_split_draw(uint32_t quads, const std::vector<uint32_t>& corner, uint32
     vkCmdBindVertexBuffers(F->cb, static_cast<uint32_t>(at.stream), 1, &vbuf.buffer, &off);
     if (at.stream < 16) { g_bound_vb[at.stream].valid = false; g_vb_dirty_mask |= static_cast<uint16_t>(1u << at.stream); }
     bind_index_buffer_cached(ibuf.buffer, ibuf.offset, VK_INDEX_TYPE_UINT32);
-    vkCmdDrawIndexed(F->cb, ni, 1, 0, 0, base_instance);
+    {
+        DrawOccScope docc_scope;
+        vkCmdDrawIndexed(F->cb, ni, 1, 0, 0, base_instance);
+    }
     g_dirty |= kVb;   // the next draw binds the game's own vertex buffers again
     static int told = 0;
     if (told < 8) { ++told; NXLOG_I(kTag, "quad_split: %u quads into %u triangles (n = %d)", quads, ni / 3, split); }
@@ -6677,10 +6799,9 @@ static int trace_attr_components(const uint8_t* p, int fmt, double out[4], const
     }
 }
 
-void do_draw_elements(const P_DrawElements& p) {
-    count_primitives(p.mode, p.count, p.instance_count);
+bool draw_elements(const P_DrawElements& p) {
     VkPrimitiveTopology topo;
-    if (!begin_draw(static_cast<int>(p.mode), true, static_cast<int>(p.type), &topo)) { counters().draws_skipped.fetch_add(1); return; }
+    if (!begin_draw(static_cast<int>(p.mode), true, static_cast<int>(p.type), &topo)) return false;
     snapshot_instances(p.base_instance, std::max<uint32_t>(1, p.instance_count));
     draw_log(p.count, p.instance_count, true);
     if (g_trace) {   // the indices and the first attributes of the first vertices
@@ -6769,11 +6890,11 @@ void do_draw_elements(const P_DrawElements& p) {
         if (conv == PrimConversion::Quads && quad_split_candidate(p.mode, p.count, std::max<uint32_t>(1, p.instance_count))) {   // [nvn] quad_split: qualifies?
             std::vector<uint32_t> corner(in.begin(), in.begin() + static_cast<std::ptrdiff_t>(std::min<size_t>(in.size(), 64)));
             for (uint32_t& v : corner) v += static_cast<uint32_t>(p.base_vertex);
-            if (quad_split_draw(static_cast<uint32_t>(in.size() / 4), corner, p.base_instance)) return;
+            if (quad_split_draw(static_cast<uint32_t>(in.size() / 4), corner, p.base_instance)) return true;
         }
         const std::vector<uint32_t> idx = convert_prim_indices(conv, in);
-        if (idx.empty()) return;
-        if (!bind_u32_indices(idx)) return;
+        if (idx.empty()) return true;
+        if (!bind_u32_indices(idx)) return true;
         const uint32_t n = static_cast<uint32_t>(idx.size());
         const uint32_t inst = std::max<uint32_t>(1, p.instance_count);
         auto geo = [&] { vkCmdDrawIndexed(F->cb, n, inst, 0, p.base_vertex, p.base_instance); };
@@ -6800,6 +6921,264 @@ void do_draw_elements(const P_DrawElements& p) {
     g_pass_draws++;
     g_pass_verts += static_cast<uint64_t>(p.count) * std::max<uint32_t>(1, p.instance_count);
     trace_snap_after_draw();
+    return true;
+}
+
+// ---- draws that read the pixel they draw to -----------------------------------------------------------------------------------------------
+struct OrderedShader {
+    enum State { kBeingMade, kReady, kImpossible };
+    std::atomic<State> state{kBeingMade};
+    ShaderInfo fragment;
+    bool has_pipeline = false;   // its last draw went through
+};
+struct OrderedShaderEntry {
+    const ShaderInfo* vertex;
+    const ShaderInfo* fragment;
+    std::vector<OwnTargetRead> reads;
+    std::shared_ptr<OrderedShader> shader;
+};
+std::vector<OrderedShaderEntry> g_ordered_shaders;         // a few dozen; kept until the back end stops: pipelines name the shaders by address
+// Draws the game's own way make the copies stale, so all draws go that way while a new shader gets ready.
+uint64_t g_ordered_warm_up_serial = 0;
+
+void make_ordered_shader(const ShaderInfo& vertex, const ShaderInfo& fragment, const std::vector<OwnTargetRead>& reads, OrderedShader& result) {
+    std::vector<uint32_t> words;
+    std::string why;
+    const bool is_possible = order_own_pixel_reads(spirv_of(vertex), spirv_of(fragment), reads, words, why);
+    if (!is_possible) {
+        NXLOG_I(kTag, "ordered pixels: fs %s keeps its waits, %s", fragment.hash.c_str(), why.c_str());
+        result.state.store(OrderedShader::kImpossible, std::memory_order_release);
+        return;
+    }
+    result.fragment = fragment;
+    result.fragment.spirv_words = words.size();
+    result.fragment.spirv = std::move(words);
+    std::vector<DescriptorBinding>& bindings = result.fragment.refl.bindings;
+    for (uint32_t k = 0; k < reads.size(); ++k) {
+        const auto texture = std::find_if(bindings.begin(), bindings.end(), [&](const DescriptorBinding& b) { return b.set == reads[k].set && b.binding == reads[k].binding; });
+        texture->set = 3;
+        texture->binding = k;
+        texture->type = DescriptorType::StorageImage;
+        texture->nvn = {};
+        texture->nvn.source = NvnSource::OrderedTarget;
+        texture->nvn.index = static_cast<int>(reads[k].attachment);
+        texture->written = true;
+    }
+    std::sort(bindings.begin(), bindings.end(), [](const DescriptorBinding& a, const DescriptorBinding& b) { return std::pair(a.set, a.binding) < std::pair(b.set, b.binding); });
+    result.state.store(OrderedShader::kReady, std::memory_order_release);
+}
+
+// The shader that orders these reads. A background thread makes it.
+OrderedShader& get_ordered_shader(const std::vector<OwnTargetRead>& reads) {
+    const ShaderInfo* vertex = S.stage[kVertex];
+    const ShaderInfo* fragment = S.stage[kFragment];
+    const auto found = std::find_if(g_ordered_shaders.begin(), g_ordered_shaders.end(),
+                                    [&](const OrderedShaderEntry& e) { return e.fragment == fragment && e.vertex == vertex && e.reads == reads; });
+    if (found != g_ordered_shaders.end()) return *found->shader;
+    const auto shader = std::make_shared<OrderedShader>();
+    g_ordered_shaders.push_back({vertex, fragment, reads, shader});
+    const auto job = [vertex, fragment, reads, shader] { make_ordered_shader(*vertex, *fragment, reads, *shader); };
+    const bool is_queued = gpl_run_in_background(job);
+    if (!is_queued) job();
+    return *shader;
+}
+
+bool may_draw_ordered(const OrderedShader& shader) {
+    const bool is_impossible = shader.state.load(std::memory_order_acquire) == OrderedShader::kImpossible;
+    if (is_impossible) return false;
+    const uint64_t serial = current_serial();
+    if (!shader.has_pipeline) g_ordered_warm_up_serial = serial;
+    return shader.has_pipeline && g_ordered_warm_up_serial + 1 < serial;
+}
+
+// After the same draw went the game's way: asks for the ordered pipeline, which background threads build, with the state that draw had.
+void warm_up_ordered(OrderedShader& shader, int mode) {
+    const bool is_waiting = shader.state.load(std::memory_order_acquire) == OrderedShader::kReady && !shader.has_pipeline && P.open;
+    if (!is_waiting) return;
+    const ShaderInfo* game_fragment = std::exchange(S.stage[kFragment], &shader.fragment);
+    const ShaderInfo* stages[6] = {S.stage[kVertex], S.stage[kFragment], nullptr, nullptr, nullptr, nullptr};
+    const ProgLayout* layout = prog_layout(stages);
+    GraphicsKey key;
+    build_key(key, vk_topology(mode));
+    shader.has_pipeline = layout && graphics_pipeline(key, *layout, nullptr) != VK_NULL_HANDLE;
+    S.stage[kFragment] = game_fragment;
+    g_dirty |= kPipe | kDesc;
+}
+
+bool can_order_pixels() {
+    const bool has_plain_stages = S.stage[kVertex] && S.stage[kFragment] && !S.stage[kGeometry] && !S.stage[kTessCtl] && !S.stage[kTessEval];
+    const bool is_opaque = S.color.blend_enable_mask == 0 && !logic_op_active() && !g_xfb_active;
+    if (!device().features().fragment_shader_interlock || !has_plain_stages || !is_opaque || !S.ncolor || !S.color_tex[0]) return false;
+    const Texture& target = *S.color_tex[0];
+    const bool is_upright = S.window_origin != NVN_WINDOW_ORIGIN_MODE_LOWER_LEFT;
+    const bool covers_target = !S.nvp || (S.vp[0][0] == 0.0f && S.vp[0][1] == 0.0f && S.vp[0][2] == static_cast<float>(target.b.width) && S.vp[0][3] == static_cast<float>(target.b.height));
+    return is_upright && covers_target;
+}
+
+bool is_plain_target(uint32_t attachment, const TexResolved& read) {
+    const Texture& target = *S.color_tex[attachment];
+    const bool is_single_image = target.levels == 1 && target.layers == 1 && target.b.samples <= 1;
+    const bool has_plain_view = !read.has_view || (!read.view.has_swizzle && (!read.view.has_format || format_info(read.view.format) == target.fmt));
+    const bool is_attached_plainly = !S.color_has_view[attachment] || !S.color_view[attachment].has_format || format_info(S.color_view[attachment].format) == target.fmt;
+    const bool is_fully_written = (S.chmask.mask[attachment] & 0xfu) == 0xfu;
+    return is_single_image && has_plain_view && is_attached_plainly && is_fully_written && target.fmt && !target.fmt->srgb;
+}
+
+// The textures the fragment shader samples that are colour targets of this draw. Empty as well when one of them can't be ordered.
+std::vector<OwnTargetRead> find_own_target_reads() {
+    const ShaderInfo* stages[6] = {S.stage[kVertex], S.stage[kFragment], nullptr, nullptr, nullptr, nullptr};
+    const ProgLayout* layout = prog_layout(stages);
+    std::vector<OwnTargetRead> reads;
+    if (!layout) return reads;
+    const MemoScope memo(*layout);
+    for (const uint32_t index : layout->sampler_binding_idx) {
+        const BindingDesc& binding = layout->bindings[index];
+        TexResolved scratch;
+        const TexResolved& read = resolve_texture_ref(binding, scratch);
+        if (!read.tex) continue;
+        for (uint32_t i = 0; i < S.ncolor; ++i) {
+            if (!S.color_tex[i] || !shares_image(read.tex, S.color_tex[i].get())) continue;
+            const bool can_order = binding.nvn_stage == kFragment && is_plain_target(i, read);
+            if (!can_order) return {};
+            reads.push_back({binding.set, binding.binding, i});
+            break;
+        }
+    }
+    return reads;
+}
+
+// Brings the copies up to date in one go. False: a copy can't be made or written by shaders.
+bool copy_ordered_targets(const std::vector<OwnTargetRead>& reads) {
+    std::vector<uint32_t> stale;
+    for (const OwnTargetRead& read : reads) {
+        Texture* target = S.color_tex[read.attachment].get();
+        Texture* copy = tex_gpu(target) ? feedback_clone(target) : nullptr;
+        const bool is_usable = copy && tex_has_storage(copy) && tex_vk_format(copy) == tex_vk_format(target);
+        if (!is_usable) return false;
+        g_ordered_targets[read.attachment] = copy;
+        if (!g_ordered_valid.count(target)) stale.push_back(read.attachment);
+    }
+    if (stale.empty()) return true;
+    end_pass();
+    for (const uint32_t i : stale) {
+        tex_ensure_current(S.color_tex[i].get(), *F);
+        tex_transition(S.color_tex[i].get(), *F, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        tex_transition(g_ordered_targets[i], *F, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    }
+    for (const uint32_t i : stale) {
+        Texture* target = S.color_tex[i].get();
+        VkImageCopy region = {};
+        region.srcSubresource = {tex_aspect(target), 0, 0, 1};
+        region.dstSubresource = region.srcSubresource;
+        region.extent = tex_image_extent(target, 0);
+        vkCmdCopyImage(F->cb, tex_image(target), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, tex_image(g_ordered_targets[i]), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+        counters().copies.fetch_add(1, std::memory_order_relaxed);
+    }
+    for (const uint32_t i : stale) {
+        tex_mark_gpu_written(g_ordered_targets[i]);
+        tex_transition(g_ordered_targets[i], *F, VK_IMAGE_LAYOUT_GENERAL);
+        g_ordered_valid.insert(S.color_tex[i].get());
+    }
+    gstamp("ordered copy");
+    return true;
+}
+
+bool draw_ordered(const P_DrawElements& p, OrderedShader& ordered, const std::vector<OwnTargetRead>& reads) {
+    if (!may_draw_ordered(ordered) || !copy_ordered_targets(reads)) return false;
+    const ShaderInfo* game_fragment = std::exchange(S.stage[kFragment], &ordered.fragment);
+    g_is_ordered_draw = true;
+    g_dirty |= kPipe | kDesc;
+    const bool is_drawn = draw_elements(p);
+    ordered.has_pipeline = is_drawn;
+    S.stage[kFragment] = game_fragment;
+    g_is_ordered_draw = false;
+    g_dirty |= kPipe | kDesc;
+    return is_drawn;
+}
+
+void replay_barrier(uint32_t bits) {
+    TRACE("barrier bits %x", bits);
+    g_fb_valid.clear();
+    g_draw_reads_targets = bits == kOrderedDrawBarrier;
+    // With VK_EXT_attachment_feedback_loop_layout active, an NVN tiled-fragment / texture-invalidate barrier
+    // (e.g. 0x14 = ORDER_FRAGMENTS_TILED | INVALIDATE_TEXTURE) only needs a narrow color-to-sampled barrier:
+    // inside the open pass with VK_KHR_dynamic_rendering_local_read, between two passes without it.
+    const bool orders_only_drawing = (bits & ~(0x01u | 0x02u | 0x04u | 0x10u)) == 0;
+    if (P.open && P.color_feedback != 0 && !P.depth_ro && P.color_general == 0 && orders_only_drawing) {
+        Texture* fb_color[8] = {};
+        const uint32_t fb_n = std::min<uint32_t>(P.ncolor, 8u);
+        for (uint32_t i = 0; i < fb_n; ++i) fb_color[i] = P.color[i].tex;
+        const bool keeps_pass = device().features().dynamic_rendering_local_read && !g_pass_unsafe;
+        g_owes_barrier = true;
+        if (!keeps_pass) {
+            end_pass(true);
+            // Only clear the current color attachments covered by the narrow color feedback barrier below;
+            // preserve P.depth and any earlier passes' unflushed entries in g_pending.
+            g_pending.erase(std::remove_if(g_pending.begin(), g_pending.end(), [&](const PendingWrite& w) {
+                for (uint32_t i = 0; i < fb_n; ++i) if (fb_color[i] && same_image(w.tex.get(), fb_color[i])) return true;
+                return false;
+            }), g_pending.end());
+        }
+        // Colour writes before texture reads. Inside a pass raster order covers the attachments themselves; naming them as well made every
+        // one of XC3's ~980 blended objects a frame wait for the whole pipeline (2.07 instead of 0.54 ms on an RTX 4090).
+        VkMemoryBarrier2 mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+        mb.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+        mb.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+        mb.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+        mb.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+        if (!keeps_pass) {   // the next pass loads the attachments
+            mb.dstStageMask |= VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+            mb.dstAccessMask |= VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+        }
+        VkDependencyInfo di = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        di.dependencyFlags = keeps_pass ? VK_DEPENDENCY_BY_REGION_BIT | VK_DEPENDENCY_FEEDBACK_LOOP_BIT_EXT : 0;
+        di.memoryBarrierCount = 1;
+        di.pMemoryBarriers = &mb;
+        vkCmdPipelineBarrier2(F->cb, &di);
+        return;
+    }
+    if (g_texels_read_reports) flush_pending_reports();
+    // Passes that wrote only their attachments are tracked: a read of one changes its layout, and that change waits for the write.
+    // A pass whose attachments are also read in place keeps its layout, so it ends and the next pass waits (pending_conflict).
+    if (g_tracked && orders_only_drawing) {
+        const bool is_tracked_pass = P.open && !g_pass_unsafe;
+        const bool only_tracked_writes = !P.open && !g_pending.empty() && !g_pending_write_mem;
+        const bool reads_in_place = P.color_feedback != 0 || P.color_general != 0 || P.depth_general;
+        if (is_tracked_pass || only_tracked_writes) {
+            g_owes_barrier = true;
+            if (is_tracked_pass && reads_in_place) end_pass(true);
+            return;
+        }
+    }
+    if (P.open) {
+        if (barrier_keeps_pass()) {
+            memory_barrier_in_pass(F->cb);
+            g_pass_unsafe = true;
+        } else {
+            end_pass();
+        }
+    } else {
+        wait_for_all_writes();
+    }
+}
+
+void do_draw_elements(const P_DrawElements& p) {
+    count_primitives(p.mode, p.count, p.instance_count);
+    const bool reads_targets = std::exchange(g_draw_reads_targets, false);
+    const std::vector<OwnTargetRead> reads = reads_targets && can_order_pixels() ? find_own_target_reads() : std::vector<OwnTargetRead>();
+    OrderedShader* ordered = reads.empty() ? nullptr : &get_ordered_shader(reads);
+    if (ordered && draw_ordered(p, *ordered, reads)) return;
+    const uint32_t part_count = reads_targets ? std::max<uint32_t>(1, p.instance_count) : 1;   // instances that read each other's pixels go one at a time
+    for (uint32_t i = 0; i < part_count; ++i) {
+        P_DrawElements part = p;
+        if (part_count > 1) {
+            part.instance_count = 1;
+            part.base_instance = p.base_instance + i;
+            if (i > 0) replay_barrier(kOrderedDrawBarrier);
+        }
+        if (!draw_elements(part)) counters().draws_skipped.fetch_add(1);
+    }
+    if (ordered) warm_up_ordered(*ordered, static_cast<int>(p.mode));
 }
 
 // The bytes at a GPU address as the CPU sees them, when they are current: inside a pool, and not a range a submission that has not completed
@@ -6840,6 +7219,7 @@ void draw_indirect_cpu(const P_DrawIndirect& p, PrimConversion conv, uint32_t is
         n = std::min(n, p.max_count);
     }
     bool drew = false;
+    std::optional<DrawOccScope> docc_scope(std::in_place);   // one query covers the whole multi-draw
     for (uint32_t i = 0; i < n; ++i) {
         const uint8_t* a = cpu_view(p.indirect_address + static_cast<uint64_t>(i) * stride, cmd_size);
         if (!a) { note_unsupported("indirect draw conversion: the arguments are not readable by the CPU (written by the GPU)"); break; }
@@ -6868,10 +7248,10 @@ void draw_indirect_cpu(const P_DrawIndirect& p, PrimConversion conv, uint32_t is
         count_primitives(p.mode, count, instances);
         const std::vector<uint32_t> idx = convert_prim_indices(conv, in);
         if (idx.empty() || !bind_u32_indices(idx)) continue;
-        DrawOccScope docc_scope;   // [nvn] draw_occ: samples this draw passes (reported after the frame)
         vkCmdDrawIndexed(F->cb, static_cast<uint32_t>(idx.size()), instances, 0, base_vertex, base_instance);
         drew = true;
     }
+    docc_scope.reset();
     if (drew) {
         rs_mark(kRsCall);
     counters().draws.fetch_add(1, std::memory_order_relaxed);
@@ -6948,7 +7328,10 @@ void do_draw_xfb(const P_DrawXfb& p) {
     uint32_t stride = g_key_attr_count ? S.stream[g_key_binding[0]].stride : 0;
     for (uint32_t b = 0; !stride && b < 16; ++b) stride = S.stream[b].stride;
     if (!stride) { note_unsupported("DrawTransformFeedback with no vertex stream stride"); counters().draws_skipped.fetch_add(1); return; }
-    vkCmdDrawIndirectByteCountEXT(F->cb, 1, 0, g_xfb_counter.buffer, static_cast<VkDeviceSize>(slot) * kXfbSlotBytes, 0, stride);
+    {
+        DrawOccScope docc_scope;
+        vkCmdDrawIndirectByteCountEXT(F->cb, 1, 0, g_xfb_counter.buffer, static_cast<VkDeviceSize>(slot) * kXfbSlotBytes, 0, stride);
+    }
     rs_mark(kRsCall);
     counters().draws.fetch_add(1, std::memory_order_relaxed);
     g_pass_draws++;
@@ -7202,6 +7585,7 @@ struct PendingReport {
     uint64_t timestamp;
     VkQueryPool qp;
     int query;
+    uint32_t query_count;   // the report is the sum of this many queries, `query` the first
     bool stamp_after;
     bool xfb_needed;
     BufRef pool;
@@ -7210,6 +7594,9 @@ struct PendingReport {
 std::vector<PendingReport> g_pending_reports;
 uint64_t g_pending_rep_lo = UINT64_MAX;
 uint64_t g_pending_rep_hi = 0;
+// A buffer texture read a pending report. pending_reports_before_op does not see those reads, so from then on every barrier writes the reports;
+// the read that sets this still gets the older report.
+bool g_texels_read_reports = false;
 
 bool ensure_cw_scratch() {
     if (g_cw_scratch) return true;
@@ -7219,6 +7606,47 @@ bool ensure_cw_scratch() {
         g_cw_scratch = gfx::Buffer();
         return false;
     }
+    return true;
+}
+
+bool ensure_rep_scratch() {
+    if (g_rep_scratch) return true;
+    constexpr VkBufferUsageFlags kUsage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    const VkResult made = device().create_buffer(static_cast<VkDeviceSize>(kOccSlots) * 8, kUsage, gfx::MemoryUse::GpuOnly, &g_rep_scratch, "nvn report scratch");
+    if (made != VK_SUCCESS) g_rep_scratch = gfx::Buffer();
+    return made == VK_SUCCESS;
+}
+
+// Leaves the sum of every range in g_rep_scratch, 8 bytes per slot, at the range's first slot. Outside a pass.
+bool sum_sample_queries(const std::vector<QueryRange>& ranges) {
+    if (!ensure_rep_scratch() || !g_sum_samples.init()) return false;
+    const VkDescriptorSet set = F->alloc_set(g_sum_samples.set_layout);
+    if (!set) return false;
+    const VkDescriptorBufferInfo results = {g_rep_scratch.buffer, 0, VK_WHOLE_SIZE};
+    VkWriteDescriptorSet write = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    write.dstSet = set;
+    write.descriptorCount = 1;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    write.pBufferInfo = &results;
+    vkUpdateDescriptorSets(vkdev(), 1, &write, 0, nullptr);
+
+    auto copy_results = [](uint32_t first, uint32_t count) {
+        constexpr VkQueryResultFlags kFlags = VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT;
+        if (count) vkCmdCopyQueryPoolResults(F->cb, g_occ_pool, first, count, g_rep_scratch.buffer, static_cast<VkDeviceSize>(first) * 8, 8, kFlags);
+    };
+    for (const QueryRange& range : ranges) {
+        const uint32_t before_ring_end = std::min(range.count, kOccSlots - range.first);
+        copy_results(range.first, before_ring_end);
+        copy_results(0, range.count - before_ring_end);
+    }
+    memory_barrier(F->cb);
+    g_sum_samples.bind(set);
+    for (const QueryRange& range : ranges) {
+        const uint32_t push[3] = {range.first, range.count, kOccSlots};
+        vkCmdPushConstants(F->cb, g_sum_samples.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, push);
+        vkCmdDispatch(F->cb, 1, 1, 1);
+    }
+    memory_barrier(F->cb);
     return true;
 }
 
@@ -7242,6 +7670,7 @@ void flush_pending_reports() {
     struct PoolCopyItem { VkBuffer src, dst; VkDeviceSize src_off, dst_off; };
     static std::vector<DstCopyItem> ts_copies;
     static std::vector<uint32_t> q_idx;
+    static std::vector<QueryRange> sums;
     static std::vector<DstCopyItem> scratch_copies;
     static std::vector<DstCopyItem> cw_copies;
     static std::vector<PoolCopyItem> pool_copies;
@@ -7266,6 +7695,7 @@ void flush_pending_reports() {
     bool has_stamp_after = false;
     bool has_xfb_needed = false;
     q_idx.clear();
+    sums.clear();
     for (uint32_t i = 0; i < static_cast<uint32_t>(g_pending_reports.size()); ++i) {
         const PendingReport& r = g_pending_reports[i];
         gpu_wrote(r.address, 16, kWriteUpdate);
@@ -7276,7 +7706,10 @@ void flush_pending_reports() {
             has_xfb_needed = true;
         } else if (!r.stamp_after) {
             up_bytes += 8;
-            q_idx.push_back(i);
+            const uint32_t first = static_cast<uint32_t>(r.query);
+            const bool is_summed = std::any_of(sums.begin(), sums.end(), [first](const QueryRange& range) { return range.first == first; });
+            if (r.query_count <= 1) q_idx.push_back(i);
+            else if (!is_summed) sums.push_back({first, r.query_count});   // the counter may be reported more than once
         } else {
             has_stamp_after = true;
         }
@@ -7377,13 +7810,7 @@ void flush_pending_reports() {
                 }
             }
             if (r0.qp == g_occ_pool && run_len >= 4) {
-                if (!g_rep_scratch) {
-                    if (device().create_buffer(static_cast<VkDeviceSize>(kOccSlots) * 8,
-                                               VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                               gfx::MemoryUse::GpuOnly, &g_rep_scratch, "nvn report scratch") != VK_SUCCESS)
-                        g_rep_scratch = gfx::Buffer();
-                }
-                if (g_rep_scratch) {
+                if (ensure_rep_scratch()) {
                     const uint32_t first_q = static_cast<uint32_t>(r0.query);
                     vkCmdCopyQueryPoolResults(F->cb, r0.qp, first_q, run_len, g_rep_scratch.buffer, static_cast<VkDeviceSize>(first_q) * 8, 8, kFlags);
                     for (size_t m = k; m < run_end; ++m) {
@@ -7399,6 +7826,16 @@ void flush_pending_reports() {
                 vkCmdCopyQueryPoolResults(F->cb, rm.qp, static_cast<uint32_t>(rm.query), 1, rm.copy.buffer, rm.copy.offset, 8, kFlags);
             }
             k = run_end;
+        }
+    }
+
+    if (!sums.empty()) {
+        const bool is_summed = sum_sample_queries(sums);
+        for (const PendingReport& r : g_pending_reports) {
+            if (r.query_count < 2) continue;
+            const VkDeviceSize first = static_cast<VkDeviceSize>(r.query) * 8;
+            if (is_summed) scratch_copies.push_back({r.copy.buffer, first, r.copy.offset, 8});
+            else vkCmdCopyQueryPoolResults(F->cb, r.qp, static_cast<uint32_t>(r.query), 1, r.copy.buffer, r.copy.offset, 8, kFlags);
         }
     }
 
@@ -7461,6 +7898,31 @@ void flush_pending_reports_for_query(VkQueryPool qp, uint32_t slot) {
     }
 }
 
+// Before the pass of a counted draw opens: the next block of queries is reset, which is not allowed inside a pass.
+void prepare_sample_query() {
+    if (!g_samples.is_counting) return;
+    const uint32_t block = g_occ_next % kOccSlots / kOccBlock;
+    if (block == g_occ_reset_block) return;
+    // The block holds the counter's own first draws.
+    if (g_samples.draws.count > kOccSlots - kOccBlock) {
+        g_samples.is_counting = false;
+        log_once("samples-counter-full", "a samples counter around more draws than there are queries: the draws after them are not counted");
+        return;
+    }
+    end_pass(true);
+    const uint32_t first = block * kOccBlock;
+    const bool is_pending = std::any_of(g_pending_reports.begin(), g_pending_reports.end(), [first](const PendingReport& r) {
+        if (r.qp != g_occ_pool || r.query < 0) return false;
+        const uint32_t query = static_cast<uint32_t>(r.query);
+        const bool starts_in_block = (query - first) % kOccSlots < kOccBlock;
+        const bool reaches_block = (first - query) % kOccSlots < r.query_count;
+        return starts_in_block || reaches_block;
+    });
+    if (is_pending) flush_pending_reports();
+    vkCmdResetQueryPool(F->cb, g_occ_pool, first, kOccBlock);
+    g_occ_reset_block = block;
+}
+
 void pending_reports_before_op(const RecordReader& r) {
     if (g_pending_reports.empty()) return;
     auto check_stage = [](int st) {
@@ -7519,6 +7981,9 @@ void pending_reports_before_op(const RecordReader& r) {
         }
         case Op::CopyBufferToTexture:
         case Op::CopyTextureToBuffer:
+        case Op::DrawXfb:
+        case Op::ReportValue:
+        case Op::SignalEvent:
             flush_pending_reports();
             return;
         case Op::UpdateUniformBuffer: {
@@ -7530,7 +7995,8 @@ void pending_reports_before_op(const RecordReader& r) {
     }
 }
 
-void report_from_query(uint64_t address, uint64_t timestamp, VkQueryPool qp, int query, bool stamp_after, bool xfb_needed = false) {
+void report_from_query(uint64_t address, uint64_t timestamp, VkQueryPool qp, int query, bool stamp_after, bool xfb_needed = false,
+                       uint32_t query_count = 1) {
     struct { uint64_t counter, timestamp; } rep = {0, timestamp};
     constexpr VkQueryResultFlags kFlags = VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT;
     g_reports[address] = kReportUnknown;   // the query result lands on the GPU
@@ -7539,7 +8005,7 @@ void report_from_query(uint64_t address, uint64_t timestamp, VkQueryPool qp, int
         const BufRef copy = pool.ok ? mirror_capture_bind(address, sizeof rep, true) : BufRef{};
         if (copy.ok && copy.buffer != pool.buffer) {
             flush_pending_reports_if_overlaps(address, sizeof rep);
-            g_pending_reports.push_back({address, timestamp, qp, query, stamp_after, xfb_needed, pool, copy});
+            g_pending_reports.push_back({address, timestamp, qp, query, query_count, stamp_after, xfb_needed, pool, copy});
             if (address < g_pending_rep_lo) g_pending_rep_lo = address;
             if (address + sizeof rep > g_pending_rep_hi) g_pending_rep_hi = address + sizeof rep;
             return;
@@ -7556,6 +8022,12 @@ void report_from_query(uint64_t address, uint64_t timestamp, VkQueryPool qp, int
         transfer_post_barrier(F->cb);
         const VkBufferCopy cpy{off + 8, b.offset, 8};
         vkCmdCopyBuffer(F->cb, g_cw_scratch.buffer, b.buffer, 1, &cpy);
+        memory_barrier(F->cb);
+        return;
+    }
+    if (query_count > 1 && sum_sample_queries({{static_cast<uint32_t>(query), query_count}})) {
+        const VkBufferCopy total{static_cast<VkDeviceSize>(query) * 8, b.offset, 8};
+        vkCmdCopyBuffer(F->cb, g_rep_scratch.buffer, b.buffer, 1, &total);
         memory_barrier(F->cb);
         return;
     }
@@ -7612,8 +8084,6 @@ void do_clear_color(const P_ClearColor& p) {
             invalidate_bound_state();
             g_dirty = kAllDirty;
             g_vb_dirty_mask = 0xFFFF;
-            g_topo = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;   // binding a pipeline without these dynamic states invalidates them
-            g_restart_valid = false;
             return;
         }
         note_unsupported("ClearColor with a partial channel mask (all channels are cleared)");
@@ -7649,8 +8119,6 @@ void do_clear_depth_stencil(const P_ClearDepthStencil& p) {
             invalidate_bound_state();
             g_dirty = kAllDirty;
             g_vb_dirty_mask = 0xFFFF;
-            g_topo = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;   // binding a pipeline without these dynamic states invalidates them
-            g_restart_valid = false;
             return;
         }
         note_unsupported("ClearDepthStencil with a partial stencil mask (the whole stencil is cleared)");
@@ -8153,6 +8621,9 @@ bool counter_window_has_gpu_draw(RecordReader look, uint32_t type) {
 
 void run_list(const CmdList& list, int depth) {
     if (depth > kMaxDepth) { log_once("depth", "CallCommands nesting too deep"); return; }
+    const bool is_repeated = list.replays++ != 0;
+    if (is_repeated)
+        for (const Ref<CmdList>& part : list.taken) run_list(*part, depth);
     ++g_sub_lists;
     const bool sb_on = same_binds_on();
     const bool check_same = sb_on || rs_on();
@@ -8530,7 +9001,7 @@ void run_list(const CmdList& list, int depth) {
                 g_dirty |= kPipe | kDesc | kDynVp | kDynDepth | kDynStencil;
                 ++g_bind_gen;
                 P.targets_clean = false;
-                if (color_changed) g_fb_valid.clear();
+                if (color_changed) forget_target_copies();
                 S.ncolor = p.count;
                 for (uint32_t i = 0; i < 8; ++i) {
                     S.color_tex[i] = i < p.count ? Ref<Texture>::share(p.color[i].tex) : Ref<Texture>();
@@ -8565,9 +9036,9 @@ void run_list(const CmdList& list, int depth) {
                 if (g_dbg_depth > 0 && vkCmdEndDebugUtilsLabelEXT) { vkCmdEndDebugUtilsLabelEXT(F->cb); --g_dbg_depth; }   // a pop whose push was in an earlier submission has nothing to close
                 break;
             case Op::DrawTexture: note_unsupported("DrawTexture"); break;
-            case Op::ClearColor: g_fb_valid.clear(); do_clear_color(r.payload<P_ClearColor>()); break;
+            case Op::ClearColor: forget_target_copies(); do_clear_color(r.payload<P_ClearColor>()); break;
             case Op::ClearDepthStencil: do_clear_depth_stencil(r.payload<P_ClearDepthStencil>()); break;
-            case Op::ClearTexture: g_fb_valid.clear(); do_clear_texture(r.payload<P_ClearTexture>()); break;
+            case Op::ClearTexture: forget_target_copies(); do_clear_texture(r.payload<P_ClearTexture>()); break;
             case Op::ClearBuffer: {
                 const auto& p = r.payload<P_ClearBuffer>();
                 end_pass();
@@ -8640,10 +9111,10 @@ void run_list(const CmdList& list, int depth) {
                 gstamp("copy buffer");
                 break;
             }
-            case Op::CopyBufferToTexture: g_fb_valid.clear(); do_copy_buffer_texture(r.payload<P_CopyBufTex>(), true); break;
+            case Op::CopyBufferToTexture: forget_target_copies(); do_copy_buffer_texture(r.payload<P_CopyBufTex>(), true); break;
             case Op::CopyTextureToBuffer: do_copy_buffer_texture(r.payload<P_CopyBufTex>(), false); break;
-            case Op::CopyTextureToTexture: g_fb_valid.clear(); do_copy_texture_texture(r.payload<P_CopyTexTex>()); break;
-            case Op::Downsample: g_fb_valid.clear(); do_downsample(r.payload<P_Downsample>()); break;
+            case Op::CopyTextureToTexture: forget_target_copies(); do_copy_texture_texture(r.payload<P_CopyTexTex>()); break;
+            case Op::Downsample: forget_target_copies(); do_downsample(r.payload<P_Downsample>()); break;
             case Op::UpdateUniformBuffer: {
                 const auto& p = r.payload<P_UpdateUniformBuffer>();
                 const uint8_t* data = r.blob<P_UpdateUniformBuffer>();
@@ -8673,19 +9144,26 @@ void run_list(const CmdList& list, int depth) {
                 g_dirty |= kDesc;
                 break;
             }
-            case Op::Dispatch: { RsScope rs(kRsDispatch); ++g_rs.dispatches; g_fb_valid.clear(); const auto& p = r.payload<P_Dispatch>(); do_dispatch(p.x, p.y, p.z, 0); break; }
-            case Op::DispatchIndirect: { RsScope rs(kRsDispatch); ++g_rs.dispatches; g_fb_valid.clear(); do_dispatch(0, 0, 0, r.payload<P_DispatchIndirect>().address); break; }
+            case Op::Dispatch: { RsScope rs(kRsDispatch); ++g_rs.dispatches; forget_target_copies(); const auto& p = r.payload<P_Dispatch>(); do_dispatch(p.x, p.y, p.z, 0); break; }
+            case Op::DispatchIndirect: { RsScope rs(kRsDispatch); ++g_rs.dispatches; forget_target_copies(); do_dispatch(0, 0, 0, r.payload<P_DispatchIndirect>().address); break; }
             case Op::ReportCounter: {
                 const auto& p = r.payload<P_Counter>();
                 struct { uint64_t counter, timestamp; } rep = {1, timestamp_ns()};   // counters other than the ones handled below are reported as non-zero
-                if (p.type == NVN_COUNTER_TYPE_SAMPLES_PASSED && occ_ready()) {
-                    end_pass(true);
-                    if (g_occ_active >= 0) {
-                        vkCmdEndQuery(F->cb, g_occ_pool, static_cast<uint32_t>(g_occ_active));
-                        g_occ_last = g_occ_active;
-                        g_occ_active = -1;
-                    }
-                    if (p.address) report_from_query(p.address, rep.timestamp, g_occ_pool, g_occ_last, false);
+                const bool is_samples = p.type == NVN_COUNTER_TYPE_SAMPLES_PASSED && occ_ready();
+                const bool is_uncounted = is_samples && g_samples.is_first && g_first_window.is_unused;
+                if (is_samples) g_samples.is_reported = true;
+                if (is_samples && g_samples.is_first) g_first_window.was_reported = true;
+                if (is_uncounted) {   // this once: some samples passed
+                    g_first_window.is_unused = false;
+                    note_report(p.address, rep.counter);
+                    if (p.address) do_write_memory(p.address, &rep, sizeof rep);
+                    break;
+                }
+                if (is_samples) {
+                    g_samples.is_counting = false;
+                    const QueryRange& draws = g_samples.draws;
+                    const int query = draws.count ? static_cast<int>(draws.first) : -1;
+                    if (p.address) report_from_query(p.address, rep.timestamp, g_occ_pool, query, false, false, draws.count);
                     break;
                 }
                 if (p.type == NVN_COUNTER_TYPE_PRIMITIVES_GENERATED || p.type == NVN_COUNTER_TYPE_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN) {
@@ -8723,33 +9201,19 @@ void run_list(const CmdList& list, int depth) {
             case Op::ResetCounter: {
                 const auto& p = r.payload<P_Counter>();
                 if (p.type == NVN_COUNTER_TYPE_SAMPLES_PASSED && occ_ready()) {
-                    end_pass(true);
-                    if (g_occ_active >= 0) vkCmdEndQuery(F->cb, g_occ_pool, static_cast<uint32_t>(g_occ_active));
-                    const uint32_t slot = g_occ_next++ % kOccSlots;
-                    const uint32_t block = slot / kOccBlock;
-                    if (block != g_occ_reset_block) {
-                        const uint32_t bstart = block * kOccBlock;
-                        const uint32_t bend = bstart + kOccBlock;
-                        for (const PendingReport& pr : g_pending_reports) {
-                            if (pr.qp == g_occ_pool && pr.query >= static_cast<int>(bstart) && pr.query < static_cast<int>(bend)) {
-                                flush_pending_reports();
-                                break;
-                            }
-                        }
-                        vkCmdResetQueryPool(F->cb, g_occ_pool, bstart, kOccBlock);
-                        g_occ_reset_block = block;
-                    } else if (!g_pending_reports.empty()) {
-                        flush_pending_reports_for_query(g_occ_pool, slot);
-                    }
-                    vkCmdBeginQuery(F->cb, g_occ_pool, slot, device().features().occlusion_query_precise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
-                    g_occ_active = static_cast<int32_t>(slot);
-                    g_occ_last = -1;
+                    const uint64_t serial = current_serial();
+                    const bool is_first = g_first_window.serial != serial;
+                    g_first_window.serial = serial;
+                    if (g_samples.is_first && !g_samples.is_reported) g_first_window.is_unused = !g_first_window.was_reported;
+                    const bool is_counted = !is_first || !g_first_window.is_unused;
+                    g_samples = {{g_occ_next % kOccSlots, 0}, is_counted, is_first, false};
                 } else if (p.type == NVN_COUNTER_TYPE_PRIMITIVES_GENERATED || p.type == NVN_COUNTER_TYPE_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN) {
                     const bool gen = p.type == NVN_COUNTER_TYPE_PRIMITIVES_GENERATED;
                     (gen ? g_prims_generated : g_prims_xfb) = 0;
                     CounterWindow& cw = g_cw[gen ? 0 : 1];
                     if (cw.active >= 0) { end_pass(true); cw_end_query(cw); cw.active = -1; }   // an unreported window is over
-                    if (counter_window_has_gpu_draw(r, p.type) && cw_ready(cw, !gen)) {
+                    const bool is_reported = (g_reported_counters.load(std::memory_order_relaxed) & get_counter_bit(p.type)) != 0;
+                    if (is_reported && counter_window_has_gpu_draw(r, p.type) && cw_ready(cw, !gen)) {
                         static bool noted = false;
                         if (!noted) { noted = true; NXLOG_I("nvn.replay", "replay: primitive counter %u counted by a GPU query (%s, first)", p.type, cw.is_xfb ? "xfb-stream" : "pipeline-stats"); }
                         end_pass(true);
@@ -8763,54 +9227,7 @@ void run_list(const CmdList& list, int depth) {
                 }
                 break;
             }
-            case Op::Barrier: {
-                const auto& pb = r.payload<P_Barrier>();
-                TRACE("barrier bits %x", pb.bits);
-                g_fb_valid.clear();
-                // With VK_EXT_attachment_feedback_loop_layout active, an NVN tiled-fragment / texture-invalidate barrier
-                // (e.g. 0x14 = ORDER_FRAGMENTS_TILED | INVALIDATE_TEXTURE) only needs a narrow color-to-sampled barrier:
-                // inside the open pass with VK_KHR_dynamic_rendering_local_read, between two passes without it.
-                if (P.open && P.color_feedback != 0 && !P.depth_ro && P.color_general == 0 &&
-                    (pb.bits & ~(0x01u | 0x02u | 0x04u | 0x10u)) == 0) {
-                    Texture* fb_color[8] = {};
-                    const uint32_t fb_n = std::min<uint32_t>(P.ncolor, 8u);
-                    for (uint32_t i = 0; i < fb_n; ++i) fb_color[i] = P.color[i].tex;
-                    const bool keeps_pass = device().features().dynamic_rendering_local_read && !g_pass_unsafe;
-                    if (!keeps_pass) end_pass(true);
-                    // Only clear the current color attachments covered by the narrow color feedback barrier below;
-                    // preserve P.depth and any earlier passes' unflushed entries in g_pending.
-                    g_pending.erase(std::remove_if(g_pending.begin(), g_pending.end(), [&](const PendingWrite& w) {
-                        for (uint32_t i = 0; i < fb_n; ++i) if (fb_color[i] && same_image(w.tex.get(), fb_color[i])) return true;
-                        return false;
-                    }), g_pending.end());
-                    VkMemoryBarrier2 mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
-                    mb.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
-                    mb.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
-                    mb.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
-                    mb.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
-                    VkDependencyInfo di = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-                    di.dependencyFlags = keeps_pass ? VK_DEPENDENCY_BY_REGION_BIT | VK_DEPENDENCY_FEEDBACK_LOOP_BIT_EXT : 0;
-                    di.memoryBarrierCount = 1;
-                    di.pMemoryBarriers = &mb;
-                    vkCmdPipelineBarrier2(F->cb, &di);
-                    break;
-                }
-                flush_pending_reports();
-                if (P.open) {
-                    if (barrier_keeps_pass()) {
-                        memory_barrier_in_pass(F->cb);
-                        g_pass_unsafe = true;
-                    } else {
-                        end_pass();
-                    }
-                } else {
-                    memory_barrier(F->cb);
-                    g_pending.clear();
-                    g_pending_write_mem = false;
-                    g_wm_last_addr = g_wm_last_size = 0;
-                }
-                break;
-            }
+            case Op::Barrier: replay_barrier(r.payload<P_Barrier>().bits); break;
             case Op::FenceSync: break;   // armed at gpu::submit(), on the game's thread (arm_fence_syncs)
             case Op::WaitSync: break;
             case Op::SignalEvent: {
@@ -8952,6 +9369,7 @@ void replay_begin_submit(Frame& f) {
     note_frame_for_pacing();
     rs_report();
     F = &f;
+    g_late_copies.clear();
     tsr_cache_clear();
     vb_realign_cache_clear();
     tex_poll_cpu_writes();
@@ -9023,7 +9441,7 @@ void replay_begin_submit(Frame& f) {
         }
         g_tracked = on && tracked;
         set_narrow_barriers(g_tracked);
-        g_pending.clear();
+        forget_owed_barriers();
         g_pass_unsafe = false;
         mirror_begin_submit(f, on);
     }
@@ -9084,15 +9502,15 @@ void replay_begin_submit(Frame& f) {
     g_vb_dirty_mask = 0xFFFF;
     g_pl = nullptr;
     g_pipe = VK_NULL_HANDLE;
-    g_topo = g_pipe_topo = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
-    g_restart_valid = false;
+    g_pipe_topo = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
     g_vb_bound_in_cb = false;
     g_want_depth_ro = false;
     g_depth_general = false;
     g_color_general = 0;
     g_color_feedback = 0;
     g_fb_use.clear();
-    g_fb_valid.clear();
+    forget_target_copies();
+    g_draw_reads_targets = false;
     g_fb_seen = false;
     g_pending_write_mem = false;
     g_wm_last_addr = g_wm_last_size = 0;
@@ -9237,12 +9655,37 @@ void trace_dump_targets() {
 constexpr uint64_t kFbIdleSubmits = 600;
 void fb_sweep(uint64_t serial) {
     g_fb_use.clear();       // raw pointers into the copies: none is in use between two submissions
-    g_fb_valid.clear();
+    forget_target_copies();
     for (auto it = g_fb_clone.begin(); it != g_fb_clone.end();) {
         if (serial > it->second.last + kFbIdleSubmits) it = g_fb_clone.erase(it);
         else ++it;
     }
     g_fb_clone_n.store(static_cast<int64_t>(g_fb_clone.size()), std::memory_order_relaxed);
+}
+
+void replay_pause() { F = nullptr; }
+
+void replay_apply_capture(Frame& f, const std::shared_ptr<void>& capture) {
+    Frame before = f;
+    before.cb = f.prologue();
+    if (!before.cb) throw std::runtime_error("no command buffer for the captured memory");
+    mirror_capture_set(capture);
+    mirror_capture_begin(before);
+    for (const std::function<void()>& copy : g_late_copies) copy();
+    tex_poll_cpu_writes();
+    f.is_capture_late = false;
+}
+
+void replay_send_part(Frame& f) {
+    F = &f;
+    const bool has_open_query = g_cw[0].active >= 0 || g_cw[1].active >= 0;   // it cannot span two command buffers
+    const bool can_split = !g_xfb_active && !has_open_query;
+    if (can_split) {
+        end_pass();
+        const bool is_sent = hand_over_recorded();
+        if (is_sent) g_late_copies.clear();
+    }
+    F = nullptr;
 }
 
 void replay_end_submit(Frame& f) {
@@ -9264,10 +9707,6 @@ void replay_end_submit(Frame& f) {
             else ++it;
         }
     }
-    if (g_occ_active >= 0) {   // a query cannot outlive its command buffer: the count of an unreported counter is dropped
-        vkCmdEndQuery(f.cb, g_occ_pool, static_cast<uint32_t>(g_occ_active));
-        g_occ_active = -1;
-    }
     for (int k = 0; k < 2; ++k) {
         cw_end_query(g_cw[k]);
         g_cw[k].active = -1;
@@ -9286,14 +9725,14 @@ void replay_abort_submit() {
     invalidate_bound_state();
     tsr_cache_clear();
     g_xfb_began = false;
-    g_pending.clear();
+    forget_owed_barriers();
     g_occ_next = (g_occ_next + kOccBlock - 1u) & ~(kOccBlock - 1u);
     g_occ_reset_block = UINT32_MAX;
-    g_occ_active = -1;
+    g_samples = SampleCounter();
     for (int k = 0; k < 2; ++k) g_cw[k].active = -1;
     g_dbg_depth = 0;
     g_fb_use.clear();
-    g_fb_valid.clear();
+    forget_target_copies();
     g_pending_write_mem = false;
     g_wm_last_addr = g_wm_last_size = 0;
     g_pending_reports.clear();
@@ -9330,7 +9769,7 @@ void replay_shutdown() {
     g_occ_tried = false;
     g_occ_next = 0;
     g_occ_reset_block = UINT32_MAX;
-    g_occ_active = g_occ_last = -1;
+    g_samples = SampleCounter();
     if (g_rep_scratch) device().destroy_buffer(g_rep_scratch);
     g_rep_scratch = gfx::Buffer();
     g_prims_generated = g_prims_xfb = 0;
@@ -9365,7 +9804,8 @@ void replay_shutdown() {
         g_vb_realign_off_hits = g_vb_realign_stride_hits = g_vb_realign_cache_hits = g_vb_realign_bytes = 0;
     }
     g_fb_use.clear();
-    g_fb_valid.clear();
+    forget_target_copies();
+    g_ordered_shaders.clear();
     g_fb_clone.clear();
     g_vol3d_use.clear();
     g_vol3d.clear();

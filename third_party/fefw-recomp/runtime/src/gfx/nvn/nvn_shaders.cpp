@@ -1009,6 +1009,7 @@ const char* source_name(NvnSource s) {
     case NvnSource::PushConstants: return "push constants";
     case NvnSource::TexturePoolArray: return "texture pool array";
     case NvnSource::SamplerPoolArray: return "sampler pool array";
+    case NvnSource::OrderedTarget: return "ordered target";
     default: return "unknown";
     }
 }

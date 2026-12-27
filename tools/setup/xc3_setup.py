@@ -2171,7 +2171,6 @@ GAME_ENV = {
     # its own (PREFILL_LANGUAGE) so the run stays the same on every machine.
     "NXRT_IPC_STUB_RESULT": "0",
     "NXRT_MEMORY_LIMIT_GB": "24",
-    "NXRT_XC3_FPS": "60",
     "NXRT_NVN_QUAD_SPLIT": "16",
     # The light list's registration mask is derived after every list draw ([nvn] earlyz_mask, on by default) but only
     # for the shaders in [nvn] earlyz_fs, whose default is the eleven of the old list. The game's list now has more,

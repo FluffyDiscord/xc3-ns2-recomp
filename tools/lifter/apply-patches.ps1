@@ -8,7 +8,7 @@
 # commit the build needs (e7a5a54, see docs/BUILD.md section 2). This project carries changes to it - the retail
 # 3.0.1 instruction families, the xc3ns2 game profile, the local build setup - and before these files existed they
 # lived only in that checkout and were shipped by repacking the release tarball. As patches they are reviewable,
-# diffable and reproducible, and adding the next one (register localization) is a normal pull request.
+# diffable and reproducible, and adding the next one is a normal pull request.
 param(
     [string]$Nx = "",
     [switch]$Check
@@ -21,10 +21,16 @@ if (-not (Test-Path -LiteralPath (Join-Path $Nx "recomp"))) {
 }
 $dir = Join-Path $PSScriptRoot "patches"
 $missing = 0
-foreach ($p in Get-ChildItem -LiteralPath $dir -Filter "*.patch" | Sort-Object Name) {
-    # A patch that can be reversed is already in the tree.
-    & git -C $Nx apply --reverse --check --whitespace=nowarn $p.FullName 2>$null
-    if ($LASTEXITCODE -eq 0) {
+$patches = @(Get-ChildItem -LiteralPath $dir -Filter "*.patch" | Sort-Object Name)
+# A patch that can be reversed is already in the tree, and so are the ones before it: a later patch may change the same lines.
+$presentCount = $patches.Count
+while ($presentCount -gt 0) {
+    & git -C $Nx apply --reverse --check --whitespace=nowarn $patches[$presentCount - 1].FullName 2>$null
+    if ($LASTEXITCODE -eq 0) { break }
+    $presentCount--
+}
+foreach ($p in $patches) {
+    if ($patches.IndexOf($p) -lt $presentCount) {
         Write-Host ("  ok       " + $p.Name)
         continue
     }

@@ -36,6 +36,7 @@ VkDevice vkdev();
 
 struct Counters {
     std::atomic<uint64_t> submits{0}, lists_replayed{0}, draws{0}, draws_skipped{0}, dispatches{0}, clears{0}, copies{0}, presents{0};
+    std::atomic<uint64_t> prepared_ended_early{0};   // [nvn] replay_ahead: something waited for the frame before the game submitted all of it
     std::atomic<uint64_t> passes{0}, pass_breaks{0}, pipelines_created{0}, pipeline_cache_hits{0}, descriptor_sets{0};
     std::atomic<uint64_t> textures_created{0}, texture_uploads{0}, texture_upload_bytes{0}, bc7_transcodes{0}, textures_failed{0};
     std::atomic<uint64_t> pools_imported{0}, unresolved_addresses{0}, unsupported_ops{0}, submit_replay_ns{0}, gpu_busy_ns{0};
@@ -83,6 +84,7 @@ struct Frame {
     UploadAlloc staging(VkDeviceSize size);
     // A staging buffer somebody else made and filled (background texture preparation): freed like the ones above when the submission has completed.
     UploadAlloc adopt_staging(gfx::Buffer b);
+    bool is_capture_late = false;   // [nvn] replay_ahead: the game may still write memory these commands read (replay_apply_capture)
     // Runs fn on the render thread after the submission has completed on the GPU (and, for objects the replay used, no
     // later submission can still be using them if they were last used in this one).
     void defer(std::function<void()> fn);
@@ -182,6 +184,8 @@ void mirror_capture_begin(Frame& f);
 std::shared_ptr<void> mirror_capture_take();          // game thread, in the submit call (null: no submit-time capture)
 void mirror_capture_set(std::shared_ptr<void> cap);   // render thread: the capture of the submission about to start
 void mirror_capture_end(VkCommandBuffer cb);
+void mirror_part_sent();                              // the submission goes on in new command buffers, which run after what is recorded so far
+void mirror_forget_prologue();                        // the open prologue is another command buffer now
 uint64_t mirror_capture_no_chunk_escapes();           // render thread: cumulative kEscNoChunk escape counter
 void vram_log_periodic();                             // thread-safe: periodic VRAM + pool copy usage log line
 uint64_t staging_overflow_count();                    // render thread: upload overflow allocations since start
@@ -369,6 +373,9 @@ TexStats tex_stats();
 void replay_begin_submit(Frame& f);
 void replay_lists(Frame& f, const std::vector<Ref<CmdList>>& lists);
 void replay_end_submit(Frame& f);
+void replay_send_part(Frame& f);                                          // hands what is recorded to the GPU; f goes on in a new command buffer
+void replay_pause();                                                      // other render jobs may run before the next lists
+void replay_apply_capture(Frame& f, const std::shared_ptr<void>& capture);   // copies the captured memory in front of all commands of f
 void replay_abort_submit();     // after a recording threw (its command buffer is discarded)
 void replay_request_trace();      // trace the next whole presented frame (any thread)
 void replay_request_trace_span(int count);   // trace the next `count` presented frames (any thread)

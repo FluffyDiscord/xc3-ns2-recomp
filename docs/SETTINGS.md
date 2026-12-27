@@ -34,7 +34,8 @@ Default controls (`controls.ini`, `[bindings.all]`):
 
 | setting | where | meaning |
 |---|---|---|
-| `[xc3] fps` | `nxrt.ini` | frame rate: `30` or `60` (default); higher values have no effect, because the game holds itself at 60 |
+| `[xc3] fps` | `nxrt.ini` | frame rate: `display` (default) matches your display, a number from `30` up (e.g. `72`, `144`, `165`) sets the rate, `unlimited` has no limit, `0` is 30 fps; `[display] fps_limit` in `controls.ini` still applies, the lower one wins |
+| `[xc3] cutscene_fps` | `nxrt.ini` | frame rate of cutscenes and films when the game runs above 60 fps: `60` (default), `0` for the same rate as the game |
 | `[gfx] present_mode` | `nxrt.ini` | `fifo` (default), `fifo_relaxed` for VRR |
 | `[dlss] upscaler` | `nxrt.ini` | `taau` (default), `fsr3` or `dlss` |
 | `[upscale] render_quality` | `nxrt.ini` | internal resolution: `native`, `quality`, ... (the F1 page writes it) |

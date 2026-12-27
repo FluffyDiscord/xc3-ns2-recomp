@@ -65,6 +65,9 @@ add_library(xc3_rt SHARED
     "${XC3_ROOT}/xc3/src/audio301.cpp"
     "${XC3_ROOT}/xc3/src/xc3_noop_features.cpp"
     "${XC3_ROOT}/xc3/src/xc3_prompts.cpp"
+    "${XC3_ROOT}/xc3/src/xc3_native_scene.cpp"
+    "${XC3_ROOT}/xc3/src/xc3_parallel_scene.cpp"
+    "${XC3_ROOT}/xc3/src/xc3_blended_objects.cpp"
     src/xc3_rt.def)
 target_include_directories(xc3_rt PRIVATE
     "${NXRT_RECOMP_INCLUDE}"

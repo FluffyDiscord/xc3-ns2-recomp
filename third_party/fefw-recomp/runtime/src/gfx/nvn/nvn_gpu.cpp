@@ -17,13 +17,16 @@
 #include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <future>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 
 #include "../command_recorder.h"
 #include "nxrt/config.h"
@@ -64,6 +67,8 @@ nxrt::GaugeCounter g_gauge_barriers_img("nvn.cnt.barriers_img");   // image layo
 struct Slot {
     VkCommandPool pool = VK_NULL_HANDLE;
     VkCommandBuffer cb = VK_NULL_HANDLE;
+    std::vector<VkCommandBuffer> sent_cbs;    // split_flush: the submission's earlier parts, spare again after the pool's reset
+    std::vector<VkCommandBuffer> spare_cbs;
     std::vector<VkDescriptorPool> dpools;   // the last one is being filled
     std::vector<gfx::Buffer> extra;      // one-off staging buffers (> 16 MiB) / adopted texprep buffers of the submission
     uint64_t serial = 0;                  // last submission that used the slot
@@ -395,6 +400,7 @@ struct Submission {
     const VkCommandBufferSubmitInfo* commands;
     uint32_t command_count;
     uint32_t wait_count;
+    uint32_t signal_count;
     VkSemaphoreSubmitInfo wait;
     VkSemaphoreSubmitInfo signal;
 };
@@ -405,7 +411,7 @@ void hand_to_queue(const Submission& submission) {
     si.pCommandBufferInfos = submission.commands;
     si.waitSemaphoreInfoCount = submission.wait_count;
     si.pWaitSemaphoreInfos = &submission.wait;
-    si.signalSemaphoreInfoCount = 1;
+    si.signalSemaphoreInfoCount = submission.signal_count;
     si.pSignalSemaphoreInfos = &submission.signal;
     VkResult r = g->dev->device_lost() ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
     if (r == VK_SUCCESS) {
@@ -416,7 +422,7 @@ void hand_to_queue(const Submission& submission) {
         r = vkQueueSubmit2(g->dev->queue(), 1, &si, VK_NULL_HANDLE);
     }
     if (r != VK_SUCCESS) {
-        g->dev->note_device_lost(r, "nvn flush_batch(vkQueueSubmit2)");
+        g->dev->note_device_lost(r, "nvn hand_to_queue(vkQueueSubmit2)");
         // ONCE, not once per frame. A lost device makes every submit fail identically, and the retail log of one
         // session with a lost device held 21,872 copies of this line over 556 seconds - which buries the frames that
         // came BEFORE the loss, the ones that would say why it happened.
@@ -432,28 +438,39 @@ void hand_to_queue(const Submission& submission) {
     }
 }
 
-void flush_batch() {
-    if (g->batch.empty()) return;
-    std::vector<VkCommandBufferSubmitInfo> cbi;
-    cbi.reserve(g->batch.size() * 2);
-    for (size_t i = 0; i < g->batch.size(); i++) {
-        if (g->batch[i]->pro_final) { cbi.push_back({VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO}); cbi.back().commandBuffer = g->batch[i]->pro_final; }
-        cbi.push_back({VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO});
-        cbi.back().commandBuffer = g->batch[i]->cb;
-    }
-    const uint64_t serial = g->batch.back()->serial;
+void add_commands(std::vector<VkCommandBufferSubmitInfo>& commands, VkCommandBuffer cb) {
+    if (!cb) return;
+    commands.push_back({VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO});
+    commands.back().commandBuffer = cb;
+}
+
+// Goes to the queue once the recorder thread has recorded everything before it. `serial` 0: signals nothing
+void queue_commands(const std::vector<VkCommandBufferSubmitInfo>& commands, uint64_t serial) {
     const bool waits_for_present = g->present_timeline && g->batch_wait_present > g->present_completed && g->batch_wait_present > read_present_completed();
-    Submission submission = {gfx::recorder::keep(cbi.data(), cbi.size()), static_cast<uint32_t>(cbi.size()), waits_for_present ? 1u : 0u};
+    Submission submission = {gfx::recorder::keep(commands.data(), commands.size()), static_cast<uint32_t>(commands.size()), waits_for_present ? 1u : 0u,
+                             serial ? 1u : 0u};
     submission.wait = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, g->present_timeline, g->batch_wait_present, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0};
     submission.signal = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, g->timeline, serial, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0};
     gfx::recorder::post([submission] { hand_to_queue(submission); });
     gfx::recorder::flush();
+    g->batch_wait_present = 0;
+    g->ctr.submits.fetch_add(1);
+}
+
+void flush_batch() {
+    if (g->batch.empty()) return;
+    std::vector<VkCommandBufferSubmitInfo> commands;
+    commands.reserve(g->batch.size() * 2);
+    for (const Slot* slot : g->batch) {
+        add_commands(commands, slot->pro_final);
+        add_commands(commands, slot->cb);
+    }
+    const uint64_t serial = g->batch.back()->serial;
+    queue_commands(commands, serial);
     g->flushed = serial;
     g->flushed_pub.store(serial);
     after_flush(serial);
     g->batch.clear();
-    g->batch_wait_present = 0;
-    g->ctr.submits.fetch_add(1);
 }
 
 // submit_batch = frame: a thread outside the render thread waits for a serial that may still sit in the batch; the render thread flushes
@@ -487,6 +504,26 @@ void wait_serial_blocking(uint64_t serial) {
     read_completed();
 }
 
+// When the GPU wrote `timestamp`, on ft::now_ns's clock. 0: the device cannot tell.
+uint64_t read_gpu_time_ns(uint64_t timestamp) {
+    if (!g->dev->features().calibrated_timestamps || !vkGetCalibratedTimestampsKHR) return 0;
+    VkCalibratedTimestampInfoKHR clocks[2] = {{VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR}, {VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR}};
+    clocks[0].timeDomain = VK_TIME_DOMAIN_DEVICE_KHR;
+    clocks[1].timeDomain = VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR;
+    uint64_t now[2] = {0, 0}, deviation = 0;
+    if (vkGetCalibratedTimestampsKHR(g->dev->device(), 2, clocks, now, &deviation) != VK_SUCCESS || now[0] < timestamp) return 0;
+    const double age_ns = static_cast<double>(now[0] - timestamp) * g->dev->properties().limits.timestampPeriod;
+    return ft::counter_to_ns(now[1]) - static_cast<uint64_t>(age_ns);
+}
+
+void reset_commands(Slot& s) {
+    vkResetCommandPool(g->dev->device(), s.pool, 0);
+    s.spare_cbs.insert(s.spare_cbs.end(), s.sent_cbs.begin(), s.sent_cbs.end());
+    s.sent_cbs.clear();
+    s.pro_next = 0;
+    s.pro_cur = s.pro_final = VK_NULL_HANDLE;
+}
+
 Slot& acquire_slot() {
     NXFT_MIN("slot.acquire", 20000);
     Slot& s = g->slots[g->next_slot];
@@ -504,6 +541,7 @@ Slot& acquire_slot() {
             g->ctr.gpu_busy_ns.fetch_add(static_cast<uint64_t>(ns), std::memory_order_relaxed);
             if (ft::on()) {
                 static const uint16_t z = ft::zone_id("gpu.exec");
+                if (const uint64_t started = read_gpu_time_ns(ts[0])) s.cpu_t0 = started;
                 ft::event(z, s.cpu_t0, s.cpu_t0 + static_cast<uint64_t>(ns), static_cast<uint32_t>(s.serial));
             }
         }
@@ -549,9 +587,7 @@ Slot& acquire_slot() {
     s.gp_n = 0;
     s.gp_labels.clear();
     retire(1500000);   // 1.5 ms per-frame teardown budget: spreads scene-switch resource frees smoothly across frames
-    vkResetCommandPool(g->dev->device(), s.pool, 0);
-    s.pro_next = 0;
-    s.pro_cur = s.pro_final = VK_NULL_HANDLE;
+    reset_commands(s);
     release_dpools(s);
     for (auto& b : s.extra) g->dev->destroy_buffer(b);
     s.extra.clear();
@@ -911,36 +947,24 @@ VkCommandBuffer end_prologue(Slot& s) {
     return c;
 }
 
-uint64_t submit_on_render_thread(const std::function<void(Frame&)>& record, uint64_t serial = 0) {
-    if (g->dev->device_lost()) {
-        if (!serial) {
-            std::lock_guard<std::mutex> lk(g->qmu);
-            serial = g->reserved.fetch_add(1) + 1;
-        }
-        if (serial > g->submitted) {
-            g->submitted = serial;
-            g->last_submitted.store(serial);
-        }
-        if (serial > g->flushed) {
-            g->flushed = serial;
-            g->flushed_pub.store(serial);
-            after_flush(serial);
-        }
-        retire();
-        return serial;
-    }
-    NXFT("replay");
-    nxrt::HitchTimer ht_replay(nxrt::kHpRenderReplay);
-    const auto t0 = std::chrono::steady_clock::now();
+// A submission between its first command and its hand-over to the queue
+struct OpenSubmission {
+    Frame frame;
+    bool unsignalled = false;   // it takes no serial of its own (submit_on_render_thread)
+    bool aborted = false;       // its recording threw: it stays empty and only signals its serial
+};
+
+OpenSubmission begin_submission(uint64_t serial) {
     Slot& s = acquire_slot();
-    bool unsignalled = false;
+    OpenSubmission submission;
+    bool& unsignalled = submission.unsignalled;
     if (!serial) {
         std::lock_guard<std::mutex> lk(g->qmu);
         if (g->reserved.load() == g->submitted) serial = g->reserved.fetch_add(1) + 1;
         else { serial = g->submitted; unsignalled = true; }
     }
     g->recording = serial;
-    Frame f;
+    Frame& f = submission.frame;
     f.cb = s.cb;
     f.serial = serial;
     f.slot = &s;
@@ -958,26 +982,41 @@ uint64_t submit_on_render_thread(const std::function<void(Frame&)>& record, uint
         s.timed = true;
         s.cpu_t0 = ft::now_ns();
     }
-    bool aborted = false;
+    return submission;
+}
+
+void record_submission(OpenSubmission& submission, const std::function<void(Frame&)>& record) {
+    if (submission.aborted) return;
+    Slot& s = *static_cast<Slot*>(submission.frame.slot);
     try {
         test_throw(g_test_records);
-        record(f);
+        record(submission.frame);
     } catch (const std::exception& e) {
         // An empty command buffer still signals the serial, so every wait for it (fences, the game's syncs, slot reuse) returns.
         NXLOG_E(kTag, "submission %llu: recording threw (%s): its commands are dropped, an empty submission signals it",
-                static_cast<unsigned long long>(serial), e.what());
+                static_cast<unsigned long long>(submission.frame.serial), e.what());
         replay_abort_submit();
         gfx::recorder::drain();
         gfx::recorder::forget_open();
-        vkResetCommandPool(g->dev->device(), s.pool, 0);
-        s.pro_next = 0;
-        s.pro_cur = s.pro_final = VK_NULL_HANDLE;
+        if (!s.sent_cbs.empty()) {   // the GPU may still run the parts that went ahead
+            std::lock_guard<std::mutex> lk(g->dev->queue_mutex());
+            vkQueueWaitIdle(g->dev->queue());
+        }
+        reset_commands(s);
         gfx::recorder::begin(s.cb);
         s.timed = false;
         s.gp_n = 0;
         s.gp_labels.clear();
-        aborted = true;
+        submission.aborted = true;
     }
+}
+
+void end_submission(OpenSubmission& submission) {
+    Slot& s = *static_cast<Slot*>(submission.frame.slot);
+    Frame& f = submission.frame;
+    const uint64_t serial = f.serial;
+    const bool aborted = submission.aborted, unsignalled = submission.unsignalled;
+    const uint32_t qi = static_cast<uint32_t>(&s - g->slots) * 2;
     if (g->gpool && !aborted) gpass_stamp(f, "tail", 0);
     if (g->qpool && !aborted) vkCmdWriteTimestamp(s.cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g->qpool, qi + 1);
     gfx::recorder::end(s.cb);
@@ -989,8 +1028,7 @@ uint64_t submit_on_render_thread(const std::function<void(Frame&)>& record, uint
         g->recording = 0;
         g->batch.push_back(&s);
         if (g->batch.size() >= g->batch_max) flush_batch();
-        g->ctr.submit_replay_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()));
-        return serial;
+        return;
     }
     submit_recorded();  // debug path: submitted on its own, after everything recorded before it, signalling nothing
     VkCommandBufferSubmitInfo cbi[2] = {{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO}, {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO}};
@@ -1015,7 +1053,118 @@ uint64_t submit_on_render_thread(const std::function<void(Frame&)>& record, uint
     }
     g->recording = 0;
     s.serial = 0;
-    return serial;
+}
+
+uint64_t submit_on_render_thread(const std::function<void(Frame&)>& record, uint64_t serial = 0) {
+    if (g->dev->device_lost()) {
+        if (!serial) {
+            std::lock_guard<std::mutex> lk(g->qmu);
+            serial = g->reserved.fetch_add(1) + 1;
+        }
+        if (serial > g->submitted) {
+            g->submitted = serial;
+            g->last_submitted.store(serial);
+        }
+        if (serial > g->flushed) {
+            g->flushed = serial;
+            g->flushed_pub.store(serial);
+            after_flush(serial);
+        }
+        retire();
+        return serial;
+    }
+    NXFT("replay");
+    nxrt::HitchTimer ht_replay(nxrt::kHpRenderReplay);
+    const auto t0 = std::chrono::steady_clock::now();
+    OpenSubmission submission = begin_submission(serial);
+    record_submission(submission, record);
+    end_submission(submission);
+    g->ctr.submit_replay_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()));
+    return submission.frame.serial;
+}
+
+// [nvn] replay_ahead: the submission the render thread records while the game still records its lists (prepare). Render thread.
+std::optional<OpenSubmission> g_prepared;
+// g->qmu, by serial: the game's memory as it was when it submitted the last list of a prepared submission
+std::unordered_map<uint64_t, std::shared_ptr<void>> g_final_captures;
+// g->qmu, by serial: [nvn] send_ahead: the memory when the game handed over the parts the GPU starts on early. A worker takes it.
+std::unordered_map<uint64_t, std::future<std::shared_ptr<void>>> g_early_captures;
+// The captures of the game's memory are taken in queue order: capture and queueing are one step under this lock
+std::mutex g_capture_order;
+std::atomic<uint64_t> g_prepared_serial{0};      // written under g_capture_order: the submission that is open on the render thread (0: none)
+std::vector<Ref<CmdList>> g_prepared_lists;      // g_capture_order: its lists so far
+int64_t g_prepared_parts = 0;                    // g_capture_order: how often the game handed over some of them
+std::mutex g_open_capture;                       // held while a capture of an open submission is taken, and while the submission closes
+
+template <class Capture>
+std::optional<Capture> take_by_serial(std::unordered_map<uint64_t, Capture>& captures, uint64_t serial) {
+    std::lock_guard<std::mutex> lk(g->qmu);
+    auto found = captures.extract(serial);
+    if (found.empty()) return std::nullopt;
+    return std::move(found.mapped());
+}
+
+// The memory of an open submission. Null once the game submitted it: its next frame may be in the memory already.
+std::shared_ptr<void> take_open_capture(uint64_t serial) {
+    std::lock_guard<std::mutex> lk(g_open_capture);
+    if (g_prepared_serial.load() != serial) return nullptr;
+    return mirror_capture_take();
+}
+
+// False: there is none, or it was applied before
+bool apply_early_capture(uint64_t serial) {
+    NXFT("send.ahead");
+    std::optional<std::future<std::shared_ptr<void>>> early = take_by_serial(g_early_captures, serial);
+    if (!early) return false;
+    const std::shared_ptr<void> capture = early->get();
+    if (!capture) return false;
+    record_submission(*g_prepared, [&](Frame& f) {
+        replay_apply_capture(f, capture);
+        f.is_capture_late = true;     // what the game wrote after it comes with the final capture
+    });
+    return true;
+}
+
+// Once the game has submitted, nothing it writes belongs to the submission any more: what is recorded so far goes to the GPU, and so does
+// every later part as soon as it is recorded.
+void send_prepared_if_final(uint64_t serial) {
+    const std::optional<std::shared_ptr<void>> capture = take_by_serial(g_final_captures, serial);
+    if (!g_prepared) return;
+    if (capture) {
+        apply_early_capture(serial);  // never after the final one: it holds older bytes
+        record_submission(*g_prepared, [&](Frame& f) { replay_apply_capture(f, *capture); });
+    }
+    if (!g_prepared->frame.is_capture_late) record_submission(*g_prepared, replay_send_part);
+}
+
+void prepare_on_render_thread(const std::vector<Ref<CmdList>>& lists, uint64_t serial, bool starts_gpu) {
+    if (g->dev->device_lost()) return;
+    NXFT("replay.ahead");
+    if (!g_prepared) {
+        g_prepared = begin_submission(serial);
+        g_prepared->frame.is_capture_late = true;
+        record_submission(*g_prepared, replay_begin_submit);
+    }
+    record_submission(*g_prepared, [&](Frame& f) {
+        replay_lists(f, lists);
+        replay_pause();
+    });
+    const bool is_applied = starts_gpu && apply_early_capture(serial);
+    if (is_applied) record_submission(*g_prepared, replay_send_part);
+    send_prepared_if_final(serial);
+}
+
+// Records the rest and hands the submission over
+void finish_prepared_on_render_thread(const std::vector<Ref<CmdList>>& lists, uint64_t serial) {
+    NXFT("replay");
+    send_prepared_if_final(serial);
+    if (!g_prepared) return;
+    record_submission(*g_prepared, [&](Frame& f) {
+        replay_lists(f, lists);
+        replay_end_submit(f);
+    });
+    end_submission(*g_prepared);
+    g_prepared.reset();
 }
 
 }  // namespace
@@ -1026,47 +1175,25 @@ uint64_t submit_on_render_thread(const std::function<void(Frame&)>& record, uint
 bool split_flush(Frame& f) {
     if (!g || !f.slot || f.cb == VK_NULL_HANDLE || g->dev->device_lost()) return false;
     Slot* s = static_cast<Slot*>(f.slot);
+    if (s->spare_cbs.empty()) {
+        VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        ai.commandPool = s->pool;
+        ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ai.commandBufferCount = 1;
+        VkCommandBuffer made = VK_NULL_HANDLE;
+        gfx::recorder::drain();     // it records from the same pool
+        if (vkAllocateCommandBuffers(g->dev->device(), &ai, &made) != VK_SUCCESS) return false;
+        s->spare_cbs.push_back(made);
+    }
+    const VkCommandBuffer cb = s->spare_cbs.back();
+    s->spare_cbs.pop_back();
     flush_batch();                          // anything queued before this goes first (one queue: submission order is the order here)
-    if (g->dev->device_lost()) return false;
-    VkCommandBuffer old = f.cb;
-    gfx::recorder::end(old);
-    const VkCommandBuffer pro = end_prologue(*s);   // [nvn] tex_prologue: the uploads recorded for this part go right before it
-    gfx::recorder::drain();
-    VkCommandBufferSubmitInfo cbis[2] = {{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO}, {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO}};
-    uint32_t ncb = 0;
-    if (pro) cbis[ncb++].commandBuffer = pro;
-    cbis[ncb++].commandBuffer = old;
-    VkSemaphoreSubmitInfo wait_p = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
-    bool need_wait_p = false;
-    if (g->present_timeline && g->batch_wait_present > g->present_completed && g->batch_wait_present > read_present_completed()) {
-        wait_p.semaphore = g->present_timeline;
-        wait_p.value = g->batch_wait_present;
-        wait_p.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-        need_wait_p = true;
-    }
-    VkSubmitInfo2 si = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
-    si.commandBufferInfoCount = ncb;
-    si.pCommandBufferInfos = cbis;
-    si.waitSemaphoreInfoCount = need_wait_p ? 1u : 0u;
-    si.pWaitSemaphoreInfos = need_wait_p ? &wait_p : nullptr;
-    VkResult r;
-    {
-        nxrt::HitchTimer ht(nxrt::kHpRenderSubmit);
-        std::lock_guard<std::mutex> lk(g->dev->queue_mutex());
-        r = vkQueueSubmit2(g->dev->queue(), 1, &si, VK_NULL_HANDLE);
-    }
-    g->batch_wait_present = 0;
-    if (r != VK_SUCCESS) {
-        g->dev->note_device_lost(r, "nvn split_flush(vkQueueSubmit2)");
-        NXLOG_E(kTag, "split submit failed (%d): the frame stays in one command buffer", static_cast<int>(r));
-        return false;
-    }
-    VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-    ai.commandPool = s->pool;
-    ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    ai.commandBufferCount = 1;
-    VkCommandBuffer cb = VK_NULL_HANDLE;
-    if (vkAllocateCommandBuffers(g->dev->device(), &ai, &cb) != VK_SUCCESS) return false;
+    gfx::recorder::end(f.cb);
+    std::vector<VkCommandBufferSubmitInfo> commands;
+    add_commands(commands, end_prologue(*s));   // [nvn] tex_prologue: the uploads recorded for this part go right before it
+    add_commands(commands, f.cb);
+    queue_commands(commands, 0);
+    s->sent_cbs.push_back(f.cb);
     gfx::recorder::begin(cb);
     VkMemoryBarrier2 mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
     mb.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
@@ -1079,7 +1206,6 @@ bool split_flush(Frame& f) {
     vkCmdPipelineBarrier2(cb, &di);
     s->cb = cb;
     f.cb = cb;
-    counters().submits.fetch_add(1);
     return true;
 }
 
@@ -1147,6 +1273,66 @@ void present_batch_done(const gfx::Renderer::SubmitPrefix& p, bool merged) {
     g->ctr.submits.fetch_add(1);
 }
 
+// FenceSync objects are armed when their list is submitted, on the game's thread, so an nvnSyncWait right after the submit sees them
+// armed whatever the async replay has reached (ported from oakosb/xc3-ns2-recomp a369095). Called lists are followed 16 deep.
+static void arm_fence_syncs(const CmdList& list, uint64_t serial, int depth) {
+    for (Sync* sync : list.fence_syncs) {
+        sync->serial.store(serial, std::memory_order_release);
+        sync->armed.store(true, std::memory_order_release);
+    }
+    if (depth >= 16) return;
+    for (const Ref<CmdList>& part : list.taken) arm_fence_syncs(*part, serial, depth + 1);
+    for (const CalledList& target : list.called)
+        if (Ref<CmdList> called = handle_lookup(target.handle, false)) arm_fence_syncs(*called, serial, depth + 1);
+}
+
+static uint64_t armed_at(const std::vector<Ref<CmdList>>& lists, uint64_t serial) {
+    for (const Ref<CmdList>& list : lists)
+        if (list) arm_fence_syncs(*list, serial, 0);
+    return serial;
+}
+
+namespace {
+void queue_render_job(std::function<void()> job) {
+    {
+        std::lock_guard<std::mutex> lk(g->qmu);
+        g->queue.push_back(std::move(job));
+        g_gauge_render_queue.add(1);
+    }
+    g->qcv.notify_one();
+}
+
+// Queues the end of the open submission with the lists that are left. Caller holds g_capture_order.
+uint64_t queue_end_of_prepared(const std::vector<Ref<CmdList>>& lists) {
+    std::unique_lock<std::mutex> open_capture(g_open_capture);
+    const uint64_t serial = g_prepared_serial.exchange(0);
+    std::shared_ptr<void> capture = mirror_capture_take();
+    open_capture.unlock();
+    {
+        std::lock_guard<std::mutex> lk(g->qmu);
+        g_final_captures[serial] = std::move(capture);
+    }
+    queue_render_job([lists, serial] { finish_prepared_on_render_thread(lists, serial); });
+    armed_at(g_prepared_lists, serial);
+    g_prepared_lists.clear();
+    return armed_at(lists, serial);
+}
+
+// Something else needs the GPU, or waits for the open submission, before the game submitted the rest of it. Caller holds g_capture_order.
+void end_prepared_early() {
+    if (!g_prepared_serial) return;
+    g->ctr.prepared_ended_early.fetch_add(1, std::memory_order_relaxed);
+    queue_end_of_prepared({});
+}
+
+// The device is lost: nothing of the open submission runs any more. Caller holds g_capture_order.
+void drop_prepared(uint64_t serial) {
+    g_prepared_serial = 0;
+    armed_at(g_prepared_lists, serial);
+    g_prepared_lists.clear();
+}
+}  // namespace
+
 // Queues a submission with the next serial (in queue order). wait: until the render thread has run it (and, with gpu_done, the GPU too).
 uint64_t queue_submit(std::function<void(Frame&)> record, bool wait, bool gpu_done) {
     if (on_render_thread()) {
@@ -1181,6 +1367,11 @@ uint64_t queue_submit(std::function<void(Frame&)> record, bool wait, bool gpu_do
 }
 
 uint64_t run_frame_sync(const std::function<void(Frame&)>& fn) {
+    std::unique_lock<std::mutex> lk(g_capture_order, std::defer_lock);
+    if (!on_render_thread()) {
+        lk.lock();
+        end_prepared_early();
+    }
     return queue_submit(fn, true, true);
 }
 
@@ -1203,34 +1394,23 @@ bool async_submit() {
     return on;
 }
 
-// FenceSync objects are armed when their list is submitted, on the game's thread, so an nvnSyncWait right after the submit sees them
-// armed whatever the async replay has reached (ported from oakosb/xc3-ns2-recomp a369095). Called lists are followed 16 deep.
-static void arm_fence_syncs(const CmdList& list, uint64_t serial, int depth) {
-    for (Sync* sync : list.fence_syncs) {
-        sync->serial.store(serial, std::memory_order_release);
-        sync->armed.store(true, std::memory_order_release);
-    }
-    if (depth >= 16) return;
-    for (const uint64_t handle : list.called_handles)
-        if (Ref<CmdList> called = handle_lookup(handle, false)) arm_fence_syncs(*called, serial, depth + 1);
-}
-
-static uint64_t armed_at(const std::vector<Ref<CmdList>>& lists, uint64_t serial) {
-    for (const Ref<CmdList>& list : lists)
-        if (list) arm_fence_syncs(*list, serial, 0);
-    return serial;
-}
-
 uint64_t submit(const std::vector<Ref<CmdList>>& lists) {
     if (!g) return armed_at(lists, ++g_idle_serial);
-    if (g->dev->device_lost()) return armed_at(lists, g->reserved.fetch_add(1) + 1);
+    if (g->dev->device_lost()) {
+        std::lock_guard<std::mutex> lk(g_capture_order);
+        const uint64_t serial = g->reserved.fetch_add(1) + 1;
+        drop_prepared(serial);
+        return armed_at(lists, serial);
+    }
     NXFT("submit");
-    // [nvn] mirror_capture: the CPU's writes since the last submit are copied now, before the game can write its next frame; capture and
-    // queueing under one lock, so captures stay in queue order
-    static std::mutex cap_order;
-    std::unique_lock<std::mutex> cap_lk(cap_order, std::defer_lock);
+    // [nvn] mirror_capture: the CPU's writes since the last submit are copied now, before the game can write its next frame
+    std::unique_lock<std::mutex> cap_lk(g_capture_order, std::defer_lock);
     std::shared_ptr<void> cap;
-    if (mirror_capture_on()) { cap_lk.lock(); cap = mirror_capture_take(); }
+    if (mirror_capture_on()) {
+        cap_lk.lock();
+        if (g_prepared_serial) return queue_end_of_prepared(lists);
+        cap = mirror_capture_take();
+    }
     const uint64_t serial = queue_submit([lists, cap](Frame& f) {
         mirror_capture_set(cap);
         replay_begin_submit(f);
@@ -1240,22 +1420,64 @@ uint64_t submit(const std::vector<Ref<CmdList>>& lists) {
     return armed_at(lists, serial);
 }
 
-uint64_t flush() { return g ? g->reserved.load() : g_idle_serial.load(); }
-uint64_t last_serial() { return g ? g->reserved.load() : g_idle_serial.load(); }
+bool can_prepare() { return g && mirror_capture_on() && async_submit() && !g->dev->device_lost(); }
+
+void prepare(const std::vector<Ref<CmdList>>& lists) {
+    std::lock_guard<std::mutex> lk(g_capture_order);
+    if (!g_prepared_serial) {
+        std::lock_guard<std::mutex> queue_lock(g->qmu);
+        g_prepared_serial = g->reserved.fetch_add(1) + 1;
+        g_prepared_parts = 0;
+    }
+    const uint64_t serial = g_prepared_serial;
+    g_prepared_lists.insert(g_prepared_lists.end(), lists.begin(), lists.end());
+    ++g_prepared_parts;
+
+    // [nvn] send_ahead: the GPU starts on the parts so far while the game still records
+    static const int64_t parts_to_send = config_get_int("nvn", "send_ahead", 0);
+    const bool starts_gpu = g_prepared_parts == parts_to_send;
+    if (starts_gpu) {
+        std::future<std::shared_ptr<void>> capture = std::async(std::launch::async, take_open_capture, serial);
+        std::lock_guard<std::mutex> queue_lock(g->qmu);
+        g_early_captures[serial] = std::move(capture);
+    }
+    queue_render_job([lists, serial, starts_gpu] { prepare_on_render_thread(lists, serial, starts_gpu); });
+}
+
+uint64_t flush() { return last_serial(); }
+
+uint64_t last_serial() {
+    if (!g) return g_idle_serial.load();
+    std::lock_guard<std::mutex> lk(g_capture_order);
+    return g_prepared_serial ? g_prepared_serial - 1 : g->reserved.load();
+}
 
 void finish() {
     if (!g) return;
+    if (!on_render_thread()) {
+        std::lock_guard<std::mutex> lk(g_capture_order);
+        end_prepared_early();
+    }
     run_on_render_thread([] {
         wait_serial_blocking(g->submitted);
         retire();
     });
 }
 
+namespace {
+void end_prepared_if_awaited(uint64_t serial) {
+    if (on_render_thread()) return;
+    std::lock_guard<std::mutex> lk(g_capture_order);
+    if (serial >= g_prepared_serial) end_prepared_early();
+}
+}  // namespace
+
 bool serial_done(uint64_t serial) {
     if (!g || !serial) return true;
     if (g->dev->device_lost()) return true;
     if (g->completed.load() >= serial) return true;
     if (read_completed() >= serial) return true;
+    end_prepared_if_awaited(serial);
     want_flush(serial);     // polled: it must reach the GPU to ever complete
     return false;
 }
@@ -1372,6 +1594,13 @@ int presents_since(uint64_t serial) {
     return k;
 }
 
+// @invariant a present changes image layouts: the commands recorded ahead go to the queue before it
+static void end_prepared_before_present() {
+    if (on_render_thread()) return;
+    std::lock_guard<std::mutex> lk(g_capture_order);
+    end_prepared_early();
+}
+
 // [nvn] present_ahead (default 1; 0 = wait for each present): the game thread queues the present and goes on while fewer than this many
 // presents are still pending on the render thread (the frame limiter and the swapchain's frame slots pace the render thread). 1 keeps the
 // render thread one present behind the game at most (2 let a second finished frame wait in the queue: one more frame between input and screen).
@@ -1389,7 +1618,7 @@ void present(Window* window, int index) {
     }
     {
         const uint64_t n = g_frame_count.load(std::memory_order_relaxed);
-        g_frame_work[n & 3].store(g->reserved.load(), std::memory_order_relaxed);
+        g_frame_work[n & 3].store(last_serial(), std::memory_order_relaxed);
         g_frame_count.store(n + 1, std::memory_order_release);
     }
     // auto (XC3 NS2's default, xc3_boot.cpp): lead by one frame only while [nvn] mirror_capture is on, which is what makes a guest that
@@ -1402,6 +1631,7 @@ void present(Window* window, int index) {
         }
         return static_cast<int>(std::clamp<int64_t>(nxrt::config_get_int("nvn", "present_ahead", 1), 0, 3));
     }();
+    end_prepared_before_present();
     if (ahead == 0 || on_render_thread()) {
         Ref<Window> keep = Ref<Window>::share(window);
         run_on_render_thread([&] {
@@ -1449,6 +1679,7 @@ void present_again() {
         index = g->last_index;
         ++g->presents_pending;
     }
+    end_prepared_before_present();
     {
         std::lock_guard<std::mutex> lk(g->qmu);
         g->queue.push_back([keep, index] {

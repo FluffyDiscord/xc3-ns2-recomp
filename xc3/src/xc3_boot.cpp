@@ -14,6 +14,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <array>
 #include <numbers>
 #include <cctype>
 #include <cmath>
@@ -37,6 +38,7 @@
 #include "nxrt/input_source.h"
 #include "nxrt/kernel.h"
 #include "nxrt/log.h"
+#include "nxrt/lowlat.h"
 #include "nxrt/memory.h"
 #include "nxrt/module.h"
 #include "nxrt/movie_vdec.h"
@@ -64,6 +66,9 @@
 #include <vector>
 
 #include "xc3ns2/xc3ns2_game.h"
+#include "xc3_blended_objects.h"
+#include "xc3_native_scene.h"
+#include "xc3_parallel_scene.h"
 #include "xc3_modules.h"
 #include "xc3_nav_overlay.h"
 #include "xc3_party_overlay.h"
@@ -619,9 +624,9 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
                 last_frame_ns = now;
             }
             // The bounds are a guard against a nonsense measurement, not a design choice, so they sit at the edges of what a
-            // playable frame rate is: 0.25..3.0 covers 20..240 fps, and 20 is where a scene that slow has other problems. The
+            // playable frame rate is: 0.05..3.0 covers 20..1200 fps, and 20 is where a scene that slow has other problems. The
             // ceiling was 2.0 (= exactly 30 fps) until an in-game 30 fps run settled at 35.5 ms and saturated it.
-            const double frame_scale = std::clamp(frame_s * 60.0, 0.25, 3.0);
+            const double frame_scale = std::clamp(frame_s * 60.0, 0.05, 3.0);
 
             // Counts past full deflection used to be clamped away, which is what "a fast flick stops early" is: keep the excess and
             // hand it out over the next few frames instead (at most two, so a flick never feels like it keeps sliding).
@@ -1523,6 +1528,8 @@ static void arm_xc3_nvn_defaults() {
     if (!nxrt::config_has("nvn", "mirror_capture")) nxrt::config_set("nvn", "mirror_capture", "auto");
     if (!nxrt::config_has("nvn", "snapshot_instances")) nxrt::config_set("nvn", "snapshot_instances", "auto");
     if (!nxrt::config_has("nvn", "present_ahead")) nxrt::config_set("nvn", "present_ahead", "0");
+    // XC3 records one list of about 20,000 commands in 3 ms and submits it whole: the render thread starts after the first 1,500
+    if (!nxrt::config_has("nvn", "replay_ahead")) nxrt::config_set("nvn", "replay_ahead", "1500");
     // The effects' particle updates (vertex shaders writing storage) stay in the capture's copy: written back, their whole ranges
     // went over the CPU's next-frame words and the waterfall mist blinked (nvn_replay.cpp, [nvn] mirror_gfx_storage_writeback).
     if (!nxrt::config_has("nvn", "mirror_gfx_storage_writeback")) nxrt::config_set("nvn", "mirror_gfx_storage_writeback", "0");
@@ -1540,23 +1547,82 @@ static void arm_xc3_nvn_defaults() {
     }
 }
 
+constexpr double kConsoleFps = 60.0;
+constexpr double kPowerSaverFps = 30.0;
+constexpr double kUnlimitedFps = 1e6;
+
+struct FrameRateSetting {
+    bool follows_display;
+    double fps;
+};
+
+static FrameRateSetting read_frame_rate_setting() {
+    const std::string text = nxrt::config_get_str("xc3", "fps", "display");
+    const bool is_display = text.empty() || _stricmp(text.c_str(), "display") == 0;
+    if (is_display) return {true, kConsoleFps};
+    const bool is_unlimited = _stricmp(text.c_str(), "unlimited") == 0;
+    if (is_unlimited) return {false, kUnlimitedFps};
+    char* end = nullptr;
+    const double fps = std::strtod(text.c_str(), &end);
+    const bool is_number = end != text.c_str() && *end == '\0' && std::isfinite(fps);
+    if (is_number && fps >= 0.0) return {false, std::clamp(fps, kPowerSaverFps, kUnlimitedFps)};
+    NXLOG_W("xc3", "[xc3] fps = %s is not a frame rate: set \"display\", \"unlimited\" or a number from 30 up. The display's rate is used.",
+            text.c_str());
+    return {true, kConsoleFps};
+}
+
+static double read_wanted_fps() {
+    static const FrameRateSetting setting = read_frame_rate_setting();
+    if (!setting.follows_display) return setting.fps;
+    const double display_hz = nxrt::platform::display_refresh_hz();
+    return display_hz > 0.0 ? display_hz : kConsoleFps;
+}
+
+// The real length of a frame, for the game code that takes 1/60 s a frame.
+// @invariant the values are written at the frame boundary only, where no other thread of the game runs a frame.
+struct FrameClock {
+    bool can_pass_console_rate = false;
+    bool passes_console_rate = false;
+    bool is_console_tick = true;
+    double held_fps = kConsoleFps;
+    float seconds = 1.0f / 60.0f;
+    float mean_seconds = 1.0f / 60.0f;
+    std::atomic<bool> calls_sites{false};
+    std::atomic<uint64_t> event_step_ns{0};
+};
+static FrameClock g_frame_clock;
+
 // The game's frame limiter (main+0x1443300) reads the elapsed time (main+0x14565d0) in a loop until the frame is due. The thread waits here until
-// then, and the game's own check ends the loop.
+// then, and the game's own check ends the loop. Above 60 fps the runtime's limiter holds the rate. It does not wait while the game loads or
+// Reflex paces, so this one does.
 static nxrt::GuestFn g_read_elapsed = nullptr;
 
+static bool is_rate_held_by_runtime() {
+    const nxrt::extras::LowLatency* low_latency = nxrt::extras::lowlat();
+    const bool is_held_by_reflex = low_latency && low_latency->paces_frames();
+    return !is_held_by_reflex && !nxrt::frame_limiter_unpaced();
+}
+
+static double read_limiter_frame_ns(uint64_t vsync_interval_address) {
+    constexpr double kGameShare = 0.997;
+    if (g_frame_clock.passes_console_rate) return is_rate_held_by_runtime() ? 0.0 : kGameShare * 1e9 / g_frame_clock.held_fps;
+    int32_t vsync_interval = 0;
+    std::memcpy(&vsync_interval, reinterpret_cast<const void*>(vsync_interval_address), 4);
+    const int32_t vsyncs = vsync_interval == 0 ? 2 : vsync_interval;
+    return kGameShare * 1e9 / kConsoleFps * vsyncs;
+}
+
 static void read_elapsed_and_sleep(::Ctx* c) {
+    constexpr int64_t kTimerErrorNs = 1000000;
     const bool is_limiter = c->x[30] == g_main_base + 0x14433dcull;
     g_read_elapsed(c);
     if (!is_limiter) return;
-    int32_t vsync_interval = 0;
-    std::memcpy(&vsync_interval, reinterpret_cast<const void*>(c->x[21]), 4);
-    const int32_t vsyncs = vsync_interval == 0 ? 2 : vsync_interval;
-    constexpr double kVsyncNs = 0.997e9 / 60.0;
-    constexpr int64_t kTimerErrorNs = 1000000;
-    const int64_t remaining = static_cast<int64_t>(kVsyncNs * vsyncs - static_cast<double>(c->v[0].f[0]) * 1e9);
-    if (remaining <= 0) return;
-    if (remaining <= kTimerErrorNs) return nxrt::kernel::pause_for(remaining);
-    nxrt::kernel::sleep_ns(remaining - kTimerErrorNs);
+    const double elapsed_ns = static_cast<double>(c->v[0].f[0]) * 1e9;
+    const int64_t remaining = static_cast<int64_t>(read_limiter_frame_ns(c->x[21]) - elapsed_ns);
+    if (remaining > kTimerErrorNs) return nxrt::kernel::sleep_ns(remaining - kTimerErrorNs);
+    if (remaining > 0) nxrt::kernel::pause_for(remaining);
+    // @invariant the loop ends here, never by skipping the limiter: it waits for the display's image first (nvnSyncWait)
+    if (g_frame_clock.passes_console_rate) c->v[0].f[0] = 1.0f;
 }
 
 struct CodeWord { uint64_t address; uint32_t word; };
@@ -1579,16 +1645,14 @@ static void arm_limiter_sleep(uint64_t main_base) {
     NXLOG_I("xc3", "the game's frame limiter sleeps instead of polling the clock");
 }
 
-// The rate the frame limiter and the display's vsync hold. The game's own limiter (main+0x1443300 on 3.0.0) stays at 60.
-static void hold_present_rate() {
-    const int64_t fps = nxrt::config_get_int("xc3", "fps", 0);
-    const double present_hz = fps > 0 ? static_cast<double>(fps) : 30.0;
-    nxrt::set_present_interval_hz(present_hz);
-    nxrt::services::viapi::set_display_vsync_hz(present_hz);
+static void hold_present_rate(double fps) {
+    nxrt::set_present_interval_hz(fps);
+    nxrt::services::viapi::set_display_vsync_hz(fps);
 }
 
 static void arm_frame_rate(uint64_t main_base) {
-    const int64_t fps = nxrt::config_get_int("xc3", "fps", 0);
+    constexpr double kFastestVsync = 240.0;
+    const int64_t fps = std::llround((std::min)(read_wanted_fps(), kFastestVsync));
     arm_xc3_nvn_defaults();
     const uint64_t period_addr = main_base + 0xf65a44;      // the 1/60 the vsync-period virtual loads (0x3C888889) on 3.0.0
     float old = 0.0f;
@@ -1597,7 +1661,7 @@ static void arm_frame_rate(uint64_t main_base) {
     if (!has_300_slot) {
         arm_manual_exposure_ring_fix_301(main_base);
     }
-    if (fps <= 0) return;
+    if (fps <= 30) return;
     if (!has_300_slot) {
         g_fps_main_base = main_base;
         const float init_step = static_cast<float>(1.0 / static_cast<double>(fps));
@@ -4052,6 +4116,214 @@ static void arm_period_probe(uint64_t main_base) {
     }).detach();
 }
 
+// ---- the frame rate above 60 fps (3.0.0; research and addresses: docs/XC3-MAIN-SITES.md, "The Frame Rate above 60 fps") ----------------------
+
+static bool is_event_playing(uint64_t now_ns) {
+    constexpr uint64_t kFourWorldStepsNs = 133333333;
+    const uint64_t event_step_ns = g_frame_clock.event_step_ns.load(std::memory_order_relaxed);
+    const bool steps_event = event_step_ns != 0 && now_ns - event_step_ns < kFourWorldStepsNs;
+    if (steps_event) return true;
+    const uint64_t play_report = guest_load<uint64_t>(g_main_base + 0x1b286d8);
+    return play_report != 0 && guest_load<uint32_t>(play_report + 0x1e0) != 0;
+}
+
+// A game that Set up translated before the clock's sites were listed never calls them: it would run too fast above 60 fps.
+static bool has_game_called_sites(uint64_t now_ns) {
+    constexpr uint64_t kBootNs = 30000000000;
+    static const uint64_t first_ns = now_ns;
+    static bool is_reported = false;
+    const bool calls_sites = g_frame_clock.calls_sites.load(std::memory_order_relaxed);
+    const bool is_overdue = !calls_sites && now_ns - first_ns > kBootNs;
+    if (is_overdue && !is_reported) {
+        is_reported = true;
+        NXLOG_W("xc3", "frame rate: 60 fps, because this game was set up before higher rates were supported. Run Set up again.");
+    }
+    return calls_sites;
+}
+
+static double read_rate_to_hold(uint64_t now_ns) {
+    static const double cutscene_fps = nxrt::config_get_double("xc3", "cutscene_fps", kConsoleFps);
+    static double wanted_fps = read_wanted_fps();
+    static uint64_t display_read_ns = now_ns;
+    constexpr uint64_t kDisplayReadNs = 500000000;
+    if (now_ns - display_read_ns >= kDisplayReadNs) {
+        display_read_ns = now_ns;
+        wanted_fps = read_wanted_fps();
+    }
+    if (wanted_fps <= kConsoleFps) return wanted_fps;
+    const bool can_pass = has_game_called_sites(now_ns);
+    if (!can_pass) return kConsoleFps;
+    if (cutscene_fps <= 0.0 || cutscene_fps >= wanted_fps) return wanted_fps;
+    const bool is_cutscene = nxrt::media::is_movie_playing() || is_event_playing(now_ns);
+    return is_cutscene ? cutscene_fps : wanted_fps;
+}
+
+static void hold_frame_rate(uint64_t now_ns) {
+    const double fps = read_rate_to_hold(now_ns);
+    if (fps == g_frame_clock.held_fps) return;
+    g_frame_clock.held_fps = fps;
+    g_frame_clock.passes_console_rate = fps > kConsoleFps;
+    hold_present_rate(fps);
+    if (fps >= kUnlimitedFps) {
+        NXLOG_I("xc3", "frame rate: unlimited");
+        return;
+    }
+    NXLOG_I("xc3", "frame rate: %.2f fps", fps);
+}
+
+// The mean length of the frames of the last world step.
+static float read_mean_frame_seconds(float seconds) {
+    constexpr float kWorldStepSeconds = 1.0f / 30.0f;
+    static std::array<float, 256> lengths{};
+    static size_t newest = 0;
+    newest = (newest + 1) % lengths.size();
+    lengths[newest] = seconds;
+    float total = 0.0f;
+    size_t frames = 0;
+    while (frames < lengths.size() && total < kWorldStepSeconds) {
+        const float length = lengths[(newest + lengths.size() - frames) % lengths.size()];
+        if (length <= 0.0f) break;
+        total += length;
+        ++frames;
+    }
+    return frames == 0 ? seconds : total / static_cast<float>(frames);
+}
+
+// 60 ticks a second at any rate above 60 fps, and never two for one frame.
+static bool take_console_tick(float seconds) {
+    constexpr float kTickSeconds = 1.0f / 60.0f;
+    static float since_tick = 0.0f;
+    since_tick += seconds;
+    if (since_tick < kTickSeconds) return false;
+    since_tick = (std::min)(since_tick - kTickSeconds, kTickSeconds);
+    return true;
+}
+
+static void advance_frame_clock() {
+    static uint64_t frame_start_ns = 0;
+    const uint64_t now_ns = nxrt::FrameLimiter::now_ns();
+    const bool is_first = frame_start_ns == 0;
+    const float seconds = is_first ? 1.0f / 60.0f : static_cast<float>(static_cast<double>(now_ns - frame_start_ns) * 1e-9);
+    frame_start_ns = now_ns;
+    hold_frame_rate(now_ns);
+    g_frame_clock.seconds = seconds;
+    g_frame_clock.mean_seconds = read_mean_frame_seconds(seconds);
+    const bool is_tick = take_console_tick(seconds);
+    g_frame_clock.is_console_tick = is_tick || !g_frame_clock.passes_console_rate;
+    // @invariant the runtime's limiter waits before the game starts its own measurement: without this the world runs too slow.
+    // At 60 fps the game's own limiter holds the rate inside that measurement, so its value is right.
+    const bool is_console_rate = g_frame_clock.held_fps == kConsoleFps;
+    if (is_console_rate) return;
+    const uint64_t game = guest_load<uint64_t>(g_main_base + 0x1b0ca20);
+    if (game) guest_store<float>(game + 0x2f9c, seconds);
+}
+
+static bool is_shorter_than_console_frame(float seconds) { return g_frame_clock.passes_console_rate && seconds < 1.0f / 60.0f; }
+
+static void step_objects_by_frame_length(::Ctx* c, uint64_t, void*) {
+    const bool takes_fixed_step = (c->x[8] & 4) != 0;
+    if (takes_fixed_step) g_frame_clock.event_step_ns.store(nxrt::FrameLimiter::now_ns(), std::memory_order_relaxed);
+    if (!is_shorter_than_console_frame(g_frame_clock.seconds)) return;
+    c->v[0].f[0] = g_frame_clock.seconds;
+    c->v[1].f[0] = g_frame_clock.seconds;
+    guest_store<float>(c->x[19] + 0x214, g_frame_clock.seconds);
+}
+
+static void step_ui_by_frame_length(::Ctx* c, uint64_t, void*) {
+    g_frame_clock.calls_sites.store(true, std::memory_order_relaxed);
+    if (!is_shorter_than_console_frame(g_frame_clock.seconds)) return;
+    c->v[0].f[0] = 1.0f / g_frame_clock.seconds;
+    c->v[1].f[0] = g_frame_clock.seconds;
+}
+
+static void step_measured_ui_by_frame_length(::Ctx* c, uint64_t, void*) {
+    if (!is_shorter_than_console_frame(g_frame_clock.seconds)) return;
+    const float ui_speed = guest_load<float>(c->x[19] + 0xb0);
+    c->v[0].f[0] = g_frame_clock.seconds * ui_speed;
+    c->v[1].f[0] = g_frame_clock.seconds;
+}
+
+static void give_effects_mean_frame_length(::Ctx* c, uint64_t, void*) {
+    if (is_shorter_than_console_frame(g_frame_clock.mean_seconds)) c->v[0].f[0] = g_frame_clock.mean_seconds;
+}
+
+static void step_fixed_effects_by_frame_length(::Ctx* c, uint64_t, void*) {
+    if (is_shorter_than_console_frame(g_frame_clock.mean_seconds)) c->v[0].f[0] = g_frame_clock.mean_seconds * 30.0f;
+}
+
+static float read_frames_per_world_step() {
+    return 1.0f / (30.0f * g_frame_clock.mean_seconds);
+}
+
+static void scale_ui_motion_by_frame_rate(::Ctx* c, uint64_t, void*) {
+    if (is_shorter_than_console_frame(g_frame_clock.mean_seconds)) c->v[0].f[0] = read_frames_per_world_step();
+}
+
+static void scale_moving_ui_by_frame_rate(::Ctx* c, uint64_t, void*) {
+    const bool is_console_scale = c->v[0].f[0] == 2.0f;
+    const bool is_scaled = is_console_scale && is_shorter_than_console_frame(g_frame_clock.mean_seconds);
+    if (is_scaled) c->v[0].f[0] = read_frames_per_world_step();
+}
+
+static void fade_by_frame_length(::Ctx* c, uint64_t, void*) {
+    if (is_shorter_than_console_frame(g_frame_clock.mean_seconds)) c->v[0].f[0] *= g_frame_clock.mean_seconds * 60.0f;
+}
+
+static void count_up_on_console_tick(::Ctx* c, uint64_t, void*) {
+    if (!g_frame_clock.is_console_tick) c->x[8] = static_cast<uint32_t>(c->x[8] - 1);
+}
+
+static void count_down_on_console_tick(::Ctx* c, uint64_t, void*) {
+    if (!g_frame_clock.is_console_tick) c->x[9] = static_cast<uint32_t>(c->x[9] + 1);
+}
+
+// Counts the objects down that wait for their deletion, and deletes those that are due
+static int delete_waiting_objects_on_console_tick(::Ctx*, uint64_t, void*) { return g_frame_clock.is_console_tick ? 0 : 1; }
+
+struct ClockSite { uint64_t offset; uint32_t word; nxrt::InlineHookFn handler; };
+
+static void arm_frame_clock(uint64_t main_base) {
+    static constexpr ClockSite kSites[] = {
+        {0x10d08, 0xbd021a60u, step_objects_by_frame_length},
+        {0x1149634, 0x2d110660u, step_ui_by_frame_length},
+        {0x11496a8, 0x2d128261u, step_measured_ui_by_frame_length},
+        {0x4d1aa4, 0x1e217800u, give_effects_mean_frame_length},
+        {0x4d1ac0, 0x1e200900u, step_fixed_effects_by_frame_length},
+        {0x4d1b40, 0x1e200901u, step_fixed_effects_by_frame_length},
+        {0x4d1b84, 0x1e200901u, step_fixed_effects_by_frame_length},
+        {0x104aba4, 0x11000509u, count_up_on_console_tick},
+        {0x104ac3c, 0x11000508u, count_up_on_console_tick},
+        {0x104de74, 0x11000508u, count_up_on_console_tick},
+        {0x10684, 0x11000508u, count_up_on_console_tick},
+        {0x10874, 0x11000508u, count_up_on_console_tick},
+        {0xfebdc8, 0x51000529u, count_down_on_console_tick},
+        {0x1157c30, 0xf942d6a8u, scale_moving_ui_by_frame_rate},
+        {0x11513f8, 0x1e200908u, scale_ui_motion_by_frame_rate},
+        {0x1151420, 0x1e200920u, scale_ui_motion_by_frame_rate},
+        {0xffa9dc, 0x1e212800u, fade_by_frame_length},
+        {0xffaa38, 0x1e212000u, fade_by_frame_length},
+        {0xffaa98, 0x1e212800u, fade_by_frame_length},
+        {0xffaaf4, 0x1e212000u, fade_by_frame_length},
+    };
+    const bool has_sites = std::all_of(std::begin(kSites), std::end(kSites), [main_base](const ClockSite& site) {
+        return has_code({{main_base + site.offset, site.word}});
+    });
+    const bool has_event_state = has_code({{main_base + 0x387714, 0xb000bd13u}, {main_base + 0x387738, 0xb941e109u}, {main_base + 0x387780, 0xf900f11fu}});
+    const bool has_limiter = g_read_elapsed != nullptr;
+    const bool has_boundary = nxrt::config_get_bool("xc3", "frame_boundary", true);
+    const bool has_deletion_list = has_code({{main_base + 0x63380, 0xd503237fu}, {main_base + 0x63384, 0xa9bc7bfdu}, {main_base + 0x63388, 0xf9000bf7u}});
+    const bool is_300 = has_sites && has_event_state && has_deletion_list;
+    const bool can_arm = is_300 && has_limiter && has_boundary;
+    if (!can_arm) {
+        NXLOG_I("xc3", "frame clock: not armed, the frame rate stays at 60 or below");
+        return;
+    }
+    for (const ClockSite& site : kSites) nxrt::hook_add_inline(main_base + site.offset, site.handler);
+    nxrt::hook_add_entry(main_base + 0x63380, delete_waiting_objects_on_console_tick);
+    g_frame_clock.can_pass_console_rate = true;
+    NXLOG_I("xc3", "frame clock: armed, [xc3] fps may pass 60 (%.2f fps wanted)", read_wanted_fps());
+}
+
 // [xc3] frame_boundary: the frame limiter and the low-latency modes wait where a game frame starts, before the game reads its input.
 static void arm_frame_boundary(uint64_t main_base) {
     if (!nxrt::config_get_bool("xc3", "frame_boundary", true)) return;
@@ -4060,6 +4332,7 @@ static void arm_frame_boundary(uint64_t main_base) {
     const uint64_t frame_loop = main_base + (is_300 ? 0x148d400ull : 0xb8eaa0ull);
     const uint32_t hook = nxrt::hook_add_entry(frame_loop, [](Ctx *, uint64_t, void *) -> int {
         nxrt::play::frame_boundary_tick();
+        if (g_frame_clock.can_pass_console_rate) advance_frame_clock();
         add_field_turn_of_frame();
         return 0;
     });
@@ -5456,9 +5729,9 @@ int main(int argc, char **argv) {
     // Pacing. The game steps its logic 30 times a second but presents as fast as the host runs (48.9 fps here), so an animated layer
     // (the cloud sea) is sampled at 30 Hz and shown at 48.9 Hz: the cadence never divides, and the eye reads that as judder. The
     // console paces such a title by its present interval; XC3 never asks for one, so [nvn] present_interval_hz switches the
-    // pacing on (0 turns it off), and hold_present_rate() gives it the rate of [xc3] fps.
+    // pacing on (0 turns it off), and hold_present_rate() gives it the rate of [xc3] fps, at most 60 until the frame clock runs.
     if (!nxrt::config_has("nvn", "present_interval_hz")) nxrt::config_set("nvn", "present_interval_hz", "30");
-    hold_present_rate();
+    hold_present_rate((std::min)(read_wanted_fps(), kConsoleFps));
     // [system] language. Monolith dev_setting refuses the zh-Hans the host reports, so a language left to the host (empty or
     // "auto", which falls to controls.ini and then Windows) becomes American English. A language named in nxrt.ini or by
     // NXRT_SYSTEM_LANGUAGE stays: the launcher hands nxrt.ini's over as the env value, and a game started without the launcher
@@ -5522,6 +5795,26 @@ int main(int argc, char **argv) {
     arm_engine_scale(main_base);
     arm_native_scene(main_base);
     arm_limiter_sleep(main_base);
+    arm_frame_clock(main_base);
+    // before arm_native_scene: both answer main+0x1025820, and this one has to be asked first
+    const bool has_grass_code = has_code({{main_base + 0x1056fc4, 0xa9bb7bfdu}, {main_base + 0x10ea464, 0xa9bc7bfdu}, {main_base + 0x1025d80, 0xb9401868u},
+                                          {main_base + 0x1025e24, 0xfc1c0fe8u}, {main_base + 0x101ed44, 0xb40003c8u}, {main_base + 0x101eb84, 0xa9be7bfdu},
+                                          {main_base + 0x10ea604, 0xa9ba7bfdu}, {main_base + 0x10eb1e4, 0xa9bb7bfdu}, {main_base + 0x10eb460, 0x79c0b009u}});
+    const bool wants_parallel_scene = nxrt::config_get_bool("xc3", "parallel_scene", true);
+    const bool is_parallel = has_grass_code && wants_parallel_scene && xc3::arm_parallel_scene(main_base);
+    if (has_grass_code && wants_parallel_scene && !is_parallel) NXLOG_W("xc3", "parallel_scene: main+0x1025820 already has a hook");
+    const bool has_scene_code = has_code({{main_base + 0x1027b40, 0x79404028u}, {main_base + 0x1025824, 0xfc180feau},
+                                          {main_base + 0x10262c4, 0xd10283ffu}, {main_base + 0x10e5b64, 0xd10343ffu},
+                                          {main_base + 0x103ed04, 0xd10343ffu}, {main_base + 0x10e3c44, 0xa9ba7bfdu},
+                                          {main_base + 0xf9fff0, 0x2d480c02u}, {main_base + 0x1104204, 0xa9bb7bfdu},
+                                          {main_base + 0xfbdd00, 0x3100045fu}, {main_base + 0xfa8b60, 0xb0005a09u}, {main_base + 0xfa8d90, 0x90005cc8u},
+                                          {main_base + 0x103ddb0, 0xf9455c08u}, {main_base + 0x103ddb4, 0xb7500968u}, {main_base + 0x1035dc0, 0x79562808u}, {main_base + 0x1035dc4, 0x37180248u},
+                                          {main_base + 0xfb7fe4, 0xa9bb7bfdu}, {main_base + 0xfb67a4, 0x5400058bu}, {main_base + 0xfb75e4, 0xa9bd7bfdu},
+                                          {main_base + 0xfb7684, 0xa9bd7bfdu}, {main_base + 0xfb7704, 0xa9bd7bfdu}, {main_base + 0xfb6104, 0xa9bc7bfdu}});
+    if (has_scene_code) xc3::arm_native_scene(main_base);
+    const bool has_blended_objects = has_code({{main_base + 0x1017c9c, 0x52a1041bu}, {main_base + 0x1017d08, 0x52800280u}, {main_base + 0x1017f2c, 0x52a1041bu},
+                                               {main_base + 0x1017f6c, 0x52800280u}, {main_base + 0x101800c, 0xf9455e68u}});
+    if (has_blended_objects) xc3::arm_blended_objects(main_base);
     arm_frame_boundary(main_base);
     arm_present_at_once(main_base);
     arm_field_camera(main_base);   // checks its own instruction words, like arm_native_scene

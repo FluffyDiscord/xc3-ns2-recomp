@@ -1,0 +1,955 @@
+diff --git a/recomp/include/nxrecomp/ctx.h b/recomp/include/nxrecomp/ctx.h
+index 38d38bd..f4e0352 100644
+--- a/recomp/include/nxrecomp/ctx.h
++++ b/recomp/include/nxrecomp/ctx.h
+@@ -43,10 +43,16 @@ typedef union __attribute__((aligned(16))) V128 {
+     double df[2];    double f64[2];
+ } V128;
+ 
++typedef struct NxFlags {
++    uint32_t N, Z, C, V;         /* PSTATE.NZCV, each 0 or 1 */
++} NxFlags;
++
++/* A lifted function may keep x9..x15 and the flags in local variables (nxrecomp/temporaries.py): they are up to date here only in
++ * functions with a site. */
+ typedef struct Ctx {
+     uint64_t x[32];              /* x0..x30; x[31] is SP. XZR is handled by the lifter, never stored */
+     V128 v[32];
+-    uint32_t N, Z, C, V;         /* PSTATE.NZCV, each 0 or 1 */
++    union { struct { uint32_t N, Z, C, V; }; NxFlags flags; };
+     uint64_t fpcr, fpsr;         /* stored and read back by MSR/MRS, NOT honoured by the FP code (docs/GAPS.md) */
+     uint64_t tpidr;              /* TPIDR_EL0   (read/write at EL0) */
+     uint64_t tpidrro;            /* TPIDRRO_EL0 (read-only at EL0; the console keeps the thread's TLS block here) */
+@@ -209,7 +215,7 @@ static inline void vzero(V128 *v) { v->d[0] = 0; v->d[1] = 0; }
+ /* flags and integer helpers                                                                                  */
+ /* ======================================================================================================== */
+ 
+-static inline uint64_t adds64(Ctx *c, uint64_t a, uint64_t b, uint32_t cin) {
++static inline uint64_t adds64(NxFlags *c, uint64_t a, uint64_t b, uint32_t cin) {
+     uint64_t r = a + b + cin;
+     c->N = (uint32_t)(r >> 63);
+     c->Z = r == 0;
+@@ -217,7 +223,7 @@ static inline uint64_t adds64(Ctx *c, uint64_t a, uint64_t b, uint32_t cin) {
+     c->V = (uint32_t)(((a ^ r) & (b ^ r)) >> 63);
+     return r;
+ }
+-static inline uint32_t adds32(Ctx *c, uint32_t a, uint32_t b, uint32_t cin) {
++static inline uint32_t adds32(NxFlags *c, uint32_t a, uint32_t b, uint32_t cin) {
+     uint64_t wide = (uint64_t)a + b + cin;
+     uint32_t r = (uint32_t)wide;
+     c->N = r >> 31;
+@@ -226,12 +232,12 @@ static inline uint32_t adds32(Ctx *c, uint32_t a, uint32_t b, uint32_t cin) {
+     c->V = ((a ^ r) & (b ^ r)) >> 31;
+     return r;
+ }
+-static inline uint64_t logic64(Ctx *c, uint64_t r) { c->N = (uint32_t)(r >> 63); c->Z = r == 0; c->C = 0; c->V = 0; return r; }
+-static inline uint32_t logic32(Ctx *c, uint32_t r) { c->N = r >> 31; c->Z = r == 0; c->C = 0; c->V = 0; return r; }
+-static inline void set_nzcv(Ctx *c, int f) { c->N = (f >> 3) & 1; c->Z = (f >> 2) & 1; c->C = (f >> 1) & 1; c->V = f & 1; }
+-static inline uint64_t get_nzcv(const Ctx *c) { return ((uint64_t)c->N << 31) | ((uint64_t)c->Z << 30) | ((uint64_t)c->C << 29) | ((uint64_t)c->V << 28); }
++static inline uint64_t logic64(NxFlags *c, uint64_t r) { c->N = (uint32_t)(r >> 63); c->Z = r == 0; c->C = 0; c->V = 0; return r; }
++static inline uint32_t logic32(NxFlags *c, uint32_t r) { c->N = r >> 31; c->Z = r == 0; c->C = 0; c->V = 0; return r; }
++static inline void set_nzcv(NxFlags *c, int f) { c->N = (f >> 3) & 1; c->Z = (f >> 2) & 1; c->C = (f >> 1) & 1; c->V = f & 1; }
++static inline uint64_t get_nzcv(const NxFlags *c) { return ((uint64_t)c->N << 31) | ((uint64_t)c->Z << 30) | ((uint64_t)c->C << 29) | ((uint64_t)c->V << 28); }
+ 
+-static inline int cond(const Ctx *c, int cc) {
++static inline int cond(const NxFlags *c, int cc) {
+     int r;
+     switch (cc >> 1) {
+     case 0: r = c->Z; break;
+@@ -246,7 +252,7 @@ static inline int cond(const Ctx *c, int cc) {
+     return (cc & 1) ? !r : r;
+ }
+ 
+-static inline void fcmp(Ctx *c, double a, double b) {
++static inline void fcmp(NxFlags *c, double a, double b) {
+     if (a != a || b != b) set_nzcv(c, 3);
+     else if (a == b) set_nzcv(c, 6);
+     else if (a < b) set_nzcv(c, 8);
+diff --git a/recomp/include/nxrecomp/cxx.h b/recomp/include/nxrecomp/cxx.h
+index 9bd01ca..c768221 100644
+--- a/recomp/include/nxrecomp/cxx.h
++++ b/recomp/include/nxrecomp/cxx.h
+@@ -125,15 +125,15 @@ NX_INLINE void barrier() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
+ 
+ 
+ 
+-NX_INLINE uint64_t subs64(Ctx *c, uint64_t a, uint64_t b) { return adds64(c, a, ~b, 1); }
+-NX_INLINE uint32_t subs32(Ctx *c, uint32_t a, uint32_t b) { return adds32(c, a, ~b, 1); }
++NX_INLINE uint64_t subs64(NxFlags *c, uint64_t a, uint64_t b) { return adds64(c, a, ~b, 1); }
++NX_INLINE uint32_t subs32(NxFlags *c, uint32_t a, uint32_t b) { return adds32(c, a, ~b, 1); }
+ 
+ 
+ 
+ 
+ 
+ template <typename F>
+-NX_INLINE void fcmp(Ctx *c, F a, F b) {
++NX_INLINE void fcmp(NxFlags *c, F a, F b) {
+     if (std::isnan(a) || std::isnan(b))
+         set_nzcv(c, 0b0011);
+     else if (a == b)
+diff --git a/recomp/nxrecomp/lift/__init__.py b/recomp/nxrecomp/lift/__init__.py
+index 60ebb52..a411665 100644
+--- a/recomp/nxrecomp/lift/__init__.py
++++ b/recomp/nxrecomp/lift/__init__.py
+@@ -6,6 +6,7 @@
+ 
+ Lifter.lift(w, pc) tries tier 1, then tier 2, and raises Unimpl when neither knows the instruction.
+ """
++from ..temporaries import step
+ from .a64 import Fn, Unimpl, bits, sext
+ 
+ try:
+@@ -22,6 +23,7 @@ class Lifter(Fn):
+         self._t2 = None
+ 
+     def lift(self, w, pc):
++        step.start()
+         try:
+             return Fn.lift(self, w, pc)
+         except Unimpl as e1:
+@@ -29,6 +31,7 @@ class Lifter(Fn):
+                 raise
+             if self._t2 is None:
+                 self._t2 = Tier2.shared()
++            step.start()
+             try:
+                 return self._t2.lift(self, w, pc)
+             except Unimpl as e2:
+diff --git a/recomp/nxrecomp/lift/a64.py b/recomp/nxrecomp/lift/a64.py
+index ea4cabc..be9c71f 100644
+--- a/recomp/nxrecomp/lift/a64.py
++++ b/recomp/nxrecomp/lift/a64.py
+@@ -16,6 +16,7 @@ is mapped at its real address, so guest pointers are host pointers.
+ import struct
+ 
+ from ..funcs import ADR_X30_NEXT
++from ..temporaries import read_flags, read_register, step, write_flags, write_register
+ 
+ def bits(w, hi, lo):
+     return (w >> lo) & ((1 << (hi - lo + 1)) - 1)
+@@ -31,19 +32,19 @@ class Unimpl(Exception):
+ 
+ # ---------------------------------------------------------------- operands
+ def X(n):
+-    return '0ULL' if n == 31 else 'c->x[%d]' % n
++    return '0ULL' if n == 31 else read_register(n)
+ 
+ 
+ def XS(n):
+-    return 'c->x[%d]' % n            # register 31 is SP here
++    return read_register(n)          # register 31 is SP here
+ 
+ 
+ def W(n):
+-    return '0U' if n == 31 else '(uint32_t)c->x[%d]' % n
++    return '0U' if n == 31 else '(uint32_t)' + read_register(n)
+ 
+ 
+ def WS(n):
+-    return '(uint32_t)c->x[%d]' % n
++    return '(uint32_t)' + read_register(n)
+ 
+ 
+ def R(n, sf, sp=False):
+@@ -55,7 +56,7 @@ def R(n, sf, sp=False):
+ def SET(n, sf, expr, sp=False):
+     if n == 31 and not sp:
+         return '(void)(%s);' % expr
+-    return 'c->x[%d] = (%s)(%s);' % (n, 'uint64_t' if sf else 'uint32_t', expr)
++    return '%s = (%s)(%s);' % (write_register(n), 'uint64_t' if sf else 'uint32_t', expr)
+ 
+ 
+ def T(sf):
+@@ -117,7 +118,9 @@ class Fn:
+     def jump(self, target):
+         if self.entry <= target < self.end:
+             self.targets.add(target)
++            step.jumps.append(target)
+             return 'goto L_%x;' % target
++        step.leaves.append(target)
+         return '{ %s return; }' % self.env.call(target)
+ 
+     def lift(self, w, pc):
+@@ -151,8 +154,8 @@ class Fn:
+             sub, s = bits(w, 30, 30), bits(w, 29, 29)
+             a = R(rn, sf, sp=True)
+             if s:
+-                return SET(rd, sf, '%s%d(c, %s, %s, %d)' % ('adds', 64 if sf else 32, a,
+-                                                              ('~(%s)%dULL' % (T(sf), imm)) if sub else '%dULL' % imm, sub))
++                return SET(rd, sf, 'adds%d(%s, %s, %s, %d)' % (64 if sf else 32, write_flags(), a,
++                                                               ('~(%s)%dULL' % (T(sf), imm)) if sub else '%dULL' % imm, sub))
+             return SET(rd, sf, '%s %s %dULL' % (a, '-' if sub else '+', imm), sp=True)
+         if g == 4:
+             opc = bits(w, 30, 29)
+@@ -160,7 +163,7 @@ class Fn:
+             a = R(rn, sf)
+             e = '%s %s 0x%xULL' % (a, '&|^&'[opc], wmask)
+             if opc == 3:
+-                return SET(rd, sf, 'logic%d(c, %s)' % (64 if sf else 32, e))
++                return SET(rd, sf, 'logic%d(%s, %s)' % (64 if sf else 32, write_flags(), e))
+             return SET(rd, sf, e, sp=True)
+         if g == 5:
+             opc, hw, imm = bits(w, 30, 29), bits(w, 22, 21) * 16, bits(w, 20, 5)
+@@ -197,11 +200,12 @@ class Fn:
+             # BL, or a B right after `adr x30, #8` in the same function: x30 already holds pc + 4, so the pair is a call
+             # that returns to the next instruction (funcs.is_adr_x30_call; code caves in exefs patches use it)
+             if bits(w, 31, 31) or (pc - 4 >= self.entry and self.env.word(pc - 4) == ADR_X30_NEXT):
++                step.calls.append(target)
+                 return 'c->x[30] = 0x%xULL; %s' % (pc + 4, self.env.call(target))
+             return self.jump(target)
+         if bits(w, 31, 24) == 0x54:
+             target = pc + sext(bits(w, 23, 5), 19) * 4
+-            return 'if (cond(c, %d)) %s' % (bits(w, 3, 0), self.jump(target))
++            return 'if (cond(%s, %d)) %s' % (read_flags(), bits(w, 3, 0), self.jump(target))
+         if bits(w, 30, 25) == 0x1a:
+             target = pc + sext(bits(w, 23, 5), 19) * 4
+             return 'if (%s %s 0) %s' % (R(bits(w, 4, 0), bits(w, 31, 31)), '!=' if bits(w, 24, 24) else '==', self.jump(target))
+@@ -214,6 +218,7 @@ class Fn:
+             if opc == 2:
+                 return 'return;'
+             if opc == 1:
++                step.calls.append(None)
+                 return '{ uint64_t t = %s; c->x[30] = 0x%xULL; call_indirect(c, t); }' % (X(rn), pc + 4)
+             if opc == 0:
+                 tg = self.env.jt.get(pc)
+@@ -251,9 +256,9 @@ class Fn:
+         if (w & 0xffffffe0) == 0xd51b4420:               # msr fpsr, xt
+             return 'c->fpsr = %s & 0xf800009fULL;' % X(rt)
+         if (w & 0xffffffe0) == 0xd53b4200:               # mrs xt, nzcv
+-            return SET(rt, 1, 'get_nzcv(c)')
++            return SET(rt, 1, 'get_nzcv(%s)' % read_flags())
+         if (w & 0xffffffe0) == 0xd51b4200:               # msr nzcv, xt
+-            return 'set_nzcv(c, (int)(%s >> 28));' % X(rt)
++            return 'set_nzcv(%s, (int)(%s >> 28));' % (write_flags(), X(rt))
+         if (w & 0xfffff0ff) in (0xd50330bf, 0xd503309f):  # dmb / dsb: x86 is stronger than AArch64 except store->load
+             return '__atomic_thread_fence(__ATOMIC_SEQ_CST);'
+         if (w & 0xfffff0ff) == 0xd503305f:               # clrex: the monitor is closed
+@@ -478,7 +483,7 @@ class Fn:
+                     b = '~%s' % b
+                 e = '%s %s %s' % (R(rn, sf), '&|^&'[opc], b)
+                 if opc == 3:
+-                    return SET(rd, sf, 'logic%d(c, %s)' % (size, e))
++                    return SET(rd, sf, 'logic%d(%s, %s)' % (size, write_flags(), e))
+                 return SET(rd, sf, e)
+             sub, s = bits(w, 30, 30), bits(w, 29, 29)
+             if bits(w, 21, 21) == 0:                     # add/sub, shifted register
+@@ -490,7 +495,7 @@ class Fn:
+                 a = R(rn, sf, sp=True)
+                 sp = True
+             if s:
+-                return SET(rd, sf, 'adds%d(c, %s, %s, %d)' % (size, a, ('~(%s)' % b) if sub else b, sub))
++                return SET(rd, sf, 'adds%d(%s, %s, %s, %d)' % (size, write_flags(), a, ('~(%s)' % b) if sub else b, sub))
+             return SET(rd, sf, '%s %s %s' % (a, '-' if sub else '+', b), sp=sp)
+         g = bits(w, 24, 21)
+         if bits(w, 24, 24):                              # three-source
+@@ -511,19 +516,19 @@ class Fn:
+             sub, s = bits(w, 30, 30), bits(w, 29, 29)
+             b = ('~%s' % R(rm, sf)) if sub else R(rm, sf)
+             if s:
+-                return SET(rd, sf, 'adds%d(c, %s, %s, c->C)' % (size, R(rn, sf), b))
+-            return SET(rd, sf, '%s + %s + c->C' % (R(rn, sf), b))
++                return SET(rd, sf, 'adds%d(%s, %s, %s, %s->C)' % (size, write_flags(), R(rn, sf), b, read_flags()))
++            return SET(rd, sf, '%s + %s + %s->C' % (R(rn, sf), b, read_flags()))
+         if g == 2:                                       # ccmn / ccmp
+             sub, cc, nzcv = bits(w, 30, 30), bits(w, 15, 12), bits(w, 3, 0)
+             b = ('%dULL' % rm) if bits(w, 11, 11) else R(rm, sf)
+             b = ('~(%s)%s' % (T(sf), b)) if sub else '(%s)%s' % (T(sf), b)
+-            return ('if (cond(c, %d)) (void)adds%d(c, %s, %s, %d); else set_nzcv(c, %d);'
+-                    % (cc, size, R(rn, sf), b, sub, nzcv))
++            return ('if (cond(%s, %d)) (void)adds%d(%s, %s, %s, %d); else set_nzcv(%s, %d);'
++                    % (read_flags(), cc, size, write_flags(), R(rn, sf), b, sub, write_flags(), nzcv))
+         if g == 4:                                       # csel family
+             op, o2, cc = bits(w, 30, 30), bits(w, 10, 10), bits(w, 15, 12)
+             b = R(rm, sf)
+             alt = [b, '%s + 1' % b, '~%s' % b, '(%s)0 - %s' % (T(sf), b)][op * 2 + o2]
+-            return SET(rd, sf, 'cond(c, %d) ? %s : %s' % (cc, R(rn, sf), alt))
++            return SET(rd, sf, 'cond(%s, %d) ? %s : %s' % (read_flags(), cc, R(rn, sf), alt))
+         if g == 6:
+             opcode = bits(w, 15, 10)
+             if bits(w, 30, 30) == 0:                     # two-source
+@@ -657,7 +662,7 @@ class Fn:
+                 raise Unimpl('fp1')
+             if bits(w, 13, 10) == 8:
+                 b2 = '0' if bits(w, 3, 3) else b
+-                return 'fcmp(c, (double)%s, (double)%s);' % (a, b2)
++                return 'fcmp(%s, (double)%s, (double)%s);' % (write_flags(), a, b2)
+             if bits(w, 12, 10) == 4:
+                 imm8 = bits(w, 20, 13)
+                 sign = -1.0 if imm8 & 0x80 else 1.0
+@@ -665,10 +670,10 @@ class Fn:
+                 val = sign * (16 + (imm8 & 0xf)) / 16.0 * (2.0 ** (exp - 3))
+                 return setf('(%s)%r' % (ft, val))
+             if bits(w, 11, 10) == 1:
+-                return ('if (cond(c, %d)) fcmp(c, (double)%s, (double)%s); else set_nzcv(c, %d);'
+-                        % (bits(w, 15, 12), a, b, bits(w, 3, 0)))
++                return ('if (cond(%s, %d)) fcmp(%s, (double)%s, (double)%s); else set_nzcv(%s, %d);'
++                        % (read_flags(), bits(w, 15, 12), write_flags(), a, b, write_flags(), bits(w, 3, 0)))
+             if bits(w, 11, 10) == 3:
+-                return setf('cond(c, %d) ? %s : %s' % (bits(w, 15, 12), a, b))
++                return setf('cond(%s, %d) ? %s : %s' % (read_flags(), bits(w, 15, 12), a, b))
+             raise Unimpl('fp')
+         if bits(w, 31, 24) == 0x1f:                      # fmadd family
+             ty = bits(w, 23, 22)
+diff --git a/recomp/nxrecomp/lift/tier2/base.py b/recomp/nxrecomp/lift/tier2/base.py
+index 3319e5b..d1d6dca 100644
+--- a/recomp/nxrecomp/lift/tier2/base.py
++++ b/recomp/nxrecomp/lift/tier2/base.py
+@@ -15,14 +15,16 @@ import struct
+ import capstone
+ from capstone import arm64_const as A
+ 
++from ...temporaries import read_flags, read_register, write_flags, write_register  # noqa: F401
++
+ B = "0ull"            # guest addresses are absolute here (capstone is given the real pc)
+ 
+ CC = {
+-    A.ARM64_CC_EQ: "c->Z", A.ARM64_CC_NE: "!c->Z", A.ARM64_CC_HS: "c->C", A.ARM64_CC_LO: "!c->C",
+-    A.ARM64_CC_MI: "c->N", A.ARM64_CC_PL: "!c->N", A.ARM64_CC_VS: "c->V", A.ARM64_CC_VC: "!c->V",
+-    A.ARM64_CC_HI: "(c->C && !c->Z)", A.ARM64_CC_LS: "(!c->C || c->Z)", A.ARM64_CC_GE: "(c->N == c->V)",
+-    A.ARM64_CC_LT: "(c->N != c->V)", A.ARM64_CC_GT: "(!c->Z && c->N == c->V)",
+-    A.ARM64_CC_LE: "(c->Z || c->N != c->V)", A.ARM64_CC_AL: "true", A.ARM64_CC_NV: "true",
++    A.ARM64_CC_EQ: "flags->Z", A.ARM64_CC_NE: "!flags->Z", A.ARM64_CC_HS: "flags->C", A.ARM64_CC_LO: "!flags->C",
++    A.ARM64_CC_MI: "flags->N", A.ARM64_CC_PL: "!flags->N", A.ARM64_CC_VS: "flags->V", A.ARM64_CC_VC: "!flags->V",
++    A.ARM64_CC_HI: "(flags->C && !flags->Z)", A.ARM64_CC_LS: "(!flags->C || flags->Z)", A.ARM64_CC_GE: "(flags->N == flags->V)",
++    A.ARM64_CC_LT: "(flags->N != flags->V)", A.ARM64_CC_GT: "(!flags->Z && flags->N == flags->V)",
++    A.ARM64_CC_LE: "(flags->Z || flags->N != flags->V)", A.ARM64_CC_AL: "true", A.ARM64_CC_NV: "true",
+ }
+ INVERT = {A.ARM64_CC_EQ: A.ARM64_CC_NE, A.ARM64_CC_NE: A.ARM64_CC_EQ, A.ARM64_CC_HS: A.ARM64_CC_LO,
+           A.ARM64_CC_LO: A.ARM64_CC_HS, A.ARM64_CC_MI: A.ARM64_CC_PL, A.ARM64_CC_PL: A.ARM64_CC_MI,
+@@ -103,14 +105,14 @@ class Reg:
+         if self.zr:
+             return "0ull" if self.bits == 64 else "0u"
+         if self.bits == 64:
+-            return f"c->x[{self.n}]"
+-        return f"uint32_t(c->x[{self.n}])"
++            return read_register(self.n)
++        return f"uint32_t({read_register(self.n)})"
+ 
+     def w(self, expr):
+         if self.zr:
+             return f"(void)({expr});"
+         if self.bits == 64:
+-            return f"c->x[{self.n}] = uint64_t({expr});"
+-        return f"c->x[{self.n}] = uint32_t({expr});"
++            return f"{write_register(self.n)} = uint64_t({expr});"
++        return f"{write_register(self.n)} = uint32_t({expr});"
+ 
+ 
+diff --git a/recomp/nxrecomp/lift/tier2/ext.py b/recomp/nxrecomp/lift/tier2/ext.py
+index 4e357fa..d38b19c 100644
+--- a/recomp/nxrecomp/lift/tier2/ext.py
++++ b/recomp/nxrecomp/lift/tier2/ext.py
+@@ -20,7 +20,7 @@ class ExtOps:
+         regs, mem, _ = self.mem_ops(ops)
+         lo, hi = self.regop(i, regs[0]), self.regop(i, regs[1])
+         t = u(lo.bits)
+-        return (f"{{ {t} lo_, hi_; nx::ldxp<{t}>(c, c->x[{Reg(i.reg_name(mem.mem.base)).n}], lo_, hi_); "
++        return (f"{{ {t} lo_, hi_; nx::ldxp<{t}>(c, {Reg(i.reg_name(mem.mem.base)).r()}, lo_, hi_); "
+                 f"{lo.w('lo_')} {hi.w('hi_')} }}")
+ 
+     i_ldxp = i_ldaxp
+@@ -29,7 +29,7 @@ class ExtOps:
+         regs, mem, _ = self.mem_ops(ops)
+         st, lo, hi = (self.regop(i, o) for o in regs[:3])
+         t = u(lo.bits)
+-        return st.w(f"nx::stxp<{t}>(c, c->x[{Reg(i.reg_name(mem.mem.base)).n}], {t}({lo.r()}), {t}({hi.r()}))")
++        return st.w(f"nx::stxp<{t}>(c, {Reg(i.reg_name(mem.mem.base)).r()}, {t}({lo.r()}), {t}({hi.r()}))")
+ 
+     i_stxp = i_stlxp
+ 
+diff --git a/recomp/nxrecomp/lift/tier2/fp.py b/recomp/nxrecomp/lift/tier2/fp.py
+index d5c9f12..af58f7c 100644
+--- a/recomp/nxrecomp/lift/tier2/fp.py
++++ b/recomp/nxrecomp/lift/tier2/fp.py
+@@ -7,7 +7,7 @@ emit.Emitter (split from emit.py, 700-line rule)."""
+ 
+ from capstone import arm64_const as A
+ 
+-from .base import VAS, Unhandled, subst, u, s  # noqa: F401
++from .base import VAS, Unhandled, subst, u, s, write_flags  # noqa: F401
+ 
+ 
+ class FpOps:
+@@ -145,14 +145,15 @@ class FpOps:
+         n = self.regop(i, ops[0])
+         b = "0.0" if ops[1].type == A.ARM64_OP_FP or (ops[1].type == A.ARM64_OP_IMM) else self.fr(self.regop(i, ops[1]))
+         ty = "float" if n.kind in ("s", "h") else "double"
+-        return f"nx::fcmp<{ty}>(c, {self.fr(n)}, {ty}({b}));"
++        return f"nx::fcmp<{ty}>({write_flags()}, {self.fr(n)}, {ty}({b}));"
+ 
+     i_fcmpe = i_fcmp
+ 
+     def i_fccmp(self, f, i, ops):
+         n, m = self.regop(i, ops[0]), self.regop(i, ops[1])
+         ty = "float" if n.kind in ("s", "h") else "double"
+-        return f"if ({self.cond(i)}) nx::fcmp<{ty}>(c, {self.fr(n)}, {self.fr(m)}); else nx::set_nzcv(c, {ops[2].imm});"
++        flags = write_flags()
++        return f"if ({self.cond(i)}) nx::fcmp<{ty}>({flags}, {self.fr(n)}, {self.fr(m)}); else nx::set_nzcv({flags}, {ops[2].imm});"
+ 
+     i_fccmpe = i_fccmp
+ 
+diff --git a/recomp/nxrecomp/lift/tier2/int.py b/recomp/nxrecomp/lift/tier2/int.py
+index 78d84f3..b743317 100644
+--- a/recomp/nxrecomp/lift/tier2/int.py
++++ b/recomp/nxrecomp/lift/tier2/int.py
+@@ -7,7 +7,7 @@ multiplies and divides, bit and byte reversal. Mixed into emit.Emitter (split fr
+ 
+ from capstone import arm64_const as A
+ 
+-from .base import B, Unhandled, u, s  # noqa: F401
++from .base import B, Unhandled, read_flags, u, s, write_flags  # noqa: F401
+ 
+ 
+ class IntOps:
+@@ -50,7 +50,7 @@ class IntOps:
+         b = self.shifted(i, ops[2], bits)
+         if setflags:
+             fn = "adds" if op == "+" else "subs"
+-            return d.w(f"nx::{fn}{bits}(c, {a}, {b})" if op == "-" else f"nx::adds{bits}(c, {a}, {b}, 0)")
++            return d.w(f"nx::{fn}{bits}({write_flags()}, {a}, {b}{', 0' if op == '+' else ''})")
+         return d.w(f"{u(bits)}({a}) {op} {b}")
+ 
+     def i_add(self, f, i, ops):
+@@ -72,12 +72,12 @@ class IntOps:
+     def i_cmp(self, f, i, ops):
+         n = self.regop(i, ops[0])
+         bits = 64 if n.bits == 64 else 32
+-        return f"nx::subs{bits}(c, {n.r()}, {self.shifted(i, ops[1], bits)});"
++        return f"nx::subs{bits}({write_flags()}, {n.r()}, {self.shifted(i, ops[1], bits)});"
+ 
+     def i_cmn(self, f, i, ops):
+         n = self.regop(i, ops[0])
+         bits = 64 if n.bits == 64 else 32
+-        return f"nx::adds{bits}(c, {n.r()}, {self.shifted(i, ops[1], bits)}, 0);"
++        return f"nx::adds{bits}({write_flags()}, {n.r()}, {self.shifted(i, ops[1], bits)}, 0);"
+ 
+     def i_neg(self, f, i, ops):
+         d = self.regop(i, ops[0])
+@@ -88,23 +88,23 @@ class IntOps:
+ 
+     def i_negs(self, f, i, ops):
+         d = self.regop(i, ops[0])
+-        return d.w(f"nx::subs{d.bits}(c, 0, {self.shifted(i, ops[1], d.bits)})")
++        return d.w(f"nx::subs{d.bits}({write_flags()}, 0, {self.shifted(i, ops[1], d.bits)})")
+ 
+     def i_adc(self, f, i, ops):
+         d = self.regop(i, ops[0])
+-        return d.w(f"{u(d.bits)}({self.regop(i, ops[1]).r()} + {self.regop(i, ops[2]).r()} + c->C)")
++        return d.w(f"{u(d.bits)}({self.regop(i, ops[1]).r()} + {self.regop(i, ops[2]).r()} + {read_flags()}->C)")
+ 
+     def i_adcs(self, f, i, ops):
+         d = self.regop(i, ops[0])
+-        return d.w(f"nx::adds{d.bits}(c, {self.regop(i, ops[1]).r()}, {self.regop(i, ops[2]).r()}, c->C)")
++        return d.w(f"nx::adds{d.bits}({write_flags()}, {self.regop(i, ops[1]).r()}, {self.regop(i, ops[2]).r()}, {read_flags()}->C)")
+ 
+     def i_sbc(self, f, i, ops):
+         d = self.regop(i, ops[0])
+-        return d.w(f"{u(d.bits)}({self.regop(i, ops[1]).r()} + {u(d.bits)}(~{self.regop(i, ops[2]).r()}) + c->C)")
++        return d.w(f"{u(d.bits)}({self.regop(i, ops[1]).r()} + {u(d.bits)}(~{self.regop(i, ops[2]).r()}) + {read_flags()}->C)")
+ 
+     def i_sbcs(self, f, i, ops):
+         d = self.regop(i, ops[0])
+-        return d.w(f"nx::adds{d.bits}(c, {self.regop(i, ops[1]).r()}, {u(d.bits)}(~{self.regop(i, ops[2]).r()}), c->C)")
++        return d.w(f"nx::adds{d.bits}({write_flags()}, {self.regop(i, ops[1]).r()}, {u(d.bits)}(~{self.regop(i, ops[2]).r()}), {read_flags()}->C)")
+ 
+     def logic(self, i, ops, expr, setflags=False, invert=False):
+         d = self.regop(i, ops[0])
+@@ -117,7 +117,7 @@ class IntOps:
+             b = f"{u(bits)}(~{b})"
+         v = f"{u(bits)}({expr.format(a=a, b=b)})"
+         if setflags:
+-            return f"{{ {u(bits)} r = {v}; nx::logic{bits}(c, r); {d.w('r')} }}"
++            return f"{{ {u(bits)} r = {v}; nx::logic{bits}({write_flags()}, r); {d.w('r')} }}"
+         return d.w(v)
+ 
+     def i_and(self, f, i, ops):
+@@ -161,7 +161,7 @@ class IntOps:
+     def i_tst(self, f, i, ops):
+         n = self.regop(i, ops[0])
+         bits = n.bits
+-        return f"nx::logic{bits}(c, {u(bits)}({n.r()} & {self.shifted(i, ops[1], bits)}));"
++        return f"nx::logic{bits}({write_flags()}, {u(bits)}({n.r()} & {self.shifted(i, ops[1], bits)}));"
+ 
+     def i_mvn(self, f, i, ops):
+         d = self.regop(i, ops[0])
+@@ -304,7 +304,8 @@ class IntOps:
+         n = self.regop(i, ops[0])
+         bits = n.bits
+         b = self.shifted(i, ops[1], bits)
+-        return f"if ({self.cond(i)}) nx::{fn}{bits}(c, {n.r()}, {b}{', 0' if fn == 'adds' else ''}); else nx::set_nzcv(c, {ops[2].imm});"
++        flags = write_flags()
++        return f"if ({self.cond(i)}) nx::{fn}{bits}({flags}, {n.r()}, {b}{', 0' if fn == 'adds' else ''}); else nx::set_nzcv({flags}, {ops[2].imm});"
+ 
+     def i_ccmp(self, f, i, ops):
+         return self.ccmp(i, ops, "subs")
+diff --git a/recomp/nxrecomp/lift/tier2/lse.py b/recomp/nxrecomp/lift/tier2/lse.py
+index 6f654d0..15f7419 100644
+--- a/recomp/nxrecomp/lift/tier2/lse.py
++++ b/recomp/nxrecomp/lift/tier2/lse.py
+@@ -26,7 +26,7 @@ class LseOps:
+         base, size = m.group(1), m.group(3)
+         regs, mem, _ = self.mem_ops(ops)
+         rs = [self.regop(i, o) for o in regs]
+-        addr = f"c->x[{Reg(i.reg_name(mem.mem.base)).n}]"
++        addr = Reg(i.reg_name(mem.mem.base)).r()
+         bits = {"b": 8, "h": 16}.get(size, rs[0].bits)
+         t = u(bits)
+         if base == "casp":  # casp x0, x1, x2, x3, [x4]: compare (x0, x1), store (x2, x3), old value to (x0, x1)
+diff --git a/recomp/nxrecomp/lift/tier2/misc.py b/recomp/nxrecomp/lift/tier2/misc.py
+index 2026ea6..ee75abf 100644
+--- a/recomp/nxrecomp/lift/tier2/misc.py
++++ b/recomp/nxrecomp/lift/tier2/misc.py
+@@ -6,7 +6,7 @@ import struct
+ 
+ from capstone import arm64_const as A
+ 
+-from .base import B, CC, VAS, Reg, Unhandled, subst, u, s  # noqa: F401
++from .base import B, CC, VAS, Reg, Unhandled, read_flags, subst, u, s, write_flags  # noqa: F401
+ 
+ 
+ class MiscOps:
+@@ -46,12 +46,13 @@ class MiscOps:
+         return f"{u(bits)}({v})"
+ 
+     def cond(self, i):
++        read_flags()
+         return CC[i.cc]
+ 
+     def address(self, i, memo, after):
+         """Returns (address expression, statement to run after the access for writeback)."""
+         base = Reg(i.reg_name(memo.mem.base))
+-        bexpr = f"c->x[{base.n}]"
++        bexpr = base.r()
+         idx = ""
+         if memo.mem.index:
+             ir = Reg(i.reg_name(memo.mem.index))
+@@ -73,10 +74,10 @@ class MiscOps:
+             elif after.type == A.ARM64_OP_REG:
+                 post = Reg(i.reg_name(after.reg)).r()
+         if post is not None:  # post-index (capstone does not always flag writeback for structured ld/st)
+-            return bexpr + idx, f"c->x[{base.n}] += {post};"
++            return bexpr + idx, f"{bexpr} += {post};"
+         a = f"{bexpr}{idx} + {disp & 0xFFFFFFFFFFFFFFFF:#x}ull" if disp else bexpr + idx
+         if i.writeback:
+-            return a, f"c->x[{base.n}] = a;"
++            return a, f"{bexpr} = a;"
+         return a, ""
+ 
+     # ---- function ---------------------------------------------------------------------------------------
+@@ -98,7 +99,7 @@ class MiscOps:
+     def i_dc(self, f, i, ops):
+         if "zva" in i.op_str:  # zero a 64-byte block (DCZID_EL0 reports 64)
+             r = Reg(i.op_str.split(",")[1].strip())
+-            return f"std::memset(reinterpret_cast<void*>(c->x[{r.n}] & ~63ull), 0, 64);"
++            return f"std::memset(reinterpret_cast<void*>({r.r()} & ~63ull), 0, 64);"
+         return ";"  # cache maintenance
+ 
+     i_ic = i_nop
+@@ -156,11 +157,11 @@ class MiscOps:
+ 
+     def i_ngc(self, f, i, ops):
+         d = self.regop(i, ops[0])
+-        return d.w(f"{u(d.bits)}({u(d.bits)}(~{self.regop(i, ops[1]).r()}) + c->C)")
++        return d.w(f"{u(d.bits)}({u(d.bits)}(~{self.regop(i, ops[1]).r()}) + {read_flags()}->C)")
+ 
+     def i_ngcs(self, f, i, ops):
+         d = self.regop(i, ops[0])
+-        return d.w(f"nx::adds{d.bits}(c, 0, {u(d.bits)}(~{self.regop(i, ops[1]).r()}), c->C)")
++        return d.w(f"nx::adds{d.bits}({write_flags()}, 0, {u(d.bits)}(~{self.regop(i, ops[1]).r()}), {read_flags()}->C)")
+ 
+     def mem_ops(self, ops):
+         """(register operands, mem operand, trailing post-index operand)."""
+@@ -291,13 +292,13 @@ class MiscOps:
+         regs, mem, _ = self.mem_ops(ops)
+         d = self.regop(i, regs[0])
+         sz = size or d.bits // 8
+-        return d.w(f"nx::ld_acq<{u(sz * 8)}>(c->x[{Reg(i.reg_name(mem.mem.base)).n}])")
++        return d.w(f"nx::ld_acq<{u(sz * 8)}>({Reg(i.reg_name(mem.mem.base)).r()})")
+ 
+     def rel(self, i, ops, size):
+         regs, mem, _ = self.mem_ops(ops)
+         r = self.regop(i, regs[0])
+         sz = size or r.bits // 8
+-        return f"nx::st_rel<{u(sz * 8)}>(c->x[{Reg(i.reg_name(mem.mem.base)).n}], {u(sz * 8)}({r.r()}));"
++        return f"nx::st_rel<{u(sz * 8)}>({Reg(i.reg_name(mem.mem.base)).r()}, {u(sz * 8)}({r.r()}));"
+ 
+     def i_ldar(self, f, i, ops):
+         return self.acq(i, ops, None)
+@@ -321,13 +322,13 @@ class MiscOps:
+         regs, mem, _ = self.mem_ops(ops)
+         d = self.regop(i, regs[0])
+         sz = size or d.bits // 8
+-        return d.w(f"nx::ldxr<{u(sz * 8)}>(c, c->x[{Reg(i.reg_name(mem.mem.base)).n}])")
++        return d.w(f"nx::ldxr<{u(sz * 8)}>(c, {Reg(i.reg_name(mem.mem.base)).r()})")
+ 
+     def stx(self, i, ops, size):
+         regs, mem, _ = self.mem_ops(ops)
+         st, r = self.regop(i, regs[0]), self.regop(i, regs[1])
+         sz = size or r.bits // 8
+-        return st.w(f"nx::stxr<{u(sz * 8)}>(c, c->x[{Reg(i.reg_name(mem.mem.base)).n}], {u(sz * 8)}({r.r()}))")
++        return st.w(f"nx::stxr<{u(sz * 8)}>(c, {Reg(i.reg_name(mem.mem.base)).r()}, {u(sz * 8)}({r.r()}))")
+ 
+     def i_ldaxr(self, f, i, ops):
+         return self.ldx(i, ops, None)
+diff --git a/recomp/nxrecomp/lift/tier2/vldst.py b/recomp/nxrecomp/lift/tier2/vldst.py
+index 7b115bc..d5544ba 100644
+--- a/recomp/nxrecomp/lift/tier2/vldst.py
++++ b/recomp/nxrecomp/lift/tier2/vldst.py
+@@ -22,8 +22,8 @@ class VecLdSt:
+         if i.writeback and after is None:
+             # Immediate post-index: capstone drops the operand; it always equals the bytes transferred.
+             per_reg = bits // 8 if (o0.vector_index != -1 or replicate) else bits * lanes // 8
+-            wb = f"c->x[{Reg(i.reg_name(mem.mem.base)).n}] += {per_reg * len(rs)};"
+-            a = f"c->x[{Reg(i.reg_name(mem.mem.base)).n}]"
++            a = Reg(i.reg_name(mem.mem.base)).r()
++            wb = f"{a} += {per_reg * len(rs)};"
+         parts = [f"uint64_t a = {a};"]
+         esz = bits // 8
+         lane_m = re.search(r"\}\[(\d+)\]", i.op_str)  # capstone omits the lane index on multi-register lists
+diff --git a/recomp/nxrecomp/lift/tier2/x_ldst.py b/recomp/nxrecomp/lift/tier2/x_ldst.py
+index 3bfa7cb..ca5bcca 100644
+--- a/recomp/nxrecomp/lift/tier2/x_ldst.py
++++ b/recomp/nxrecomp/lift/tier2/x_ldst.py
+@@ -59,8 +59,7 @@ class XLdst:
+             total = nr * (dsz if mode == "il" else es)
+         regn = [r.n for r in rs]
+ 
+-        base = Reg(i.reg_name(mem.mem.base))
+-        bn = base.n
++        base = Reg(i.reg_name(mem.mem.base)).r()
+         # Capstone drops the post-index operand for LDnR and single-lane LD3/ST3 (it keeps it for the others), so the
+         # writeback is read from the text: "], #imm" or "], xm"; Rm = XZR is the immediate form.
+         wb = None
+@@ -70,13 +69,13 @@ class XLdst:
+             if tok.startswith("#"):
+                 if int(tok[1:], 0) != total:
+                     raise Unhandled("post-index amount")
+-                wb = f"c->x[{bn}] += {total}ull;"
++                wb = f"{base} += {total}ull;"
+             elif tok in ("xzr", "wzr"):
+-                wb = f"c->x[{bn}] += {total}ull;"
++                wb = f"{base} += {total}ull;"
+             else:
+-                wb = f"c->x[{bn}] += {Reg(tok).r()};"
++                wb = f"{base} += {Reg(tok).r()};"
+ 
+-        p = [f"uint64_t a = c->x[{bn}];"]
++        p = [f"uint64_t a = {base};"]
+         if store:
+             if mode == "seq":
+                 for k in range(nr):
+diff --git a/recomp/nxrecomp/program.py b/recomp/nxrecomp/program.py
+index f316874..fd46a18 100644
+--- a/recomp/nxrecomp/program.py
++++ b/recomp/nxrecomp/program.py
+@@ -25,6 +25,8 @@ import time
+ from .image import Image
+ from .lift import Lifter, Fn, Unimpl, bits, sext
+ from . import eh as ehmod
++from . import temporaries
++from .temporaries import read_register, write_flags, write_register
+ 
+ GEN_HEADER = '/* generated by nxrecomp -- do not edit */\n#include <nxrecomp/cxx.h>\n#include "funcs.h"\n\n'
+ 
+@@ -251,24 +253,25 @@ def load_census(path):
+ 
+ def dynimm_stmt(w, pc):
+     """The instruction at pc with its immediate fetched from guest memory (add/sub immediate, movz, movn)."""
++    temporaries.step.start()
+     sf, rd, rn = bits(w, 31, 31), bits(w, 4, 0), bits(w, 9, 5)
+     T = 'uint64_t' if sf else 'uint32_t'
+     if bits(w, 28, 23) == 0x22:                              # add / sub (immediate)
+         fetch = 'uint32_t w_ = rd32(0x%xULL); uint64_t i_ = ((w_ >> 10) & 0xfff) << (((w_ >> 22) & 1) ? 12 : 0);' % pc
+-        a = 'c->x[%d]' % rn
++        a = read_register(rn)
+         if bits(w, 29, 29):                                  # adds / subs: flags
+             sub = bits(w, 30, 30)
+-            return ('{ %s %s r_ = adds%d(c, (%s)%s, %s, %d); %s }'
+-                    % (fetch, T, 64 if sf else 32, T, a, ('~(%s)i_' % T) if sub else '(%s)i_' % T, sub,
+-                       ('c->x[%d] = r_;' % rd) if rd != 31 else ''))
++            return ('{ %s %s r_ = adds%d(%s, (%s)%s, %s, %d); %s }'
++                    % (fetch, T, 64 if sf else 32, write_flags(), T, a, ('~(%s)i_' % T) if sub else '(%s)i_' % T, sub,
++                       ('%s = r_;' % write_register(rd)) if rd != 31 else ''))
+         op = '-' if bits(w, 30, 30) else '+'
+-        return '{ %s c->x[%d] = (%s)(%s %s i_); }' % (fetch, rd, T, a, op)
++        return '{ %s %s = (%s)(%s %s i_); }' % (fetch, write_register(rd), T, a, op)
+     if bits(w, 28, 23) == 0x25 and bits(w, 30, 29) in (0, 2):  # movn / movz
+         neg = bits(w, 30, 29) == 0
+         if rd == 31:
+             return ';'
+-        return ('{ uint32_t w_ = rd32(0x%xULL); uint64_t i_ = (uint64_t)((w_ >> 5) & 0xffff) << (16 * ((w_ >> 21) & 3)); c->x[%d] = (%s)(%s); }'
+-                % (pc, rd, T, '~i_' if neg else 'i_'))
++        return ('{ uint32_t w_ = rd32(0x%xULL); uint64_t i_ = (uint64_t)((w_ >> 5) & 0xffff) << (16 * ((w_ >> 21) & 3)); %s = (%s)(%s); }'
++                % (pc, write_register(rd), T, '~i_' if neg else 'i_'))
+     raise Unimpl('dynimm: not an add/sub immediate, movz or movn')
+ 
+ 
+@@ -450,20 +453,24 @@ class Env:
+ TAILS = ('return;', 'goto', '{ jt', '{ f_', '{ h_', '{ call_indirect', 'switch (', '{ nx_')
+ 
+ 
+-def lift_function(env, entry):
+-    """-> (text, instruction count, [(pc, word, reason)], [(pad, entry)])."""
++def lift_function(env, entry, has_local_temporaries=None):
++    """-> (text, instruction count, [(pc, word, reason)], [(pad, entry)], temporaries.Facts).
++    has_local_temporaries: None while the module is scanned; the Facts of all functions decide it (temporaries.py)."""
+     img = env.img
+     if env.full and env.plt_entry(entry):
+         sym, shndx, value = env.plt_entry(entry)
+         if shndx:                                    # symbol defined inside this module
+             tgt = env.base + value
+             env.wanted.setdefault(tgt, None)
+-            return 'void f_%x(Ctx *__restrict c) { f_%x(c); }' % (entry, tgt), 0, [], []
++            facts = temporaries.Facts(0, 0, {tgt: temporaries.TEMPORARIES}, False)
++            return 'void f_%x(Ctx *__restrict c) { f_%x(c); }' % (entry, tgt), 0, [], [], facts
+         env.imports.add(env.plt_symbol(entry))
+-        return 'void f_%x(Ctx *__restrict c) { host_import(c, NX_IMPORT_ID(%d, %d)); }' % (entry, env.module_index, sym), 0, [], []
++        facts = temporaries.Facts(0, 0, {}, False)
++        return 'void f_%x(Ctx *__restrict c) { host_import(c, NX_IMPORT_ID(%d, %d)); }' % (entry, env.module_index, sym), 0, [], [], facts
+     end = env.extent(entry)
+     fn = Lifter(entry, end, env)
+     lines, bad = [], []
++    steps, used, has_hook = {}, 0, entry in env.sites['entryhook']
+     pc = entry
+     while pc < end:
+         w = env.word(pc)
+@@ -475,6 +482,9 @@ def lift_function(env, entry):
+         except Unimpl as e:
+             stmt = 'guest_unimpl(0x%xULL, 0x%08xU, "%s");' % (pc, w, str(e).replace('"', "'"))
+             bad.append((pc, w, str(e)))
++        step = temporaries.step
++        steps[pc] = (step.read, step.written, step.jumps, step.calls, step.leaves, not stmt.startswith(TAILS))
++        used |= step.read | step.written
+         pre = ''
+         if pc in env.counters:                     # the game's time first: the census then measures the converted value
+             pre += env.counters[pc] + ' '
+@@ -485,6 +495,7 @@ def lift_function(env, entry):
+         if pc in env.sites['midhook'] and pc != entry:
+             pre += 'if (nx_site_midhook(c, 0x%xULL)) return; ' % pc
+         if pre:
++            has_hook = True
+             stmt = '{ %s%s }' % (pre, stmt)
+         lines.append((pc, stmt))
+         pc += 4
+@@ -497,6 +508,9 @@ def lift_function(env, entry):
+         cold = '__attribute__((noinline)) '
+     out = ['%svoid %s_%x(Ctx *__restrict c%s) {' % (cold, 'u' if two else 'f', entry, ', uint64_t rp' if two else ''),
+            '  c->fn = 0x%xULL;' % entry]
++    declarations = temporaries.declare(used, has_local_temporaries)
++    if declarations:
++        out.append('  ' + declarations)
+     if entry in env.sites['entryhook']:
+         out.append('  if (nx_hook_entry(c, 0x%xULL)) return;' % entry)
+     if fn.has_br_fallback:
+@@ -527,7 +541,10 @@ def lift_function(env, entry):
+     out.append('}')
+     if two:
+         out.append('void f_%x(Ctx *__restrict c) { %s }' % (entry, 'nx_catch_call(c, u_%x);' % entry if entry in env.catchers else 'u_%x(c, 0);' % entry))
+-    return '\n'.join(out), len(lines), bad, [(lp, entry) for lp in pads]
++    facts = None
++    if has_local_temporaries is None:
++        facts = temporaries.follow(entry, pads, steps, has_hook or fn.has_br_fallback)
++    return '\n'.join(out), len(lines), bad, [(lp, entry) for lp in pads], facts
+ 
+ 
+ # ---------------------------------------------------------------------------------------------------- whole module
+@@ -587,19 +604,21 @@ def _worker_scan(entries):
+     env = _worker_env
+     env.wanted = collections.OrderedDict()
+     total = bad = 0
++    facts = {}
+     for a in entries:
+-        _, n, b, _ = lift_function(env, a)
++        _, n, b, _, facts[a] = lift_function(env, a)
+         total += n
+         bad += len(b)
+-    return total, bad, list(env.wanted)
++    return total, bad, list(env.wanted), facts
+ 
+ 
+ def _worker_text(entries):
++    """entries: [(entry, whether its temporaries are local variables)]."""
+     env = _worker_env
+     env.wanted = collections.OrderedDict()
+     texts, resume, insns = [], [], 0
+-    for a in entries:
+-        t, n, _, r = lift_function(env, a)
++    for a, is_local in entries:
++        t, n, _, r, _ = lift_function(env, a, is_local)
+         texts.append(t)
+         resume += r
+         insns += n
+@@ -655,13 +674,15 @@ def lift_module(spec, outdir, jobs=8, shards=0, bucket=0xC000, log=print):
+     try:
+         mapper = pool.imap_unordered if pool else map
+         # discovery: lifting finds branch targets that are not listed functions (tail calls, fall-through ends)
++        facts = {}
+         while pending:
+             pending.sort()
+             parts = [pending[i:i + 400] for i in range(0, len(pending), 400)]
+             new = set()
+-            for n, b, wanted in mapper(_worker_scan, parts):
++            for n, b, wanted, scanned in mapper(_worker_scan, parts):
+                 total += n
+                 bad += b
++                facts.update(scanned)
+                 new.update(w for w in wanted if w not in known and env.text_lo <= w < env.text_hi)
+             all_funcs += pending
+             log('discovery: %d functions, %d extra branch targets  (%.1fs)' % (len(pending), len(new), time.time() - t0))
+@@ -671,6 +692,8 @@ def lift_module(spec, outdir, jobs=8, shards=0, bucket=0xC000, log=print):
+                     env.ends[w] = env.extent(w)          # extent by next start, as a worker would compute it
+             pending = list(new)
+         all_funcs.sort()
++        in_memory = temporaries.choose_in_memory(facts)
++        log('temporaries: local in %d functions, in the context in %d  (%.1fs)' % (len(all_funcs) - len(in_memory), len(in_memory), time.time() - t0))
+         # workers must know the new entries too (their extents are by the next start): rebuild the spec
+         if len(all_funcs) != len(starts):
+             spec['ends'] = {a: env.ends.get(a, env.extent(a)) for a in all_funcs}
+@@ -700,7 +723,7 @@ def lift_module(spec, outdir, jobs=8, shards=0, bucket=0xC000, log=print):
+             names = {k: 'c_%04x.cpp' % k for k in groups}
+         jobs_list = [(k, v) for k, v in groups.items()]
+         resume, files, changed, insns = [], [], 0, 0
+-        for (k, entries), (text, res, n) in zip(jobs_list, map_ordered(pool, _worker_text, [v for _, v in jobs_list])):
++        for (k, entries), (text, res, n) in zip(jobs_list, map_ordered(pool, _worker_text, [[(a, a not in in_memory) for a in v] for _, v in jobs_list])):
+             resume += res
+             insns += n
+             content = GEN_HEADER + text + '\n'
+diff --git a/recomp/nxrecomp/temporaries.py b/recomp/nxrecomp/temporaries.py
+new file mode 100644
+index 0000000..3214ec9
+--- /dev/null
++++ b/recomp/nxrecomp/temporaries.py
+@@ -0,0 +1,132 @@
++# SPDX-License-Identifier: GPL-3.0-or-later
++"""Temporary registers as local variables of a lifted function.
++
++By the AArch64 calling convention x9 to x15 and the flags hold nothing across a call, so a lifted function can keep them in local variables
++and the compiler in host registers. Every statement names them the same way (`x9`, `flags`); the declarations at the top of the function
++decide whether that is a local variable or the register in Ctx.
++
++They stay in Ctx where another function sees them:
++  * a function that reads one before writing it (hand-written code, a function split by a mid-function hook) and the functions that call it;
++  * a function that reads one after a call without writing it again, and the functions it calls;
++  * a function with a site: hooks read and write all registers in the middle of a function;
++  * a function with an unresolved indirect branch, whose paths aren't known.
++"""
++import collections
++
++REGISTERS = tuple(range(9, 16))
++FLAGS = 1 << 32
++TEMPORARIES = sum(1 << n for n in REGISTERS) | FLAGS
++AFTER_CALL = 40                       # shift of the bits "still holds what a call left behind"
++
++
++class Step:
++    """What the statement of one instruction does, recorded while it is written."""
++
++    def __init__(self):
++        self.start()
++
++    def start(self):
++        self.read = self.written = 0
++        self.jumps, self.calls, self.leaves = [], [], []       # in the function; calls that return (None: indirect); tail calls
++
++
++step = Step()
++
++
++def name_register(n):
++    return 'x%d' % n if n in REGISTERS else 'c->x[%d]' % n
++
++
++def read_register(n):
++    step.read |= 1 << n
++    return name_register(n)
++
++
++def write_register(n):
++    step.written |= 1 << n
++    return name_register(n)
++
++
++def read_flags():
++    step.read |= FLAGS
++    return 'flags'
++
++
++def write_flags():
++    step.written |= FLAGS
++    return 'flags'
++
++
++def declare(used, is_local):
++    """The declarations of the temporaries in the mask `used`, or ''."""
++    registers = [n for n in REGISTERS if used >> n & 1]
++    lines = []
++    if registers and is_local:
++        lines.append('uint64_t %s;' % ', '.join('x%d = 0' % n for n in registers))
++    elif registers:
++        lines.append('uint64_t %s;' % ', '.join('&x%d = c->x[%d]' % (n, n) for n in registers))
++    if used & FLAGS and is_local:
++        lines.append('NxFlags local_flags = {}, *const flags = &local_flags;')
++    elif used & FLAGS:
++        lines.append('NxFlags *const flags = &c->flags;')
++    return ' '.join(lines)
++
++
++# from_callers: temporaries read before they are written; after_calls: the same after a call;
++# passes: callee -> temporaries that still hold what the function was entered with
++Facts = collections.namedtuple('Facts', 'from_callers after_calls passes is_fixed')
++
++
++def follow(entry, pads, steps, is_fixed):
++    """Follow every path through a function. steps: {address: (read, written, jumps, calls, leaves, continues)}."""
++    states = dict.fromkeys(pads, TEMPORARIES << AFTER_CALL)
++    states[entry] = states.get(entry, 0) | TEMPORARIES
++    pending = list(states)
++    outside_reads = 0
++    passes = {}
++    while pending:
++        pc = pending.pop()
++        read, written, jumps, calls, leaves, continues = steps[pc]
++        state = states[pc]
++        outside_reads |= state & (read | read << AFTER_CALL)
++        state &= ~(written | written << AFTER_CALL)
++        next_pcs = list(jumps)
++        if continues and pc + 4 in steps:
++            next_pcs.append(pc + 4)
++        elif continues:
++            leaves = leaves + [pc + 4]
++        for callee in calls + leaves:
++            passes[callee] = passes.get(callee, 0) | state & TEMPORARIES
++        if calls:
++            state = TEMPORARIES << AFTER_CALL
++        for next_pc in next_pcs:
++            before = states.get(next_pc)
++            if before is None or state & ~before:
++                states[next_pc] = state | (before or 0)
++                pending.append(next_pc)
++    return Facts(outside_reads & TEMPORARIES, outside_reads >> AFTER_CALL, passes, is_fixed)
++
++
++def choose_in_memory(facts):
++    """Entries of the functions whose temporaries stay in Ctx. facts: {entry: Facts}."""
++    reading = {entry: found.from_callers for entry, found in facts.items() if found.from_callers}
++    is_growing = bool(reading)
++    while is_growing:
++        is_growing = False
++        for entry, found in facts.items():
++            through = 0
++            for callee, passed in found.passes.items():
++                through |= passed & reading.get(callee, 0)
++            if through & ~reading.get(entry, 0):
++                reading[entry] = reading.get(entry, 0) | through
++                is_growing = True
++    in_memory = set(reading)
++    in_memory.update(entry for entry, found in facts.items() if found.is_fixed or not reading.keys().isdisjoint(found.passes))
++    left_behind = [entry for entry, found in facts.items() if found.after_calls]
++    while left_behind:
++        entry = left_behind.pop()
++        in_memory.add(entry)
++        for callee in facts[entry].passes:
++            if callee in facts and callee not in in_memory:
++                left_behind.append(callee)
++    return in_memory

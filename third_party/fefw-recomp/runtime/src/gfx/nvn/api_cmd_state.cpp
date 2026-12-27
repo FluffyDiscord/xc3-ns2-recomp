@@ -22,6 +22,7 @@
 #include "nxrt/nvn_backend.h"
 #include "nvn_cmd.h"
 #include "nvn_gpu.h"
+#include "nvn_replay_ahead.h"
 #include "nvn_impl.h"
 
 namespace nxrt::nvn::be { extern std::atomic<bool> g_tex_prep_on; }
@@ -376,6 +377,7 @@ void nvnCommandBufferSetRenderTargets(NVNcommandBuffer* c, int count, const NVNt
         const Texture* c0 = (p.count > 0) ? p.color[0].tex : nullptr;
         g_target_hook(c0 ? c0->b.width : 0, c0 ? c0->b.height : 0, c0 ? c0->is_display : false);
     }
+    if (CommandBuffer* cb = cb_of(c)) prepare_recorded_part(*cb);
     with_rec(c, [&](CmdList& l) {
         for (uint32_t i = 0; i < p.count; ++i) l.hold(p.color[i].tex);
         l.hold(p.depth.tex);
@@ -401,6 +403,15 @@ void nvnCommandBufferBindSeparateTextures(NVNcommandBuffer*, NVNshaderStage, int
 void nvnCommandBufferBindSeparateSamplers(NVNcommandBuffer*, NVNshaderStage, int, int, const NVNseparateSamplerHandle*) {}
 
 }  // namespace
+
+void bind_textures(void* command_buffer, uint32_t stage, uint32_t first_slot, uint32_t count, const TextureWithSampler* textures) {
+    uint64_t handles[256];
+    const uint32_t handle_count = std::min<uint32_t>(count, 256);
+    for (uint32_t i = 0; i < handle_count; ++i)
+        handles[i] = make_texture_handle(static_cast<uint32_t>(textures[i].texture_id), static_cast<uint32_t>(textures[i].sampler_id));
+    emit_handles(static_cast<NVNcommandBuffer*>(command_buffer), Op::BindTextures, static_cast<NVNshaderStage>(stage), static_cast<int>(first_slot),
+                 static_cast<int>(handle_count), handles);
+}
 
 void register_api_cmd_state() {
     NVN_REG(nvnCommandBufferBindBlendState);
