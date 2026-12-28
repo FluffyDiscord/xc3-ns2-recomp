@@ -55,7 +55,7 @@ struct ProgLayout {
     std::vector<uint32_t> prep_tex_idx;         // indices into `bindings` for STORAGE_IMAGE + COMBINED_IMAGE_SAMPLER (fast prepare_textures)
     bool has_sampler = false;                   // some binding is a combined image sampler (feedback_prepare can skip the others)
     bool has_sampler_3d = false;                // some binding is a 3D combined image sampler (vol3d_prepare skips all others in O(1))
-    bool has_storage_writes = false;            // some binding is a storage buffer or storage image
+    bool has_storage_writes = false;            // some binding is a storage buffer or storage image that a shader writes
     bool uses_support_buffer = false;           // some binding uses NvnSource::SupportBuffer
     bool has_set[5] = {};
     VkShaderStageFlags push_stages = 0;         // push constant range [0, push_bytes) of generated stages (ShaderInfo::push_bytes); 0 = none

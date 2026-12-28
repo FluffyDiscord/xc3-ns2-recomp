@@ -157,7 +157,7 @@ uint16_t g_ubo_dirty_mask[6] = {0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF};
 uint64_t g_ubo_bind_gen = 1;       // bumped on UBO binds; fb_memo ignores it for the layouts with !has_handle_in_ubo
 bool g_pending_write_mem = false;  // one or more do_write_memory (vkCmdUpdateBuffer) writes awaiting narrow transfer_post_barrier
 uint64_t g_wm_last_addr = 0, g_wm_last_size = 0;
-// [nvn] pass_barriers = tracked (S38). A pass whose draws can only have written its attachments (no storage buffers or images, no stream-out)
+// [nvn] pass_barriers = tracked (S38). A pass whose draws can only have written its attachments (no writes to storage buffers or images, no stream-out)
 // does not end with a barrier: its written attachments are remembered here, and the next command that could depend on them gets one. A
 // layout change of such an image is that barrier for the image (narrow masks, set_narrow_barriers); a later pass that renders to it again in
 // the same layout, and every command other than a pass or a layout change, get a full barrier first (end_pass).
@@ -166,7 +166,7 @@ std::vector<PendingWrite> g_pending;
 bool g_tracked = false;         // this submission uses tracked barriers
 bool g_owes_barrier = false;    // a game barrier recorded less than a full barrier: the next draw that writes memory waits for the reads before it
 bool g_pass_unsafe = false;     // a draw of the open pass may write memory other than its attachments
-bool g_prog_writes = false;     // the bound program has storage buffer or storage image bindings
+bool g_prog_writes = false;     // the bound program writes a storage buffer or storage image
 bool g_mirror_stale = false;    // a GPU write made pages of a pool copy stale while a draw was being set up: bind again at the next draw
 
 uint32_t g_pass_draws = 0;      // draws recorded in the open pass (GPU pass profiler)
@@ -372,7 +372,8 @@ uint64_t g_earlyz_draws = 0;        // draws emulated this session (trace summar
 // colour IS gated by the test, so the list holds what the console's list holds, and the mask can simply be derived from it again:
 //   mask = OR over the four slots of (flag == 0xff) ? 1 << (index & 31) : 0
 // which is exactly the inverse of the shader's imageStore. One compute dispatch per list draw (640x360, a few microseconds); the
-// pass is closed and reopened around it.
+// pass is closed and reopened around it. Shaders that only read the mask need none of this: XC3 NS2's draws write it as their second
+// color target, which the test gates like the list.
 Ref<Texture> g_earlyz_mask_tex;     // the storage image this draw registers in (the pass's mask)
 bool g_earlyz_mask_ready = false;   // the current draw is a list draw: rebuild after it
 uint64_t g_earlyz_mask_draws = 0;
@@ -1271,6 +1272,13 @@ bool pending_conflict(const Target& part, VkImageLayout layout) {
     return false;
 }
 
+// An attachment that was also bound as a storage image stays GENERAL: a later draw can read it as an image without a layout change.
+bool can_read_pending_as_image() {
+    return std::any_of(g_pending.begin(), g_pending.end(), [](const PendingWrite& w) {
+        return w.layout == VK_IMAGE_LAYOUT_GENERAL && tex_layout(w.tex.get()) == VK_IMAGE_LAYOUT_GENERAL;
+    });
+}
+
 // The draw's colour state asks for a logic op. Vulkan only defines logic operations on integer attachments, so an integer target is
 // rendered through its own format then and the fragment shader is patched to write that integer type bit-exactly (HANDOVER 35).
 bool logic_op_active() { return S.color.logic_op != 0 && S.color.logic_op != NVN_LOGIC_OP_COPY && device().features().logic_op; }
@@ -1479,8 +1487,9 @@ bool ensure_pass(bool depth_ro = false, bool writes = false, bool depth_general 
     const uint32_t cf = matched ? (P.color_feedback | color_feedback) : color_feedback;
     end_pass(true);
     flush_write_mem_barrier();
-    if (!g_pending.empty()) {
-        bool conflict = false;
+    const bool is_target_read_as_image = color_general != 0;   // an earlier pass may have read it the same way: no layout change waits for that read
+    if (is_target_read_as_image || !g_pending.empty()) {
+        bool conflict = is_target_read_as_image || can_read_pending_as_image();
         for (uint32_t i = 0; i < S.ncolor && !conflict; ++i) {
             const VkImageLayout want_cl = (color_general >> i & 1u) ? VK_IMAGE_LAYOUT_GENERAL
                 : ((cf >> i & 1u) ? VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
@@ -1490,13 +1499,14 @@ bool ensure_pass(bool depth_ro = false, bool writes = false, bool depth_general 
             conflict = pending_conflict(make_target(S.depth_tex.get(), S.depth_view, S.depth_has_view), depth_pass_layout(depth_ro, depth_general));
         if (conflict) {
             VkMemoryBarrier2 mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
-            mb.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
-            mb.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-            mb.dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+            // the storage writes are those of ordered draws into the copies of their targets
+            mb.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
                               VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+            mb.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+            mb.dstStageMask = mb.srcStageMask;
             mb.dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
                                VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
-                               VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+                               VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
             VkDependencyInfo di = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
             di.memoryBarrierCount = 1;
             di.pMemoryBarriers = &mb;
@@ -2764,8 +2774,8 @@ void prepare_textures(const ProgLayout& pl) {
                               [&](Texture* t) { return std::any_of(g_storage_bound.begin(), g_storage_bound.end(), [&](Texture* s) { return shares_image(t, s); }); }),
                need.end());
     // [gfx] render_scale: a draw that writes an unscaled storage image writes it at its own pixel (imageStore coordinates are not scaled),
-    // so its render targets go back to 1 as well and the two stay texel for texel. XC3 NS2's light list: the list (RG32UI, a colour
-    // target) and the registration mask (R32UI, a storage image) are rebuilt into each other (earlyz_mask) and read together; a list at
+    // so its render targets go back to 1 as well and the two stay texel for texel. A light list (RG32UI, a colour target) and the
+    // registration mask its draws write (R32UI, a storage image) are rebuilt into each other (earlyz_mask) and read together; a list at
     // 2x beside a mask at 1x put every other tile's lights in the wrong place (a dot grid over the shadows).
     if (written_gfx && render_scale() != 1.0f) {
         Texture* ts[9];
@@ -7651,7 +7661,19 @@ bool ensure_rep_scratch() {
     return made == VK_SUCCESS;
 }
 
-// Leaves the sum of every range in g_rep_scratch, 8 bytes per slot, at the range's first slot. Outside a pass.
+void make_visible(VkPipelineStageFlags2 written_by, VkAccessFlags2 writes, VkPipelineStageFlags2 used_by, VkAccessFlags2 uses) {
+    VkMemoryBarrier2 written = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    written.srcStageMask = written_by;
+    written.srcAccessMask = writes;
+    written.dstStageMask = used_by;
+    written.dstAccessMask = uses;
+    VkDependencyInfo dependency = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    dependency.memoryBarrierCount = 1;
+    dependency.pMemoryBarriers = &written;
+    vkCmdPipelineBarrier2(F->cb, &dependency);
+}
+
+// Leaves the sum of every range in g_rep_scratch, 8 bytes per slot, at the range's first slot, ready for transfers. Outside a pass.
 bool sum_sample_queries(const std::vector<QueryRange>& ranges) {
     if (!ensure_rep_scratch() || !g_sum_samples.init()) return false;
     const VkDescriptorSet set = F->alloc_set(g_sum_samples.set_layout);
@@ -7673,14 +7695,16 @@ bool sum_sample_queries(const std::vector<QueryRange>& ranges) {
         copy_results(range.first, before_ring_end);
         copy_results(0, range.count - before_ring_end);
     }
-    memory_barrier(F->cb);
+    make_visible(VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
     g_sum_samples.bind(set);
     for (const QueryRange& range : ranges) {
         const uint32_t push[3] = {range.first, range.count, kOccSlots};
         vkCmdPushConstants(F->cb, g_sum_samples.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, push);
         vkCmdDispatch(F->cb, 1, 1, 1);
     }
-    memory_barrier(F->cb);
+    make_visible(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
     return true;
 }
 

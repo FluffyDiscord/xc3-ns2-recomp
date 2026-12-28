@@ -678,7 +678,10 @@ const ProgLayout* prog_layout(const ShaderInfo* const stages[6]) {
                 index[k] = pl.bindings.size();
                 pl.has_sampler |= d.type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
                 const bool is_ordered = b.nvn.source == NvnSource::OrderedTarget;   // its writes need no barrier: the shader orders them
-                pl.has_storage_writes |= (d.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && (d.stages == VK_SHADER_STAGE_COMPUTE_BIT || b.written)) || (d.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && !is_ordered);
+                const bool is_buffer_write = d.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && (d.stages == VK_SHADER_STAGE_COMPUTE_BIT || b.written);
+                const bool is_only_read = d.stages == VK_SHADER_STAGE_FRAGMENT_BIT && !b.written;
+                const bool is_image_write = d.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && !is_ordered && !is_only_read;
+                pl.has_storage_writes |= is_buffer_write || is_image_write;
                 pl.bindings.push_back(d);
             } else {
                 pl.bindings[f->second].stages |= stage_bit(s->stage);   // shared binding (the support buffer)

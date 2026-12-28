@@ -457,10 +457,10 @@ bool reflect_spirv(const uint32_t* words, size_t count, ShaderReflection& out, s
         case 99:   // OpImageWrite: image, coordinate, texel
             if (n >= 1) written_images.push_back(w[0]);
             break;
-        case 227:  // OpAtomicStore: pointer, scope, semantics, value
+        case 228:  // OpAtomicStore: pointer, scope, semantics, value
             if (n >= 1) written_ptrs.insert(w[0]);
             break;
-        case 228: case 229: case 230: case 231: case 232: case 233: case 234: case 235:
+        case 229: case 230: case 231: case 232: case 233: case 234: case 235:
         case 236: case 237: case 238: case 239: case 240: case 241: case 242:   // atomics: type, result, pointer, ...
             if (n >= 3) written_ptrs.insert(w[2]);
             break;

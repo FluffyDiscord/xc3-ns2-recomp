@@ -552,6 +552,12 @@ git log --oneline 6f1d964..HEAD -- third_party/fefw-recomp
   - `runtime/src/diag/sampler.cpp`: names lifted functions when the exe has no linker map (the release build).
   - `runtime/docs/CONFIG.md`: `[nvn] replay_ahead`, `[xc3] fps`.
 
+- **2026-12-28 (frame time of XC3 NS2):**
+  - `runtime/src/gfx/nvn/{nvn_pipeline.cpp,nvn_pipeline.h,nvn_replay.cpp}`: a storage image that a fragment shader only reads no longer counts as written memory (`ProgLayout::has_storage_writes`). A pass with such draws ends without a full barrier. A pass that starts while an attachment is still in the general layout waits for it (`can_read_pending_as_image()`), because a later read of it changes no layout. `[nvn] earlyz_mask` no longer rebuilds the light list's mask for these shaders: XC3's draws write it themselves as their second color target, with the logic operation OR. The rebuild dropped a light whose weight rounds to 0, so the next light merged with it into a number that doesn't exist. Card time of a field frame at 3440x1440 on an RTX 4090 (621.47): 3.95 ms before, 3.75 ms after.
+  - `runtime/src/gfx/nvn/nvn_replay.cpp`: a pass that draws into a target it also reads as a storage image waits for earlier passes that read it the same way. The storage writes of ordered draws are visible to the next pass.
+  - `runtime/src/gfx/nvn/nvn_shaders.cpp`: the reflection takes `OpAtomicStore` (228) as a write; it took `OpAtomicLoad` (227) for it.
+  - `runtime/src/gfx/nvn/nvn_replay.cpp`: adding up the samples counter's queries waits for its own copies and its own compute job only (`make_visible()`), not for the whole pipeline (card time 3.80 ms before, 3.74 ms after).
+
 - **2026-12-28 (failing tests of this fork):**
   - `runtime/src/gfx/vk_device.cpp`: enables `VK_EXT_legacy_vertex_attributes` when the driver has it. The runtime binds vertex streams with unaligned offsets and strides as they are on NVIDIA, which Vulkan only allows with that feature (VUID-vkCmdDraw-format-10390).
   - `runtime/games/xc3ns2/xc3ns2_play_defaults.h` (new): XC3's factory keys and settings, moved out of `xc3/src/xc3_boot.cpp` unchanged, so the tests can register them. `runtime/cmake/gfx.cmake` adds `games` to the include path of the tests.
