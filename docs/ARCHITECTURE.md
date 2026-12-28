@@ -56,6 +56,32 @@ one hardware thread per core, `nvn-render` prefers the core that no console core
 core of processor 0 (`[sched] render_place`). Without this, Windows puts busy threads on both hardware threads of one core
 while other cores are free.
 
+### Starting the GPU Early
+
+The game, the replay and the GPU work on one frame at the same time:
+
+- `[nvn] replay_ahead` splits a command list that the game is still recording into parts. `nvn-render` replays each part
+  as soon as the game hands it over.
+- `[nvn] send_ahead` submits a part before the game's own submit. A worker first copies the memory the game changed.
+- Each submission starts with a full barrier, so a later part sees everything an earlier one wrote.
+
+> [!WARNING]
+> A part that starts early reads the game's memory as it was at the handover. The game must not change that memory
+> afterwards. XC3 fills some bones, object data and effect constants late, so hooks fill them first.
+
+In the main scene the GPU is faster than the replay and waits for it. Smaller parts don't help. Only a faster replay or
+less GPU work after the scene shortens the frame.
+
+### Measuring a Frame
+
+Record a trace with `[prof] trace` and `[prof] gpu_passes`:
+
+- Set a frame limit. Without one, frames queue up and the time to the finished picture says nothing.
+- `send.ahead` marks when a part is queued for `nvn-record`. The GPU gets it later.
+- The trace times every call from the game into the runtime, which adds up to 1 ms to a frame of XC3.
+- Synchronization validation ignores what shaders read and write unless `syncval_shader_accesses_heuristic` is on. It
+  reports false hazards, so compare two builds.
+
 ## Textures
 
 The game's textures are ASTC, which desktop GPUs do not support. The runtime transcodes them to BC7 (astc-encoder and bc7enc_rdo, fetched by `fetch_third_party.ps1`).
