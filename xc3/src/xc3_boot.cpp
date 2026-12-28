@@ -2454,6 +2454,8 @@ static void uw_ubo_bind(uint32_t stage, int index, uint64_t addr, uint64_t size)
     if (done[slot].addr == addr && done[slot].x == f[0] && done[slot].t == f[3]) return;
     const float a = f[3], b = f[3] + f[0];
     float lo = a < b ? a : b, hi = a < b ? b : a;
+    const float rx = std::hypot(f[0], f[1]), ry = std::hypot(f[4], f[5]);
+    const bool is_square = rx > 0.0f && std::fabs(ry / rx - 16.0f / 9.0f) <= 0.02f;
     // Full-canvas fades, dim layers, and vignettes keep full width; canvas-unit shapes (minimap ring/compass, and
     // non-uniformly scaled canvas-unit meshes such as the Objective backdrop with |f[0]| > 2.05) narrow by origin.
     if (std::fabs(f[0]) >= UW_FULL_WIDTH || (hi - lo >= 1.0f && (lo <= -0.99f || hi >= 0.99f))) {
@@ -2468,12 +2470,12 @@ static void uw_ubo_bind(uint32_t stage, int index, uint64_t addr, uint64_t size)
             done[slot].t = f[3];
             return;
         }
-        const float rx = std::hypot(f[0], f[1]), ry = std::hypot(f[4], f[5]);
-        const bool is_canvas_mesh = (rx > 0.0f && std::fabs(ry / rx - 16.0f / 9.0f) <= 0.02f) ||
-                                    (std::fabs(f[0]) > 2.05f && (lo > -0.99f || hi < 0.99f));
+        const bool is_canvas_mesh = is_square || (std::fabs(f[0]) > 2.05f && (lo > -0.99f || hi < 0.99f));
         if (!is_canvas_mesh) return;
         // a canvas-unit layer placed at the screen centre is the whole screen (the tutorial's dim): it keeps full width
         if (std::fabs(f[3]) < 0.001f && std::fabs(f[7]) < 0.001f) return;
+        lo = hi = f[3];
+    } else if (is_square && rx >= UW_FULL_WIDTH) {   // a canvas-unit mesh that turns: its x scale shrinks, not the mesh
         lo = hi = f[3];
     }
     const float k = g_uw_k;
