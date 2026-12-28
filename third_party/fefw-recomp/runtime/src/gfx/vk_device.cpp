@@ -1331,8 +1331,11 @@ VkResult Device::create_buffer(VkDeviceSize size, VkBufferUsageFlags usage, Memo
                     static_cast<unsigned long long>(b_dl.load() >> 20), static_cast<unsigned long long>(n_sys.load()), static_cast<unsigned long long>(b_sys.load() >> 20));
         }
     }
+    constexpr VkBufferUsageFlags kDescriptorUsage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                                                    VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT;
     b.size = size;
     b.mapped = info.pMappedData;
+    b.fits_descriptor = (usage & kDescriptorUsage) != 0;
     set_name(VK_OBJECT_TYPE_BUFFER, reinterpret_cast<uint64_t>(b.buffer), name);
     *out = b;
     return VK_SUCCESS;
@@ -1340,7 +1343,7 @@ VkResult Device::create_buffer(VkDeviceSize size, VkBufferUsageFlags usage, Memo
 
 void Device::destroy_buffer(Buffer& b) {
     if (b.buffer) {
-        g_destroyed_count.fetch_add(1);   // the allocator has the driver's own function
+        if (b.fits_descriptor) g_destroyed_count.fetch_add(1);   // the allocator has the driver's own function
         vmaDestroyBuffer(vma_, b.buffer, b.allocation);
         vk_gauge_buffers().sub(1);
     }

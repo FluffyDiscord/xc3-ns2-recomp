@@ -3438,7 +3438,11 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
         p_tinfo->reserve(nb);
     }
     uint64_t key = 1469598103934665603ull + set;
-    auto mix = [&](uint64_t v) { key = (key ^ v) * 1099511628211ull; };
+    // @invariant values that differ in few bits must not share a key: sets are kept for minutes, and a shared key binds the wrong one
+    auto mix = [&](uint64_t v) {
+        key = (key ^ v) * 0xff51afd7ed558ccdull;
+        key ^= key >> 32;
+    };
     if (!use_push0) mix(reinterpret_cast<uint64_t>(pl.layout));
     for (uint32_t bi_idx : sidx) {
         const BindingDesc& d = pl.bindings[bi_idx];
@@ -6966,6 +6970,8 @@ void make_ordered_shader(const ShaderInfo& vertex, const ShaderInfo& fragment, c
         return;
     }
     result.fragment = fragment;
+    result.fragment.rewritten_id = 1469598103934665603ull;
+    for (const uint32_t word : words) result.fragment.rewritten_id = (result.fragment.rewritten_id ^ word) * 1099511628211ull;
     result.fragment.spirv_words = words.size();
     result.fragment.spirv = std::move(words);
     std::vector<DescriptorBinding>& bindings = result.fragment.refl.bindings;
@@ -7006,6 +7012,18 @@ bool may_draw_ordered(const OrderedShader& shader) {
     return shader.has_pipeline && g_ordered_warm_up_serial + 1 < serial;
 }
 
+// One bit for each marked binding, by its place in `from`: the same bindings by their place in `to`.
+uint64_t find_same_bindings(const std::vector<DescriptorBinding>& from, const std::vector<DescriptorBinding>& to, uint64_t marked) {
+    uint64_t found = 0;
+    for (size_t i = 0; i < to.size() && i < 64; ++i) {
+        const auto same = std::find_if(from.begin(), from.end(), [&](const DescriptorBinding& b) { return b.set == to[i].set && b.binding == to[i].binding; });
+        const size_t place = static_cast<size_t>(same - from.begin());
+        const bool is_known = same != from.end() && place < 64;
+        if (is_known) found |= ((marked >> place) & 1u) << i;
+    }
+    return found;
+}
+
 // After the same draw went the game's way: asks for the ordered pipeline, which background threads build, with the state that draw had.
 void warm_up_ordered(OrderedShader& shader, int mode) {
     const bool is_waiting = shader.state.load(std::memory_order_acquire) == OrderedShader::kReady && !shader.has_pipeline && P.open;
@@ -7015,6 +7033,7 @@ void warm_up_ordered(OrderedShader& shader, int mode) {
     const ProgLayout* layout = prog_layout(stages);
     GraphicsKey key;
     build_key(key, vk_topology(mode));
+    key.uint_samplers = find_same_bindings(game_fragment->refl.bindings, shader.fragment.refl.bindings, key.uint_samplers);
     shader.has_pipeline = layout && graphics_pipeline(key, *layout, nullptr) != VK_NULL_HANDLE;
     S.stage[kFragment] = game_fragment;
     g_dirty |= kPipe | kDesc;

@@ -260,6 +260,7 @@ void support_buffer_set_viewport(SupportBuffer& sb, float width, float height, b
 
 struct ShaderInfo {
     std::string hash;
+    uint64_t rewritten_id = 0;                 // hash of the words when the runtime rewrote them: `hash` still names the game's shader. 0 = the game's own
     ShaderStage stage = ShaderStage::Unknown;  // from the SPIR-V execution model
     std::vector<uint32_t> spirv;               // empty for a shader of the cache: spirv_of() reads it again (248 MiB for a whole session)
     size_t spirv_words = 0;                    // its length, also when `spirv` is empty

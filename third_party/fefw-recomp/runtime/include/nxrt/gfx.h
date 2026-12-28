@@ -103,6 +103,7 @@ struct Buffer {
     VmaAllocation allocation = nullptr;
     VkDeviceSize size = 0;
     void* mapped = nullptr;               // set for Upload and Readback buffers
+    bool fits_descriptor = false;         // made with a usage that descriptor sets take
     explicit operator bool() const { return buffer != VK_NULL_HANDLE; }
 };
 
@@ -172,8 +173,8 @@ struct Checkpoint {
     const char* shader = nullptr;
 };
 
-// Buffers, their views, image views and samplers destroyed so far, on any thread. When it changes, a handle kept from before may already
-// belong to something else.
+// How many buffers, buffer views, image views and samplers that a descriptor set can hold were destroyed so far, on any thread. When it
+// changes, a handle kept from before may already belong to something else.
 uint64_t get_destroyed_count();
 
 class Device {

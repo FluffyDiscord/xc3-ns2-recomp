@@ -142,16 +142,28 @@ void normalise_xfb(Rec& r) {
     r.rest[offsetof(GraphicsKey, sdr_tone_map) - kStageBytes] = 0;
 }
 
+uint64_t get_code_id(const ShaderInfo* shader) {
+    if (!shader) return 0;
+    return shader->rewritten_id ? shader->rewritten_id : parse_hash(shader->hash);
+}
+
+bool is_rewritten(const ShaderInfo* shader) { return shader && shader->rewritten_id != 0; }
+
 void fill_rec(const GraphicsKey& key, Rec* r) {
     std::memset(r, 0, sizeof *r);
-    for (int i = 0; i < 3; ++i) r->h[i] = key.stage[i] ? parse_hash(key.stage[i]->hash) : 0;
+    for (int i = 0; i < 3; ++i) r->h[i] = get_code_id(key.stage[i]);
     r->uint_samplers = key.uint_samplers;
     std::memcpy(r->rest, reinterpret_cast<const uint8_t*>(&key) + kStageBytes, kRestBytes);
 }
 
-// The record of a key; false when it cannot be recorded (tessellation or no shader hash).
+// The record of a key; false when it cannot be recorded (tessellation, an instance divisor, no shader hash, or a shader the next run can't
+// load by its hash).
 bool rec_of(const GraphicsKey& key, Rec* r) {
     if (key.tess[0] || key.tess[1]) return false;
+    const bool has_rewritten_shader = std::any_of(std::begin(key.stage), std::end(key.stage), is_rewritten);
+    if (has_rewritten_shader) return false;
+    const bool has_divisor = std::any_of(std::begin(key.binding_divisor), std::end(key.binding_divisor), [](uint32_t divisor) { return divisor != 0; });
+    if (has_divisor) return false;
     fill_rec(key, r);
     return r->h[0] != 0;
 }
@@ -517,6 +529,10 @@ uint64_t graphics_file_key(const GraphicsKey& key) {
     uint64_t digest = digest_of(rec);
     for (const ShaderInfo* stage : key.tess)
         if (stage) digest = (digest ^ parse_hash(stage->hash)) * 1099511628211ull;
+    for (uint64_t binding = 0; binding < std::size(key.binding_divisor); ++binding) {
+        const uint64_t divisor = key.binding_divisor[binding];
+        if (divisor) digest = (digest ^ (divisor << 32 | binding)) * 1099511628211ull;
+    }
     return pipeline_file_key('W', {digest});
 }
 
