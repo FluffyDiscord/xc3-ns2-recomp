@@ -18,6 +18,7 @@ pwsh -File tools/lifter/apply-patches.ps1 -Check   # report only; exit 1 if some
 | `0005-adr-x30-branch-call.patch` | `adr x30, #8` followed by `b helper` (what hand-written code caves in exefs patches use to call a helper) lifts as a call that returns, not as a tail call: the Unburger re-translation mod booted into a crash without it. The same change is in `third_party/fefw-recomp/recomp` (PR #18), which the package does not use. |
 | `0006-vector-floating-point.patch` | the headers the lifted code includes: single-precision vector operations run on all lanes at once, the rules for NaN results are out of line, and the reciprocal square root estimate uses a square root instead of a search. Every result keeps its bits. |
 | `0007-local-temporaries.patch` | `x9` to `x15` and the flags, which hold nothing across a call, are local variables of a lifted function, so the compiler keeps them in host registers. The lifter follows every path first: a function that reads one before writing it, or after a call, keeps them in `Ctx`, and so do its callers or callees and every function with a hook site inside. In all other functions `Ctx` doesn't hold their current values. |
+| `0008-vector-nan-lanes.patch` | a lane that isn't a number no longer sends a vector operation through the element by element path: all lanes are put right at once, with the same bits. XC3 keeps such values in the unused fourth component of many vectors. Division, difference, comparisons and the reciprocal square root step run on all lanes too. |
 
 ## What is NOT a patch
 

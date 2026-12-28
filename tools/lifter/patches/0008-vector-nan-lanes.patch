@@ -1,0 +1,151 @@
+diff --git a/recomp/include/nxrecomp/neon.h b/recomp/include/nxrecomp/neon.h
+index c48d3f2..6afc5d9 100644
+--- a/recomp/include/nxrecomp/neon.h
++++ b/recomp/include/nxrecomp/neon.h
+@@ -79,6 +79,7 @@ static inline double f3d(int op, double acc, double a, double b, uint64_t *mask,
+ 
+ typedef float f32x4 __attribute__((vector_size(16)));
+ typedef uint64_t u64x2 __attribute__((vector_size(16)));
++typedef uint32_t u32x4 __attribute__((vector_size(16)));
+ 
+ /* Floating-point "three same", element by element: n elements, upper part of the destination cleared. */
+ static inline void v_f3v_elements(V128 *d, V128 a, V128 b, V128 acc, int op, int dbl, int n) {
+@@ -107,6 +108,41 @@ static inline void v_f3v_elements(V128 *d, V128 a, V128 b, V128 acc, int op, int
+     }
+     *d = r;
+ }
++/* fp_nan_result32 of two operands on all lanes: the first signalling NaN, else the first quiet one, else the default NaN. */
++FP_RARE f32x4 v_nan_result2(uint64_t a0, uint64_t a1, uint64_t b0, uint64_t b1, uint64_t r0, uint64_t r1) {
++    const u32x4 quiet = {FP_QBIT32, FP_QBIT32, FP_QBIT32, FP_QBIT32};
++    const f32x4 r = (f32x4)(u64x2){r0, r1};
++    const u32x4 a = (u32x4)(u64x2){a0, a1}, b = (u32x4)(u64x2){b0, b1};
++    const u32x4 a_nan = (u32x4)((f32x4)a != (f32x4)a), b_nan = (u32x4)((f32x4)b != (f32x4)b);
++    const u32x4 a_signals = a_nan & (u32x4)((a & quiet) == 0), b_signals = b_nan & (u32x4)((b & quiet) == 0);
++    const u32x4 takes_a = a_signals | (a_nan & ~b_signals), takes_b = b_nan & ~takes_a, takes_default = ~(a_nan | b_nan);
++    const u32x4 default_nan = {0x7fc00000u, 0x7fc00000u, 0x7fc00000u, 0x7fc00000u};
++    const u32x4 result = (takes_a & (a | quiet)) | (takes_b & (b | quiet)) | (takes_default & default_nan);
++    const u32x4 is_nan = (u32x4)(r != r);
++    return (f32x4)((is_nan & result) | (~is_nan & (u32x4)r));
++}
++/* fp_fma32 on all lanes. */
++FP_RARE f32x4 v_fma_nan_result(uint64_t n0, uint64_t n1, uint64_t m0, uint64_t m1, uint64_t acc0, uint64_t acc1) {
++    const u32x4 quiet = {FP_QBIT32, FP_QBIT32, FP_QBIT32, FP_QBIT32};
++    const u32x4 default_nan = {0x7fc00000u, 0x7fc00000u, 0x7fc00000u, 0x7fc00000u};
++    const u32x4 n = (u32x4)(u64x2){n0, n1}, m = (u32x4)(u64x2){m0, m1}, acc = (u32x4)(u64x2){acc0, acc1};
++    const u32x4 n_size = n & 0x7fffffffu, m_size = m & 0x7fffffffu;
++    const u32x4 is_invalid = (u32x4)((n_size == 0x7f800000u) & (m_size == 0)) | (u32x4)((n_size == 0) & (m_size == 0x7f800000u));
++    const u32x4 n_nan = (u32x4)(n_size > 0x7f800000u), m_nan = (u32x4)(m_size > 0x7f800000u), acc_nan = (u32x4)((acc & 0x7fffffffu) > 0x7f800000u);
++    const u32x4 n_signals = n_nan & (u32x4)((n & quiet) == 0), m_signals = m_nan & (u32x4)((m & quiet) == 0);
++    const u32x4 acc_signals = acc_nan & (u32x4)((acc & quiet) == 0);
++    const f32x4 r = __builtin_elementwise_fma((f32x4)n, (f32x4)m, (f32x4)acc);
++    u32x4 result = default_nan;
++    result = (m_nan & (m | quiet)) | (~m_nan & result);
++    result = (n_nan & (n | quiet)) | (~n_nan & result);
++    result = (acc_nan & (acc | quiet)) | (~acc_nan & result);
++    result = (is_invalid & default_nan) | (~is_invalid & result);
++    result = (m_signals & (m | quiet)) | (~m_signals & result);
++    result = (n_signals & (n | quiet)) | (~n_signals & result);
++    result = (acc_signals & (acc | quiet)) | (~acc_signals & result);
++    const u32x4 is_nan = (u32x4)(r != r);
++    return (f32x4)((is_nan & result) | (~is_nan & (u32x4)r));
++}
+ FP_RARE f32x4 v_f3v_rare(uint64_t a0, uint64_t a1, uint64_t b0, uint64_t b1, uint64_t acc0, uint64_t acc1, int op, int n) {
+     V128 a, b, acc, r;
+     f32x4 result;
+@@ -116,22 +152,42 @@ FP_RARE f32x4 v_f3v_rare(uint64_t a0, uint64_t a1, uint64_t b0, uint64_t b1, uin
+     return result;
+ }
+ 
++static inline int v_mask(u32x4 lanes, int n) { return __builtin_ia32_movmskps((f32x4)lanes) & ((1 << n) - 1); }
++
+ /* The same. The common single-precision operations run on all lanes at once: a lane without a NaN has the IEEE result, the one the element path
+- * gives. A NaN in one of the n lanes sends the operation to the element path. */
++ * gives. Lanes with a NaN are put right afterwards. */
+ static inline void v_f3v_single(V128 *d, f32x4 a, f32x4 b, int op, int n) {
+     f32x4 acc, r;
++    if (op == F_ADDP) {
++        const f32x4 even = n == 4 ? __builtin_shufflevector(a, b, 0, 2, 4, 6) : __builtin_shufflevector(a, b, 0, 4, 0, 4);
++        const f32x4 odd = n == 4 ? __builtin_shufflevector(a, b, 1, 3, 5, 7) : __builtin_shufflevector(a, b, 1, 5, 1, 5);
++        a = even; b = odd; op = F_ADD;
++    }
+     memcpy(&acc, d, 16);
+     switch (op) {
+     case F_ADD: r = a + b; break;
+     case F_SUB: r = a - b; break;
+     case F_MUL: r = a * b; break;
+     case F_MLA: r = __builtin_elementwise_fma(a, b, acc); break;
+-    case F_MLS: r = __builtin_elementwise_fma(-a, b, acc); break;
++    case F_MLS: a = -a; r = __builtin_elementwise_fma(a, b, acc); break;
+     case F_RECPS: r = __builtin_elementwise_fma(-a, b, (f32x4){2, 2, 2, 2}); break;
+-    case F_ADDP:
+-        r = n == 4 ? __builtin_shufflevector(a, b, 0, 2, 4, 6) + __builtin_shufflevector(a, b, 1, 3, 5, 7)
+-                   : __builtin_shufflevector(a, b, 0, 4, -1, -1) + __builtin_shufflevector(a, b, 1, 5, -1, -1);
+-        break;
++    case F_DIV: r = a / b; break;
++    case F_ABD: r = a - b; break;
++    case F_CMEQ: r = (f32x4)(a == b); break;
++    case F_CMGE: r = (f32x4)(a >= b); break;
++    case F_CMGT: r = (f32x4)(a > b); break;
++    case F_RSQRTS: {   /* fp_rsqrts32, for operands that halve exactly and NaNs */
++        const f32x4 size = (f32x4)((u32x4)a & 0x7fffffffu);
++        const u32x4 halves = (u32x4)(size >= 2.0f * 1.17549435e-38f) & (u32x4)(size <= 3.40282347e+38f);
++        const u32x4 is_common = halves | (u32x4)(a != a) | (u32x4)(b != b);
++        a = -a;
++        if (__builtin_expect(v_mask(is_common, n) == (1 << n) - 1, 1)) {
++            r = __builtin_elementwise_fma(a * 0.5f, b, (f32x4){1.5f, 1.5f, 1.5f, 1.5f});
++            break;
++        }
++        a = -a;
++    }
++    /* fallthrough */
+     default: {
+         V128 x, y;
+         memcpy(&x, &a, 16); memcpy(&y, &b, 16);
+@@ -139,26 +195,39 @@ static inline void v_f3v_single(V128 *d, f32x4 a, f32x4 b, int op, int n) {
+         return;
+     }
+     }
+-    const int nan_lanes = __builtin_ia32_movmskps((f32x4)(r != r)) & ((1 << n) - 1);
++    const int is_comparison = op == F_CMEQ || op == F_CMGE || op == F_CMGT;
++    const int nan_lanes = is_comparison ? 0 : v_mask((u32x4)(r != r), n);
+     if (__builtin_expect(nan_lanes != 0, 0)) {
+-        const u64x2 x = (u64x2)a, y = (u64x2)b, z = (u64x2)acc;
+-        r = v_f3v_rare(x[0], x[1], y[0], y[1], z[0], z[1], op, n);
+-    } else if (n == 2) {
+-        r = __builtin_shufflevector(r, (f32x4){0, 0, 0, 0}, 0, 1, 4, 5);
++        const u64x2 x = (u64x2)a, y = (u64x2)b, z = (u64x2)acc, w = (u64x2)r;
++        if (op == F_RECPS) r = v_f3v_rare(x[0], x[1], y[0], y[1], z[0], z[1], op, n);
++        else if (op == F_MLA || op == F_MLS) r = v_fma_nan_result(x[0], x[1], y[0], y[1], z[0], z[1]);
++        else r = v_nan_result2(x[0], x[1], y[0], y[1], w[0], w[1]);
+     }
++    if (op == F_ABD) r = (f32x4)((u32x4)r & 0x7fffffffu);
++    if (n == 2) r = __builtin_shufflevector(r, (f32x4){0, 0, 0, 0}, 0, 1, 4, 5);
+     memcpy(d, &r, 16);
+ }
++static inline void v_f3e(V128 *d, const V128 *pn, const V128 *pm, int idx, int op, int dbl, int n);
+ static inline void v_f3v(V128 *d, const V128 *pn, const V128 *pm, int op, int dbl, int n) {
+     f32x4 a, b;
+-    if (dbl || n == 1) { v_f3v_elements(d, *pn, *pm, *d, op, dbl, n); return; }
++    if (!dbl && n == 1) { v_f3e(d, pn, pm, 0, op, dbl, n); return; }
++    if (dbl) { v_f3v_elements(d, *pn, *pm, *d, op, dbl, n); return; }
+     memcpy(&a, pn, 16); memcpy(&b, pm, 16);
+     v_f3v_single(d, a, b, op, n);
+ }
+ /* Same, with the second operand taken from one element of vm. */
+ static inline void v_f3e(V128 *d, const V128 *pn, const V128 *pm, int idx, int op, int dbl, int n) {
+-    if (dbl || n == 1) {
++    if (!dbl && n == 1) {
++        uint32_t mask = 0;
++        int is_mask = 0;
++        const float value = f3s(op, d->f[0], pn->f[0], pm->f[idx], &mask, &is_mask);
++        d->d[0] = 0; d->d[1] = 0;
++        if (is_mask) d->w[0] = mask; else d->f[0] = value;
++        return;
++    }
++    if (dbl) {
+         V128 b;
+-        for (int i = 0; i < 4; i++) { if (dbl) b.df[i & 1] = pm->df[idx]; else b.f[i] = pm->f[idx]; }
++        b.df[0] = b.df[1] = pm->df[idx];
+         v_f3v_elements(d, *pn, b, *d, op, dbl, n);
+         return;
+     }
