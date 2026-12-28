@@ -551,3 +551,12 @@ git log --oneline 6f1d964..HEAD -- third_party/fefw-recomp
   - `runtime/src/core/dispatch.cpp`: `guest_function_of()` named code of the runtime after a game function when the runtime had registered a function of its own shortly before it. It now asks the unwind table where the function of an address starts. Crash reports, freeze reports and the sampling profiler use it.
   - `runtime/src/diag/sampler.cpp`: names lifted functions when the exe has no linker map (the release build).
   - `runtime/docs/CONFIG.md`: `[nvn] replay_ahead`, `[xc3] fps`.
+
+- **2026-12-28 (failing tests of this fork):**
+  - `runtime/src/gfx/vk_device.cpp`: enables `VK_EXT_legacy_vertex_attributes` when the driver has it. The runtime binds vertex streams with unaligned offsets and strides as they are on NVIDIA, which Vulkan only allows with that feature (VUID-vkCmdDraw-format-10390).
+  - `runtime/games/xc3ns2/xc3ns2_play_defaults.h` (new): XC3's factory keys and settings, moved out of `xc3/src/xc3_boot.cpp` unchanged, so the tests can register them. `runtime/cmake/gfx.cmake` adds `games` to the include path of the tests.
+  - `runtime/src/gfx/play/play_types.h`: the comments name the F10 key and detail level 3; an unused constant is gone.
+  - `runtime/tests/gfx/play_test_game.h` (new), `test_play_{config,engine,pad,pad_live,ui}.cpp`: use this fork's actions, defaults and menu instead of those of Metroid Prime Remastered. `play_ui.restart_only_graphics_options_say_so` (new) replaces a check on comments that XC3's factory text doesn't have.
+  - `runtime/tests/gfx/{gfx_test_util.h,test_gfx_present.cpp,test_gfx_scene.cpp,test_gfx_pacing.cpp}`: with `NXRT_GFX_HEADLESS=1`, cases that need a window get a hidden one (`run_scene_in_window()`). The SDR reference picture is compared with HDR off.
+  - `runtime/tests/gfx/{nvn_app.h,test_nvn_device.cpp,test_nvn_scene_texture.cpp,test_platform.cpp,test_gfx_overlay.cpp}`: read the picture after the render thread has presented it, expect the driver version and byte order of the registered game, wait for the pads that are plugged in, and point at the current place of the Diagnostics window.
+  - `runtime/tests/{test_svc_info.cpp,test_svc_misc.cpp}`: the CPU time test burns 100 ms, because Windows counts in steps of 15.6 ms. The add-on test expects every pack on the disk, as this fork refuses none.

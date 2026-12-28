@@ -19,6 +19,8 @@
 #include "nxrt/input_source.h"
 #include "nxrt/platform.h"
 #include "nxrt/play.h"
+#include "play/play_game.h"
+#include "play_test_game.h"
 
 namespace nxrt::services {
 void vibration_dispatch(uint32_t npad_slot, int hand, const hid::VibrationValue& v);   // src/services/input_source.cpp: what hid calls for a game's vibration command
@@ -54,10 +56,35 @@ struct Pad {
 };
 Pad g_pad;
 
+// A game with a frame update at kUpdate: play mode reads the pads in its hook there.
+const nxrt::game::Info& pumped_game() {
+    static const play::GamePlay play_table = [] {
+        play::GamePlay table;
+        table.frame_update = kUpdate;
+        return table;
+    }();
+    static const nxrt::game::Info info = [] {
+        nxrt::game::Info game;
+        game.id = "pad_test";
+        game.play = &play_table;
+        return game;
+    }();
+    return info;
+}
+
+// The pads plugged into this PC stay out of the test: every SDL joystick driver except the virtual one is off.
+void hide_real_pads() {
+    const char* const drivers[] = {SDL_HINT_JOYSTICK_HIDAPI,   SDL_HINT_JOYSTICK_RAWINPUT, SDL_HINT_JOYSTICK_DIRECTINPUT,
+                                   SDL_HINT_JOYSTICK_GAMEINPUT, SDL_HINT_JOYSTICK_WGI,      SDL_HINT_XINPUT_ENABLED};
+    for (const char* driver : drivers) SDL_SetHint(driver, "0");
+}
+
 bool setup() {
     static bool done = false, ok = false;
     if (done) return ok;
     done = true;
+    const nxtest::RegisteredGame registered(pumped_game());
+    hide_real_pads();
     const auto dir = std::filesystem::temp_directory_path() / "nxrt_play_pad_live_test";
     std::filesystem::create_directories(dir);
     nxrt::config_set("play", "controls", (dir / "controls.ini").string().c_str());
@@ -96,6 +123,7 @@ bool setup() {
 
 // One frame boundary, then what the hid service would read.
 hid::InputSnapshot sample() {
+    const nxtest::RegisteredGame registered(pumped_game());
     SDL_UpdateJoysticks();
     platform::pump_events();
     ::Ctx c{};
@@ -168,23 +196,23 @@ NXTEST(virtual_pad_is_seen_and_player_one_is_connected) {
     CHECK(s.npad[0].style == hid::NpadStyle::FullKey);
 }
 
-NXTEST(face_buttons_follow_the_printed_label_on_an_xbox_layout_pad) {
+NXTEST(face_buttons_follow_the_position_on_an_xbox_layout_pad) {
     CHECK(setup());
     release_all();
-    set_button(SDL_GAMEPAD_BUTTON_SOUTH, true);          // the bottom button, printed A on an Xbox pad
+    set_button(SDL_GAMEPAD_BUTTON_SOUTH, true);          // the bottom button, printed A on an Xbox pad: the bottom button of a Switch pad is B
     hid::InputSnapshot s = sample();
-    CHECK_MSG(s.npad[0].buttons == hid::btn(hid::kBtnA), std::to_string(s.npad[0].buttons).c_str());    // Switch A: "press A" on the title screen
+    CHECK_MSG(s.npad[0].buttons == hid::btn(hid::kBtnB), std::to_string(s.npad[0].buttons).c_str());
     set_button(SDL_GAMEPAD_BUTTON_SOUTH, false);
     set_button(SDL_GAMEPAD_BUTTON_EAST, true);
     s = sample();
-    CHECK(s.npad[0].buttons == hid::btn(hid::kBtnB));
+    CHECK(s.npad[0].buttons == hid::btn(hid::kBtnA));
     release_all();
 }
 
 NXTEST(every_button_reaches_the_switch_pad) {
     CHECK(setup());
     struct { SDL_GamepadButton sdl; hid::NpadButtonBit hid; } map[] = {
-        {SDL_GAMEPAD_BUTTON_WEST, hid::kBtnX}, {SDL_GAMEPAD_BUTTON_NORTH, hid::kBtnY},
+        {SDL_GAMEPAD_BUTTON_WEST, hid::kBtnY}, {SDL_GAMEPAD_BUTTON_NORTH, hid::kBtnX},
         {SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, hid::kBtnL}, {SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, hid::kBtnR},
         {SDL_GAMEPAD_BUTTON_START, hid::kBtnPlus}, {SDL_GAMEPAD_BUTTON_BACK, hid::kBtnMinus},
         {SDL_GAMEPAD_BUTTON_LEFT_STICK, hid::kBtnStickL}, {SDL_GAMEPAD_BUTTON_RIGHT_STICK, hid::kBtnStickR},
@@ -261,13 +289,13 @@ NXTEST(unplugging_the_pad_clears_the_state) {
     release_all();
     set_button(SDL_GAMEPAD_BUTTON_SOUTH, true);
     hid::InputSnapshot s = sample();
-    CHECK((s.npad[0].buttons & hid::btn(hid::kBtnA)) != 0);
+    CHECK((s.npad[0].buttons & hid::btn(hid::kBtnB)) != 0);
     SDL_CloseJoystick(g_pad.joy);
     g_pad.joy = nullptr;
     SDL_DetachVirtualJoystick(g_pad.id);
     for (int i = 0; i < 5; ++i) s = sample();
     CHECK(nxrt::input::gamepad_count() == 0);
-    CHECK((s.npad[0].buttons & hid::btn(hid::kBtnA)) == 0);      // nothing stays latched
+    CHECK(s.npad[0].buttons == 0);                               // nothing stays latched
     CHECK(s.npad[0].connected);                                  // the keyboard still plays as player one
 }
 

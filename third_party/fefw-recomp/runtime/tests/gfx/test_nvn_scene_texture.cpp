@@ -16,6 +16,7 @@
 #include <iterator>
 
 #include <nxrt/config.h>
+#include <nxrt/game.h>
 
 #include "astc2bc7.h"
 #ifdef NXRT_HAVE_BC7_REF
@@ -263,7 +264,7 @@ int make_sampler_linear(App& app, NVNwrapMode wu = NVN_WRAP_MODE_CLAMP_TO_EDGE, 
 
 // ---- tiling ------------------------------------------------------------------------------------------------------------------
 // The block-linear layout the back end computes for a single-layer 2D texture (same rules as nvn_texture_layout.cpp: GOB block
-// height from the level-0 block rows, tight linear rows).
+// height from the level-0 block rows, tight linear rows, the GOB byte order of the test game's console).
 struct Lay {
     tegra::TextureDesc d;
     tegra::Layout L;
@@ -281,6 +282,7 @@ Lay make_layout(uint32_t w, uint32_t h, uint32_t levels, uint32_t bw, uint32_t b
     r.d.gob_blocks_y = nxrt::nvn::be::console_block_height((h + bh - 1) / bh);
     r.d.gob_blocks_z = 1;
     r.d.linear_stride_align = 1;
+    r.d.gob_switch2 = nxrt::game::info().platform == nxrt::game::Platform::Switch2;
     r.L = tegra::compute_layout(r.d);
     return r;
 }

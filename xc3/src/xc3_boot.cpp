@@ -67,6 +67,7 @@
 #include <vector>
 
 #include "xc3ns2/xc3ns2_game.h"
+#include "xc3ns2/xc3ns2_play_defaults.h"
 #include "xc3_blended_objects.h"
 #include "xc3_native_scene.h"
 #include "xc3_parallel_scene.h"
@@ -79,198 +80,10 @@
 
 #include "play_types.h"
 
-// ---- the keyboard/mouse scheme the game starts with ---------------------------------------------------------------
-// Play mode already feeds the binding engine (src/gfx/play/play_engine.h) from the SDL event pump and merges its
-// Switch-pad output into every snapshot, for any game. XC3 had no factory bindings, so the engine had nothing to
-// apply and the hardcoded keys in LiveInput below were the only way in. These are the defaults a fresh controls.ini
-// is written with, and every one of them can be changed in the F1 page (controls.ini is the file that page edits).
-static const char* const kXc3SettingsText = R"INI(
-[meta]
-defaults_rev = 14
-
-[bindings.all]
-# movement: WASD and the arrow keys
-W = move_forward
-S = move_back
-A = move_left
-D = move_right
-Up = move_forward
-Down = move_back
-Left = move_left
-Right = move_right
-# camera by keyboard; the mouse drives the stick separately (see LiveInput)
-I = look_up
-K = look_down
-J = look_left
-L = look_right
-# attack / confirm (A): E, and the left mouse button the way a PC port does it
-E = btn_a
-Mouse1 = btn_a
-Return = btn_a
-# jump / cancel (B)
-Space = btn_b
-Backspace = btn_b
-Escape = btn_b
-# lock-on (R): F. It used to be the right mouse button, but that button is the natural cancel in a menu (see [bindings.menu] in the
-# settings file), and one button cannot be both without a menu/field context this game did not have.
-# the face buttons on the number row; Q/R page the arts palette (ZL/ZR)
-1 = btn_y
-2 = btn_a
-3 = btn_b
-4 = btn_x
-Q = btn_zl
-R = btn_zr
-# the shoulders; F is the lock-on above, so the left shoulder sits on G
-G = btn_l
-F = btn_r
-# menu (Tab), map / minus (V); Esc stays cancel (B), which is what people expect. M carries the left-stick click.
-Tab = btn_plus
-V = btn_minus
-M = btn_lstick
-# the wheel scrolls up/down; Z/C drive d-pad left/right (blade switch, party commands, menus)
-WheelUp = dpad_up
-WheelDown = dpad_down
-Z = dpad_left
-C = dpad_right
-# stick clicks (the left one sits on M, see above)
-Left Ctrl = btn_rstick
-
-[bindings.menu]
-# Keyboard/mouse only: play mode picks this context from the game's own menu state, and a pad never sees it. One physical key then
-# means two things - A/D select in a menu and move in the field, the right button cancels in a menu and does nothing in the field
-# (lock-on is F) - and the wheel sends both axes, because a vertical list ignores left/right and a horizontal row ignores up/down.
-# Both wheel directions are listed here: a binding of this section replaces the [bindings.all] one for the same input.
-WheelUp = dpad_up
-WheelUp = dpad_left
-WheelDown = dpad_down
-WheelDown = dpad_right
-A = dpad_left
-D = dpad_right
-Mouse3 = btn_b
-
-[mouse]
-# The mouse drives the camera and its buttons are bound above, so it must not also act as a menu pointer: with
-# menu_cursor on, the game's touch path takes the left click before the binding sees it, and Mouse1 = btn_a does
-# nothing (issue #69). Set it back to 1 to use the mouse as a pointer in menus.
-menu_cursor = 0
-
-[display]
-# 16x anisotropic filtering keeps angled ground/distant textures sharp at negligible GPU cost (issue #79).
-anisotropy = 16
-)INI";
-
-// The `all` layer, not `play`: play mode takes the engine's context from the game table's frame callback, and XC3
-// declares no frame-step site, so the context never leaves `menu` - a `play` binding would never apply.
-//
-// controls.ini files written before those bindings existed carry empty [bindings.*] sections, and an empty section
-// means "this file is the whole truth", so the factory text above never reaches them. The additions are what play
-// mode appends to such a file (defaults_rev 3 -> 4), keeping the old one as .bak.
-static const nxrt::play::GameDefaultAddition kXc3Additions[] = {
-    {7, nxrt::play::Ctx::All, "W", nxrt::play::Act::MoveForward},
-    {7, nxrt::play::Ctx::All, "S", nxrt::play::Act::MoveBack},
-    {7, nxrt::play::Ctx::All, "A", nxrt::play::Act::MoveLeft},
-    {7, nxrt::play::Ctx::All, "D", nxrt::play::Act::MoveRight},
-    {7, nxrt::play::Ctx::All, "Up", nxrt::play::Act::MoveForward},
-    {7, nxrt::play::Ctx::All, "Down", nxrt::play::Act::MoveBack},
-    {7, nxrt::play::Ctx::All, "Left", nxrt::play::Act::MoveLeft},
-    {7, nxrt::play::Ctx::All, "Right", nxrt::play::Act::MoveRight},
-    {7, nxrt::play::Ctx::All, "I", nxrt::play::Act::LookUp},
-    {7, nxrt::play::Ctx::All, "K", nxrt::play::Act::LookDown},
-    {7, nxrt::play::Ctx::All, "J", nxrt::play::Act::LookLeft},
-    {7, nxrt::play::Ctx::All, "L", nxrt::play::Act::LookRight},
-    {7, nxrt::play::Ctx::All, "E", nxrt::play::Act::BtnA},
-    {7, nxrt::play::Ctx::All, "Mouse1", nxrt::play::Act::BtnA},
-    {7, nxrt::play::Ctx::All, "Return", nxrt::play::Act::BtnA},
-    {7, nxrt::play::Ctx::All, "Space", nxrt::play::Act::BtnB},
-    {7, nxrt::play::Ctx::All, "Backspace", nxrt::play::Act::BtnB},
-    {7, nxrt::play::Ctx::All, "Escape", nxrt::play::Act::BtnB},
-    {7, nxrt::play::Ctx::All, "Mouse3", nxrt::play::Act::BtnR},
-    {11, nxrt::play::Ctx::All, "M", nxrt::play::Act::BtnLStick},
-    {10, nxrt::play::Ctx::All, "WheelUp", nxrt::play::Act::DpadUp},
-    {10, nxrt::play::Ctx::All, "WheelDown", nxrt::play::Act::DpadDown},
-    {13, nxrt::play::Ctx::All, "Z", nxrt::play::Act::DpadLeft},
-    {13, nxrt::play::Ctx::All, "C", nxrt::play::Act::DpadRight},
-    {13, nxrt::play::Ctx::All, "V", nxrt::play::Act::BtnMinus},
-    {9, nxrt::play::Ctx::All, "1", nxrt::play::Act::BtnY},
-    {9, nxrt::play::Ctx::All, "2", nxrt::play::Act::BtnA},
-    {9, nxrt::play::Ctx::All, "3", nxrt::play::Act::BtnB},
-    {9, nxrt::play::Ctx::All, "4", nxrt::play::Act::BtnX},
-    {7, nxrt::play::Ctx::All, "Q", nxrt::play::Act::BtnZL},
-    {7, nxrt::play::Ctx::All, "R", nxrt::play::Act::BtnZR},
-    {7, nxrt::play::Ctx::All, "F", nxrt::play::Act::BtnL},
-    {7, nxrt::play::Ctx::All, "G", nxrt::play::Act::BtnR},
-    {7, nxrt::play::Ctx::All, "Tab", nxrt::play::Act::BtnPlus},
-    {7, nxrt::play::Ctx::All, "M", nxrt::play::Act::BtnMinus},
-    {8, nxrt::play::Ctx::All, "V", nxrt::play::Act::BtnLStick},
-    {7, nxrt::play::Ctx::All, "Left Ctrl", nxrt::play::Act::BtnRStick},
-};
-
-// Readable names for the slots the F1 rebind page lists. The settings-file key stays act_info(a).name ("btn_a"); these
-// are only what the page shows, so "1 = Y" reads as "Y" and "Mouse3 = R" as "锁定 (R)".
-static const nxrt::play::GameActLabel kXc3Labels[] = {
-    {nxrt::play::Act::MoveForward, "前进", "移动"},
-    {nxrt::play::Act::MoveBack, "后退", "移动"},
-    {nxrt::play::Act::MoveLeft, "左移", "移动"},
-    {nxrt::play::Act::MoveRight, "右移", "移动"},
-    {nxrt::play::Act::LookUp, "视角上", "视角"},
-    {nxrt::play::Act::LookDown, "视角下", "视角"},
-    {nxrt::play::Act::LookLeft, "视角左", "视角"},
-    {nxrt::play::Act::LookRight, "视角右", "视角"},
-    {nxrt::play::Act::BtnA, "确认 / 攻击 (A)", "按键"},
-    {nxrt::play::Act::BtnB, "取消 / 跳跃 (B)", "按键"},
-    {nxrt::play::Act::BtnX, "X", "按键"},
-    {nxrt::play::Act::BtnY, "Y", "按键"},
-    {nxrt::play::Act::BtnL, "L", "按键"},
-    {nxrt::play::Act::BtnR, "锁定 (R)", "按键"},
-    {nxrt::play::Act::BtnZL, "ZL (技能盘翻页)", "按键"},
-    {nxrt::play::Act::BtnZR, "ZR (技能盘翻页)", "按键"},
-    {nxrt::play::Act::BtnPlus, "菜单 (+)", "按键"},
-    {nxrt::play::Act::BtnMinus, "地图 (-)", "按键"},
-    {nxrt::play::Act::BtnLStick, "左摇杆按下", "按键"},
-    {nxrt::play::Act::BtnRStick, "右摇杆按下", "按键"},
-    {nxrt::play::Act::DpadUp, "十字键 上", "按键"},
-    {nxrt::play::Act::DpadDown, "十字键 下", "按键"},
-    {nxrt::play::Act::DpadLeft, "十字键 左", "按键"},
-    {nxrt::play::Act::DpadRight, "十字键 右", "按键"},
-};
-
-static const nxrt::play::GameVocabulary& xc3_vocabulary() {
-    static const nxrt::play::GameVocabulary v = [] {
-        nxrt::play::GameVocabulary g;
-        g.labels = kXc3Labels;
-        g.label_count = static_cast<unsigned>(sizeof kXc3Labels / sizeof kXc3Labels[0]);
-        return g;
-    }();
-    return v;
-}
-// Settings a later revision changed, for a controls.ini that still holds the old factory value: the mouse pointer
-// (rev 12) was on by default until the keyboard/mouse scheme made it take the left click.
-static const nxrt::play::GameDefaultChange kXc3Changes[] = {
-    {12, "mouse", "menu_cursor", "1", "0"},
-    {13, "display", "anisotropy", "0", "16"},
-};
-
-// No title-registered live toggles: the Xenoblade Chronicles DE party-leader switch does not exist in this game.
-
-static const nxrt::play::GameDefaults& xc3_play_defaults() {
-    static const nxrt::play::GameDefaults d = [] {
-        nxrt::play::GameDefaults g;
-        g.settings_text = kXc3SettingsText;
-        g.defaults_rev = 14;
-        g.additions = kXc3Additions;
-        g.addition_count = static_cast<unsigned>(sizeof kXc3Additions / sizeof kXc3Additions[0]);
-        g.vocabulary = &xc3_vocabulary();
-        g.changes = kXc3Changes;
-        g.change_count = static_cast<unsigned>(sizeof kXc3Changes / sizeof kXc3Changes[0]);
-        return g;
-    }();
-    return d;
-}
-
 static const nxrt::game::Info& xc3_game_info() {
     static const nxrt::game::Info info = [] {
         nxrt::game::Info g = nxrt::games::xc3ns2::core_info();
-        g.play_defaults = &xc3_play_defaults();
+        g.play_defaults = &nxrt::games::xc3ns2::play_defaults();
         return g;
     }();
     return info;
@@ -576,8 +389,8 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
                 focused ? "keys go to the game" : "the game does not have the focus: keys are ignored");
     }
     if (focused && !menu_blocked) {
-        // The keyboard and mouse buttons are not read here: play mode's binding engine owns them (kXc3SettingsText at the
-        // top of this file, rebindable in the F1 page). PlaySource would merge the engine's output itself, but this source
+        // The keyboard and mouse buttons are not read here: play mode's binding engine owns them (kPlaySettingsText in
+        // xc3ns2_play_defaults.h, rebindable in the F1 page). PlaySource would merge the engine's output itself, but this source
         // replaces PlaySource on purpose (see the set_input_source call below), so ask the engine directly.
         uint64_t eb = 0;
         float blx = 0, bly = 0, brx = 0, bry = 0;

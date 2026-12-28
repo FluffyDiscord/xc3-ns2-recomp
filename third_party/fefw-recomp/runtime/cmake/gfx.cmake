@@ -89,7 +89,7 @@ if(NXRT_BUILD_TESTS)
         list(APPEND NXRT_GFX_TEST_SOURCES ${NXRT_GAME_TEST_SOURCES})
     endif()
     add_executable(nxrt_gfx_tests "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_main.cpp" ${NXRT_GFX_TEST_SOURCES})
-    target_include_directories(nxrt_gfx_tests PRIVATE tests src/gfx src/gfx/nvn)
+    target_include_directories(nxrt_gfx_tests PRIVATE tests src/gfx src/gfx/nvn src/gfx/play games)
     target_link_libraries(nxrt_gfx_tests PRIVATE nxrt_gfx)
     target_compile_definitions(nxrt_gfx_tests PRIVATE NXRT_GFX_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data/gfx")
     # The BC7 reference decoder of bc7enc_rdo (public domain; the same file the setup tool checks its texture cache with): the ASTC texture scene

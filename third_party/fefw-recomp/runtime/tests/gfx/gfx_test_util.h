@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "nxrt/config.h"
 #include "nxrt/gfx.h"
 #include "nxrt/input.h"
 #include "nxrt/log.h"
@@ -45,12 +46,25 @@ inline void print_result(const char* what, const SceneRunResult& r) {
     if (!r.validation.first_error.empty()) std::printf("      first error: %s\n", r.validation.first_error.c_str());
 }
 
+// Runs the scene with a real window and swapchain. A run that asks for no visible window (NXRT_GFX_HEADLESS=1) gets a hidden one.
+inline SceneRunResult run_scene_in_window(SceneRunDesc d) {
+    const bool is_headless_run = config_get_bool("gfx", "headless", false);
+    const char* environment_value = std::getenv("NXRT_GFX_HEADLESS");
+    const std::string headless_before = environment_value ? environment_value : "";
+    d.headless = false;
+    d.window_hidden = d.window_hidden || is_headless_run;
+    _putenv_s("NXRT_GFX_HEADLESS", "0");
+    const SceneRunResult r = run_scene(d);
+    _putenv_s("NXRT_GFX_HEADLESS", headless_before.c_str());
+    return r;
+}
+
 inline bool capture_scene(SceneRunDesc d, std::vector<uint8_t>* px, uint32_t* w, uint32_t* h, SceneRunResult* out = nullptr) {
     const std::string tmp = "capture_tmp.png";
     d.screenshot_frame = 60;
     d.screenshot_path = tmp;
     d.frames = 61;
-    const SceneRunResult r = run_scene(d);
+    const SceneRunResult r = d.headless ? run_scene(d) : run_scene_in_window(d);
     if (out) *out = r;
     if (!r.ok) {
         std::printf("    run failed: %s\n", r.error.c_str());

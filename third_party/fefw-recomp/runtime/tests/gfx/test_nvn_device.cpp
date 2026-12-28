@@ -122,11 +122,12 @@ NXTEST(device_get_integer_known_and_unknown_values) {
     CHECK(v == 256);
     get(&dev, NVN_DEVICE_INFO_MAX_TEXTURE_SIZE, &v);
     CHECK(v == 16384);
-    const bool nvn2 = nxrt::game::info().platform == nxrt::game::Platform::Switch2;   // NVN2 (Switch 2 SDK 20.5) is 231.30, NVN1 55.15
+    const nxrt::game::Info& game = nxrt::game::info();
+    const bool nvn2 = game.platform == nxrt::game::Platform::Switch2;   // NVN2 is 231.<the driver in the game's sdk>, NVN1 55.15
     get(&dev, NVN_DEVICE_INFO_API_MAJOR_VERSION, &v);
-    CHECK(v == (nvn2 ? 231 : 55));
+    CHECK_EQ(v, nvn2 ? 231 : 55);
     get(&dev, NVN_DEVICE_INFO_API_MINOR_VERSION, &v);
-    CHECK(v == (nvn2 ? 30 : 15));
+    CHECK_EQ(v, nvn2 ? game.nvn_api_minor : 15);
     get(&dev, NVN_DEVICE_INFO_TEXTURE_BINDINGS_PER_STAGE, &v);
     CHECK(v == 32);
     get(&dev, NVN_DEVICE_INFO_MAX_TEXTURE_LAYERS, &v);

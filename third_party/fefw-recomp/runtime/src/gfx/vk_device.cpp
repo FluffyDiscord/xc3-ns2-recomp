@@ -784,6 +784,9 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     const bool x_cbc = add_ext(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME, &acbc);
     const bool x_eds3 = add_ext(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME, &aeds3);
     const bool x_vids = add_ext(VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME, &avids);
+    // Maxwell fetches 32-bit attributes from any offset and stride; Vulkan only allows it with this feature (VUID-vkCmdDraw-format-10390).
+    VkPhysicalDeviceLegacyVertexAttributesFeaturesEXT legacy_vertex_attributes = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LEGACY_VERTEX_ATTRIBUTES_FEATURES_EXT};
+    if (x_vids) add_ext(VK_EXT_LEGACY_VERTEX_ATTRIBUTES_EXTENSION_NAME, &legacy_vertex_attributes);
     const bool x_drua = add_ext(VK_EXT_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_EXTENSION_NAME, &adrua);
     const bool x_tfb = add_ext(VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME, &atfb);
     // Compute shader derivatives. Some of the game's compute shaders declare SPV_KHR_compute_shader_derivatives

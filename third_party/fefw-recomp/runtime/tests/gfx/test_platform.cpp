@@ -269,7 +269,16 @@ NXTEST(gamepad_hotplug_virtual_pad) {
     Session s;
     REQUIRE(s.ok);
 
+    // Pads plugged in before the start arrive as added events of the first pumps: they belong to `before`.
+    pump_until(
+        [&]() {
+            int connected = 0;
+            SDL_free(SDL_GetGamepads(&connected));
+            return input::gamepad_count() == static_cast<size_t>(connected);
+        },
+        3000);
     const size_t before = input::gamepad_count();
+    std::printf("    pads connected before the virtual one: %zu\n", before);
     input::queue_clear();
 
     SDL_VirtualJoystickDesc desc;

@@ -2,24 +2,11 @@
 # these ones are run apart and only reported. Remove a name when its group is fixed.
 # Seen on a PC with a GPU (2026-12-10); a runner without a GPU may add more, which the first runs will show.
 #
-# svc_common, svc_settings, play_config and play_pad: the expectations were written for the fefw game module (default language,
-# default key bindings) and this fork's defaults differ. Not yet confirmed one by one.
+# svc_common and svc_settings: the expectations were written for the fefw game module (default language) and this fork's defaults
+# differ. They and svc_am pass on a PC with a GPU (2026-12-28), not yet confirmed on a runner.
 svc_am
 svc_common
-svc_misc
 svc_settings
-gfx_overlay
-gfx_pacing
-gfx_present
-gfx_nvn_device
-gfx_nvn_scene_clear
-gfx_nvn_scene_state
-gfx_nvn_scene_texture
-play_config
-play_engine
-play_pad
-play_pad_live
-play_ui
 launcher_bindings_edit
 launcher_tweaks
 # gfx_nvn_tex_edit, gfx_nvn_texdata and gfx_nvn_texgpu need the ASTC to BC7 transcoder, which the CI build leaves out
@@ -29,7 +16,14 @@ gfx_nvn_texdata
 gfx_nvn_texgpu
 # These need a Vulkan device and a runner has no GPU (seen on the run of 2026-12-11). They pass on a PC with a GPU.
 gfx_device
+gfx_overlay
+gfx_pacing
+gfx_present
 gfx_scene
+gfx_nvn_device
+gfx_nvn_scene_clear
+gfx_nvn_scene_state
+gfx_nvn_scene_texture
 gfx_nvn_dlss
 gfx_nvn_mask_clear
 gfx_nvn_pool_import

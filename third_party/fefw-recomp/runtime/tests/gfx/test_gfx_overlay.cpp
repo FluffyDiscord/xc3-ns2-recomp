@@ -133,14 +133,14 @@ NXTEST(mouse_is_wanted_only_over_the_menu) {
     REQUIRE(rig.make(false));
     Overlay& o = *rig.overlay;
     o.set_visible(true);
-    for (int i = 0; i < 3; ++i) rig.frame();    // ImGui learns where its window is (16,16, 420 wide)
-    o.handle_event(motion(100, 60));
+    for (int i = 0; i < 3; ++i) rig.frame();    // ImGui learns where its window is: Diagnostics, folded up at the top right (x 364..784, y 16)
+    o.handle_event(motion(574, 26));
     rig.frame();
     std::printf("    pointer over the menu: wants_mouse %d\n", o.wants_mouse());
     CHECK(o.wants_mouse());
     input::Event click;
     click.type = input::EventType::MouseButtonDown;
-    click.u.button = {1, 1, 100.f, 60.f};
+    click.u.button = {1, 1, 574.f, 26.f};
     CHECK(o.handle_event(click));               // a click on the menu is the menu's
     click.type = input::EventType::MouseButtonUp;
     CHECK(o.handle_event(click));
@@ -160,7 +160,7 @@ NXTEST(mouse_is_wanted_only_over_the_menu) {
     CHECK(!o.handle_event(w));
     o.set_visible(false);
     CHECK(!o.wants_mouse());
-    CHECK(!o.handle_event(motion(100, 60)));    // hidden: nothing is consumed
+    CHECK(!o.handle_event(motion(574, 26)));    // hidden: nothing is consumed
 }
 
 NXTEST(relative_mouse_is_released_while_shown_and_restored_when_hidden) {
