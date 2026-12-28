@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // main+0x1056fc0 walks the grass zones of a map one by one: stream the zone, test its instances and blocks, write their rows. Here the
 // drawing thread streams every zone first, worker threads run the tests, and the drawing thread then appends what they found zone by zone.
-// The rows of the grass and the light grid (main+0x10f0a80) are written by workers beside the drawing thread, until the recording starts.
-// @invariant workers write only those two. Lists, counters, fades and allocators change on the drawing thread, in the game's order.
+// Until the recording starts, workers beside the drawing thread write the rows of the grass and the light grid (main+0x10f0a80) and sway the
+// plants (main+0x1061160).
+// @invariant workers write only those three. Lists, counters, fades and allocators change on the drawing thread, in the game's order.
 // Structs mirror guest memory (guest pointers are host pointers). Only the fields used here have names.
 #include "xc3_parallel_scene.h"
 
@@ -10,7 +11,9 @@
 #include <atomic>
 #include <cstddef>
 #include <deque>
+#include <functional>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #ifndef NOMINMAX
@@ -117,18 +120,6 @@ static_assert(offsetof(GrassMap, draw_flags) == 0xab8);
 static_assert(offsetof(GrassMap, first_zone) == 0xe38);
 static_assert(offsetof(GrassMap, statistics) == 0x176c);
 static_assert(offsetof(GrassMap, features) == 0x178c);
-
-// ---- calls into the game --------------------------------------------------------------------------------------------------------------
-
-// The grass distance setting: its hooks sit on two sites and multiply one register.
-float read_distance_scale(Ctx* c, uint32_t site_offset, int scaled_register) {
-    const V128 saved = c->v[scaled_register];
-    c->v[scaled_register].f[0] = 1.0f;
-    nx_site_inline(c, g_main_base + site_offset);
-    const float scale = c->v[scaled_register].f[0];
-    c->v[scaled_register] = saved;
-    return scale;
-}
 
 // ---- tests, run by the workers ------------------------------------------------------------------------------------------------------
 
@@ -292,8 +283,14 @@ public:
         unfinished_.store(task_count, std::memory_order_relaxed);
         ++batch_;
         ticket_.store((batch_ << (2 * kIndexBits)) | (uint64_t{task_count} << kIndexBits), std::memory_order_release);
-        wake_count_.fetch_add(1);
-        wake_count_.notify_all();
+        wake();
+    }
+
+    // One more task for the open batch.
+    void add_task() {
+        unfinished_.fetch_add(1, std::memory_order_relaxed);
+        ticket_.fetch_add(uint64_t{1} << kIndexBits, std::memory_order_release);
+        wake();
     }
 
     bool run_next() {
@@ -320,6 +317,11 @@ private:
     void start() {
         has_threads_ = true;
         for (int i = 0; i < 4; ++i) std::thread([this] { work(); }).detach();
+    }
+
+    void wake() {
+        wake_count_.fetch_add(1);
+        wake_count_.notify_all();
     }
 
     void work() {
@@ -357,13 +359,73 @@ PostponedWork& get_postponed_work() {
 
 void run_postponed_work(uint32_t index) { get_postponed_work()[index](); }
 
-void open_postponed_work() { get_workers().open(run_postponed_work, static_cast<uint32_t>(get_postponed_work().size())); }
+void open_postponed_work() {
+    PostponedWork& work = get_postponed_work();
+    work.reserve(work.size() + 4);   // room for the functions postponed later
+    get_workers().open(run_postponed_work, static_cast<uint32_t>(work.size()));
+}
 
 PostponedWork& finish_postponed_work() {
     get_workers().finish();
     PostponedWork& work = get_postponed_work();
     work.clear();
     return work;
+}
+
+// @invariant the list never moves while workers read it: a full one is finished first.
+void postpone(std::function<void()> task) {
+    PostponedWork& work = get_postponed_work();
+    const bool is_full = work.size() == work.capacity();
+    if (is_full) finish_postponed_work();
+    work.push_back(std::move(task));
+    const bool is_first = work.size() == 1;
+    if (is_first) {
+        open_postponed_work();
+    } else {
+        get_workers().add_task();
+    }
+}
+
+thread_local bool t_runs_postponed_function = false;
+
+// A function of the game for a worker, with registers and a stack of its own.
+std::function<void()> make_function_task(const Ctx& caller, uint32_t function_offset, uint32_t return_offset) {
+    return [caller, function_offset, return_offset] {
+        alignas(16) uint8_t stack[16 * 1024];
+        Ctx context = caller;
+        context.x[31] = to_guest(stack + sizeof stack);
+        t_runs_postponed_function = true;
+        call_guest(&context, g_main_base + function_offset, return_offset);
+        t_runs_postponed_function = false;
+    };
+}
+
+// ---- main+0x1061160: sways the plants and writes their matrices ---------------------------------------------------------------------------
+
+struct PlantStart {
+    bool is_early = false;
+    float last_wind = 0.0f;
+} g_plant_start;
+
+float read_wind(uint64_t plants) { return load<float>(plants + 0xb174); }
+
+// The plants need the wind of the last map and a flag its grass sets. A map with the wind of the last frame is taken for the last one, so
+// its grass starts them. Otherwise they start where the game does it.
+void add_plants_early(PostponedWork& work, const Ctx& caller, uint64_t plants) {
+    const bool has_visible_plants = (load<uint32_t>(plants + 0xb180) & 2) != 0;
+    const bool has_last_wind = read_wind(plants) == g_plant_start.last_wind;
+    if (g_plant_start.is_early || !has_visible_plants || !has_last_wind) return;
+    Ctx context = caller;
+    context.x[0] = plants;
+    work.push_back(make_function_task(context, 0x1061160, 0xfee1ac));
+    g_plant_start.is_early = true;
+}
+
+int postpone_plants(Ctx* c, uint64_t, void*) {
+    if (t_runs_postponed_function) return 0;
+    if (!g_plant_start.is_early) postpone(make_function_task(*c, 0x1061160, 0xfee1ac));
+    g_plant_start = {false, read_wind(c->x[0])};
+    return 1;
 }
 
 // ---- appending what the workers found, on the drawing thread ---------------------------------------------------------------------------
@@ -504,6 +566,7 @@ public:
         t_postponed_rows = &rows;
         for (const PreparedZone& prepared : zones) draw(prepared);
         t_postponed_rows = nullptr;
+        add_plants_early(rows, *c_, grass_pool_);
         open_postponed_work();
         map_.resource = last_resource;
     }
@@ -666,24 +729,12 @@ int select_map_grass(Ctx* c, uint64_t, void*) {
 
 // ---- main+0x10f0a80: the lights of each cell of the view --------------------------------------------------------------------------------
 
-thread_local bool t_is_filling_light_grid = false;
 bool g_has_postponed_light_grid = false;
-
-// The game's own function, with registers and a stack of its own.
-void fill_light_grid(const Ctx& caller) {
-    alignas(16) uint8_t stack[16 * 1024];
-    Ctx context = caller;
-    context.x[31] = to_guest(stack + sizeof stack);
-    t_is_filling_light_grid = true;
-    call_guest(&context, g_main_base + 0x10f0a80, 0x11053c4);
-    t_is_filling_light_grid = false;
-}
 
 // The scene has two grids that share nothing. The first holds nearly all the work, so the second runs where it is.
 int postpone_light_grid(Ctx* c, uint64_t, void*) {
-    if (t_is_filling_light_grid || g_has_postponed_light_grid) return 0;
-    finish_postponed_work().push_back([caller = *c] { fill_light_grid(caller); });
-    open_postponed_work();
+    if (t_runs_postponed_function || g_has_postponed_light_grid) return 0;
+    postpone(make_function_task(*c, 0x10f0a80, 0x11053c4));
     g_has_postponed_light_grid = true;
     return 1;
 }
@@ -704,6 +755,7 @@ bool arm_parallel_scene(uint64_t main_base) {
     nxrt::hook_add_entry(block_selection, note_block_selection);
     nxrt::hook_add_entry(main_base + 0x1056fc0, select_map_grass);
     nxrt::hook_add_entry(main_base + 0x10f0a80, postpone_light_grid);
+    nxrt::hook_add_entry(main_base + 0x1061160, postpone_plants);
     nxrt::hook_add_entry(main_base + 0xfc2f10, finish_before_recording);
     return true;
 }

@@ -5698,12 +5698,12 @@ int main(int argc, char **argv) {
     const bool has_grass_code = has_code({{main_base + 0x1056fc4, 0xa9bb7bfdu}, {main_base + 0x10ea464, 0xa9bc7bfdu}, {main_base + 0x1025d80, 0xb9401868u},
                                           {main_base + 0x1025e24, 0xfc1c0fe8u}, {main_base + 0x101ed44, 0xb40003c8u}, {main_base + 0x101eb84, 0xa9be7bfdu},
                                           {main_base + 0x10ea604, 0xa9ba7bfdu}, {main_base + 0x10eb1e4, 0xa9bb7bfdu}, {main_base + 0x10eb460, 0x79c0b009u},
-                                          {main_base + 0x10f0a84, 0xfc1c0fe8u}, {main_base + 0xfc2f10, 0xf9400800u}});
+                                          {main_base + 0x10f0a84, 0xfc1c0fe8u}, {main_base + 0x1061164, 0xfc1d0fe8u}, {main_base + 0xfc2f10, 0xf9400800u}});
     const bool wants_parallel_scene = nxrt::config_get_bool("xc3", "parallel_scene", true);
     const bool is_parallel = has_grass_code && wants_parallel_scene && xc3::arm_parallel_scene(main_base);
     if (has_grass_code && wants_parallel_scene && !is_parallel) NXLOG_W("xc3", "parallel_scene: main+0x1025820 already has a hook");
     const bool has_scene_code = has_code({{main_base + 0x1027b40, 0x79404028u}, {main_base + 0x1025824, 0xfc180feau},
-                                          {main_base + 0x10262c4, 0xd10283ffu}, {main_base + 0x10e5b64, 0xd10343ffu},
+                                          {main_base + 0x10262c4, 0xd10283ffu}, {main_base + 0x10e58c4, 0xa9bc7bfdu}, {main_base + 0x10e6504, 0xfc190fe8u}, {main_base + 0x10e5b64, 0xd10343ffu},
                                           {main_base + 0x103ed04, 0xd10343ffu}, {main_base + 0x10e3c44, 0xa9ba7bfdu},
                                           {main_base + 0xf9fff0, 0x2d480c02u}, {main_base + 0x1104204, 0xa9bb7bfdu},
                                           {main_base + 0xfbdd00, 0x3100045fu}, {main_base + 0xfa8b60, 0xb0005a09u}, {main_base + 0xfa8d90, 0x90005cc8u},

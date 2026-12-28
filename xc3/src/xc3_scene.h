@@ -204,6 +204,16 @@ inline void call_guest(Ctx* c, uint64_t target, uint32_t return_offset) {
     call_indirect(c, target);
 }
 
+// A distance setting: its hook sits on this site and multiplies one register.
+inline float read_distance_scale(Ctx* c, uint32_t site_offset, int scaled_register) {
+    const V128 saved = c->v[scaled_register];
+    c->v[scaled_register].f[0] = 1.0f;
+    nx_site_inline(c, g_main_base + site_offset);
+    const float scale = c->v[scaled_register].f[0];
+    c->v[scaled_register] = saved;
+    return scale;
+}
+
 inline void append_instance(Ctx* c, InstanceManager* manager, const MemberFunction& append, void* list, void* item, uint32_t cell,
                             uint32_t return_offset) {
     const uint64_t self = to_guest(manager) + static_cast<uint64_t>(append.adjustment >> 1);

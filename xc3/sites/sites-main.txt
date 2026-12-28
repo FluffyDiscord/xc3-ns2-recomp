@@ -297,6 +297,7 @@ inline 71014865f8     # guest heap out of memory, locked path: log it
 entryhook 7101027b40  # rows of grass, plants and small objects
 entryhook 7101025820  # selects blocks of instances
 entryhook 71010262c0  # selects single instances
+entryhook 71010e58c0  # walks the tree of a map's parts
 entryhook 71010e5b60  # detail level and visibility of map parts
 entryhook 710103ed00  # scale and world box of a model
 entryhook 71010e3c40  # materials and textures a map uses
@@ -311,6 +312,7 @@ entryhook 7100fb7700  # finds a member of a constant block by name
 entryhook 7100fb6100  # finds an option of a program by name
 entryhook 7101056fc0  # selects the grass of a map on several threads (xc3/src/xc3_parallel_scene.cpp)
 entryhook 71010f0a80  # sorts the lights into the cells of the view, on a worker
-entryhook 7100fc2f10  # records the scene: the workers' rows and light grid are finished first
+entryhook 7101061160  # sways the plants, on a worker
+entryhook 7100fc2f10  # records the scene: the workers' rows, light grid and plants are finished first
 midhook 7101017c9c    # draws the instances of a mesh that blends into the ground (xc3/src/xc3_blended_objects.cpp)
 midhook 7101017f2c    # the same loop for meshes with their own draw order

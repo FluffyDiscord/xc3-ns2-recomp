@@ -4,6 +4,7 @@
 //   main+0x1027b40  one 28-byte half-float row per selected instance
 //   main+0x1025820  selects blocks of instances (grass) and fades them in and out
 //   main+0x10262c0  selects single instances by distance and view
+//   main+0x10e58c0  walks the tree of a map's parts
 //   main+0x10e5b60  picks the LOD of one map part, with its box and occluder tests
 //   main+0x103ed00  the scale and world box of one model, from its bones or from its own box
 //   main+0x10e3c40  marks the materials and textures a map's visible meshes use, and what still waits for a texture
@@ -510,9 +511,14 @@ struct MapPart {
     Vec3 center;
     uint32_t group;
     uint16_t node;
+    uint16_t fade;     // 1 and up: a fade of the game, 0: none
+    uint16_t unused2;
+    uint16_t hidden;   // 1 and up: a bit in PartSwitches, 0: always shown
+    std::byte unused3[8];
 };
+static_assert(sizeof(MapPart) == 112);
 static_assert(offsetof(MapPart, radius) == 76);
-static_assert(offsetof(MapPart, node) == 96);
+static_assert(offsetof(MapPart, hidden) == 102);
 
 enum PartFlag : uint16_t { kCrossFading = 0x100, kDrawn = 0x200, kHasPreviousLod = 0x400 };
 
@@ -595,13 +601,36 @@ struct SceneSettings {
 };
 
 struct PartNode {
-    std::byte unused0[32];
+    Vec3 center;
+    float radius;
+    float limit_sq;
+    uint32_t children_offset;
+    uint32_t parts_offset;
+    uint16_t child_count;
+    uint16_t part_count;
+};
+static_assert(sizeof(PartNode) == 32);
+
+struct PartSwitches {
+    std::byte unused0[24];
+    uint32_t* hidden;
 };
 
 struct PartTree {
-    std::byte unused0[16];
+    std::byte* indices;
+    MapPart* parts;
     uint32_t* node_of_part;
     PartNode* nodes;
+    std::byte unused0[32];
+    PartSwitches* switches;
+    PartState* states;
+};
+static_assert(offsetof(PartTree, switches) == 64);
+
+struct PartInstances {
+    uint64_t has_fades;
+    std::byte unused0[16];
+    uint64_t* objects;
 };
 
 struct MapScene {
@@ -658,7 +687,7 @@ struct LodQuery {
     float radius;
     float blend_distance_sq;
     float large_blend_distance_sq;
-    uint64_t instances;
+    PartInstances* instances;
     OccluderSet* occluders;
 };
 static_assert(offsetof(LodQuery, radius) == 24);
@@ -670,13 +699,18 @@ bool has_bit(const uint32_t* words, uint32_t bit) { return ((words[bit >> 5] >> 
 void set_bit(uint32_t* words, uint32_t bit) { words[bit >> 5] |= 1u << (bit & 31); }
 bool is_nested(uint32_t mesh) { return (mesh >> 31) != 0; }
 
+// The draw distance setting: the same factor for a part and for the box of a node (main+0x10e58f4).
+float read_draw_distance_scale(Ctx* c) { return read_distance_scale(c, 0x10e5bd4, 0); }
+
+bool update_node(Ctx* c, MapScene& scene, const PartNode& node, LodQuery& query, float distance_scale);
+
 class LodUpdate {
 public:
-    LodUpdate(Ctx* c, MapScene& scene, const MapPart& part, PartState& state, const LodQuery& query)
-        : c_(c), scene_(scene), part_(part), state_(state), query_(query), group_(scene.groups[part.group]) {
+    LodUpdate(Ctx* c, MapScene& scene, const MapPart& part, PartState& state, const LodQuery& query, float distance_scale)
+        : c_(c), scene_(scene), part_(part), state_(state), query_(query), group_(scene.groups[part.group]), distance_scale_(distance_scale) {
         records_ = scene.records + (group_.first & 0xfffffffu);
         const Vec3 to_part = query.position - part.lod_center;
-        distance_sq_ = scale_distance(dot(to_part, to_part));
+        distance_sq_ = dot(to_part, to_part) * distance_scale;
     }
 
     bool run() {
@@ -703,13 +737,6 @@ public:
     }
 
 private:
-    // The draw distance setting: its hook sits on this site and scales s0.
-    float scale_distance(float distance_sq) const {
-        set_float_argument(c_, distance_sq);
-        nx_site_inline(c_, g_main_base + 0x10e5bd4);
-        return c_->v[0].f[0];
-    }
-
     float compute_limit() const {
         const int32_t scale_index = *load<const int32_t*>(g_main_base + 0x1ae9cc8);
         const float scale = guest<const float>(get_engine() + 0x1cd34)[scale_index];
@@ -765,31 +792,21 @@ private:
         ++scene_.drawn_count;
     }
 
-    LodQuery& make_nested_query(uint32_t alpha, bool is_opaque, float radius) {
-        LodQuery& nested = *guest<LodQuery>(c_->x[31] + 32);
-        nested.position = query_.position;
+    // The game leaves the occluders of a previous LOD and the large blend distance unset; here they are those of the outer query.
+    bool update_nested_parts(uint32_t alpha, bool is_opaque, float radius) {
+        LodQuery nested = query_;
         nested.fixed_alpha = alpha;
         nested.is_fixed_alpha_opaque = is_opaque ? 1 : 0;
         nested.radius = radius;
-        nested.blend_distance_sq = query_.blend_distance_sq;
-        nested.instances = query_.instances;
-        return nested;
-    }
 
-    bool has_nested_scene() const { return (scene_.settings->flags & 2) != 0; }
-
-    bool update_nested_parts(LodQuery& nested, uint32_t return_offset) {
         MapScene* scene = &scene_;
-        if (has_nested_scene()) {
+        const bool has_nested_scene = (scene_.settings->flags & 2) != 0;
+        if (has_nested_scene) {
             scene = scene_.nested_scene;
             scene->tree = scene->trees[0];
         }
         const PartTree& tree = *scene->tree;
-        c_->x[0] = reinterpret_cast<uint64_t>(scene);
-        c_->x[1] = reinterpret_cast<uint64_t>(tree.nodes + tree.node_of_part[part_.node]);
-        c_->x[2] = reinterpret_cast<uint64_t>(&nested);
-        call_guest(c_, g_main_base + 0x10e58c0, return_offset);
-        return (c_->x[0] & 1) != 0;
+        return update_node(c_, *scene, tree.nodes[tree.node_of_part[part_.node]], nested, distance_scale_);
     }
 
     void show_nested(int32_t lod, float radius) {
@@ -811,9 +828,7 @@ private:
             }
         }
         const bool is_fading = alpha != 0xff;
-        LodQuery& nested = make_nested_query(is_fading ? alpha : 0, true, radius);
-        nested.occluders = query_.occluders;
-        update_nested_parts(nested, 0x10e6008);
+        update_nested_parts(is_fading ? alpha : 0, true, radius);
 
         if (is_fading) {
             const uint32_t previous = (scene_.records + group_.first)[state_.lod].mesh;
@@ -937,10 +952,7 @@ private:
 
     bool show_previous_lod(const LodRecord& previous) {
         if (!is_loaded(previous.mesh)) return false;
-        if (is_nested(previous.mesh)) {
-            const uint32_t return_offset = has_nested_scene() ? 0x10e64f0 : 0x10e649c;
-            return update_nested_parts(make_nested_query(state_.alpha, false, previous.radius), return_offset);
-        }
+        if (is_nested(previous.mesh)) return update_nested_parts(state_.alpha, false, previous.radius);
 
         PartStatePool& pool = *scene_.previous_lods;
         if (pool.capacity <= pool.used) return false;
@@ -974,6 +986,7 @@ private:
     const LodQuery& query_;
     const LodGroup& group_;
     const LodRecord* records_;
+    float distance_scale_;
     float distance_sq_;
 };
 
@@ -982,9 +995,79 @@ int update_part_lod(Ctx* c, uint64_t, void*) {
     const MapPart& part = *guest<const MapPart>(c->x[1]);
     PartState& state = *guest<PartState>(c->x[2]);
     const LodQuery& query = *guest<const LodQuery>(c->x[3]);
-    const GuestFrame frame(c, 208, 112);
-    const bool is_shown = LodUpdate(c, scene, part, state, query).run();
+    const float distance_scale = read_draw_distance_scale(c);
+    const GuestFrame frame(c, 16, 0);
+    const bool is_shown = LodUpdate(c, scene, part, state, query, distance_scale).run();
     c->x[0] = is_shown ? 1 : 0;
+    return 1;
+}
+
+// ---- main+0x10e58c0: the parts of a map in a tree of boxes --------------------------------------------------------------------------------
+
+// The share of a part its fade shows: 1 without a running fade.
+float read_part_fade(Ctx* c, const MapPart& part, const PartState& state, const LodQuery& query) {
+    call_guest(c, g_main_base + 0xfe93b0, 0x10e65d8);
+    float share = 0.0f;
+    c->x[1] = to_guest(&share);
+    c->x[2] = part.fade;
+    call_guest(c, g_main_base + 0xff1170, 0x10e65e4);
+    const bool is_final = (c->x[0] & 1) != 0;
+    if (is_final) return share;
+    if (share <= 0.0f) return 0.0f;
+    if (query.instances->has_fades == 0) return 1.0f;
+    const uint64_t instance = query.instances->objects[state.instance];
+    set_float_argument(c, 0.0f);
+    c->x[0] = instance;
+    call_guest(c, load<uint64_t>(load<uint64_t>(instance) + 24), 0x10e6614);
+    return c->v[0].f[0];
+}
+
+bool update_node_parts(Ctx* c, MapScene& scene, const PartNode& node, LodQuery& query, float distance_scale) {
+    const uint32_t* indices = reinterpret_cast<const uint32_t*>(scene.tree->indices + node.parts_offset);
+    bool is_any_shown = false;
+    for (uint32_t i = 0; i < node.part_count; ++i) {
+        const PartTree& tree = *scene.tree;
+        const MapPart& part = tree.parts[indices[i]];
+        const bool is_hidden = part.hidden != 0 && has_bit(tree.switches->hidden, part.hidden - 1u);
+        if (is_hidden) continue;
+        PartState& state = tree.states[indices[i]];
+        if (part.fade == 0) {
+            is_any_shown |= LodUpdate(c, scene, part, state, query, distance_scale).run();
+            continue;
+        }
+
+        const float share = read_part_fade(c, part, state, query);
+        const bool is_visible = share > 0.0f;
+        if (!is_visible) continue;
+        const uint32_t outer_alpha = query.fixed_alpha;
+        query.fixed_alpha = share < 1.0f ? static_cast<uint32_t>(static_cast<int32_t>(share * 255.0f)) : 0;
+        is_any_shown |= LodUpdate(c, scene, part, state, query, distance_scale).run();
+        query.fixed_alpha = outer_alpha;
+    }
+    return is_any_shown;
+}
+
+bool update_node(Ctx* c, MapScene& scene, const PartNode& node, LodQuery& query, float distance_scale) {
+    const Vec3 to_node = query.position - node.center;
+    const bool is_too_far = dot(to_node, to_node) * distance_scale > node.limit_sq;
+    if (is_too_far || is_outside(*scene.view, node.center, node.radius)) return false;
+
+    bool is_any_shown = false;
+    const uint16_t* children = reinterpret_cast<const uint16_t*>(scene.tree->indices + node.children_offset);
+    for (uint32_t i = 0; i < node.child_count; ++i) {
+        is_any_shown |= update_node(c, scene, scene.tree->nodes[children[i]], query, distance_scale);
+    }
+    is_any_shown |= update_node_parts(c, scene, node, query, distance_scale);
+    return is_any_shown;
+}
+
+int update_part_tree(Ctx* c, uint64_t, void*) {
+    MapScene& scene = *guest<MapScene>(c->x[0]);
+    const PartNode& node = *guest<const PartNode>(c->x[1]);
+    LodQuery& query = *guest<LodQuery>(c->x[2]);
+    const float distance_scale = read_draw_distance_scale(c);
+    const GuestFrame frame(c, 16, 0);
+    c->x[0] = update_node(c, scene, node, query, distance_scale) ? 1 : 0;
     return 1;
 }
 
@@ -1642,6 +1725,7 @@ void arm_native_scene(uint64_t main_base) {
     nxrt::hook_add_entry(main_base + 0x1027b40, write_instance_rows);
     nxrt::hook_add_entry(main_base + 0x1025820, select_instance_blocks);
     nxrt::hook_add_entry(main_base + 0x10262c0, select_instances);
+    nxrt::hook_add_entry(main_base + 0x10e58c0, update_part_tree);
     nxrt::hook_add_entry(main_base + 0x10e5b60, update_part_lod);
     nxrt::hook_add_entry(main_base + 0x103ed00, update_model_bounds);
     nxrt::hook_add_entry(main_base + 0x10e3c40, update_texture_use);

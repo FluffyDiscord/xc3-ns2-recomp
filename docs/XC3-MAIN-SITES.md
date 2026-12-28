@@ -142,7 +142,9 @@ same bytes as the lifted code, or records the same bindings. An instruction word
 | `entryhook 7101025820`, `71010262c0` | select blocks of instances and single instances: box, distance and fade tests |
 | `entryhook 7101056fc0` | selects the grass, plants and small objects of a map: four workers and the drawing thread run the tests, the drawing thread adds the results in the game's order (`xc3/src/xc3_parallel_scene.cpp`, `[xc3] parallel_scene`). The workers also write the rows of `main+0x1027b40` for it |
 | `entryhook 71010f0a80` | sorts the lights into the cells of the view. The game's own function runs on a worker, with its own registers and stack, while the drawing thread goes on |
-| `entryhook 7100fc2f10` | records the scene. The hook first waits for the rows and the lights the workers write |
+| `entryhook 7101061160` | sways the plants and writes their matrices, 176 steps a frame. The game's own function runs on a worker, as for the lights. It starts right after the grass of a map when the wind is the one of the last frame |
+| `entryhook 7100fc2f10` | records the scene. The hook first waits for the rows, lights and plants the workers write |
+| `entryhook 71010e58c0` | walks the tree of a map's parts and updates the parts in range and view. A nested walk gets the occluders and blend distances of the outer one; the game leaves two of them unset |
 | `entryhook 71010e5b60` | detail level and visibility of map parts. It holds its own copy of the radius change of `[xc3] max_lod` |
 | `entryhook 710103ed00` | scale and world box of a model, from its bones or from its own box. When a value is not a number, the lifted code runs |
 | `entryhook 71010e3c40` | marks the materials and textures of a map's visible meshes, and what still waits for a texture. The two passes over all materials and meshes run only when a texture is missing |
