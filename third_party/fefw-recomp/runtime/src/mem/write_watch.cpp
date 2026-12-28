@@ -403,6 +403,16 @@ uint64_t find_armed(const Region* r, uint64_t page, uint64_t end) {   // first a
     return end;
 }
 
+uint64_t find_armed_end(const Region* r, uint64_t page, uint64_t end) {   // one past the last armed page of [page, end); page when none
+    while (page < end) {
+        const uint64_t last = end - 1;
+        const uint64_t bits = r->prot[last >> 6].load(std::memory_order_acquire) << (63 - (last & 63));
+        if (bits) return std::max(page, end - static_cast<uint64_t>(std::countl_zero(bits)));
+        end = last & ~uint64_t{63};
+    }
+    return page;
+}
+
 void drop_armed_page(Region* r, uint64_t page) {   // as a write fault would leave it
     const uint64_t b = bit(page);
     r->prot[page >> 6].fetch_and(~b, std::memory_order_acq_rel);
@@ -447,7 +457,8 @@ uint64_t query_armed_pages(Region* r, OnWritten&& on_written, OnLost&& on_lost) 
     static const bool span_enabled = nxrt::config_get_bool("memory", "ww_span", true);
     while (page < end) {
         const uint64_t block_end = unit_end(page, kWatchBlock);
-        if (!span_enabled || !query(page, block_end)) {
+        const uint64_t armed_end = find_armed_end(r, page, block_end);
+        if (!span_enabled || !query(page, armed_end)) {
             for (uint64_t first = page; first < block_end;) {
                 const uint64_t granule_end = unit_end(first, kGranuleBytes);
                 if (!query(first, granule_end)) {

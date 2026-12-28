@@ -167,6 +167,7 @@ This directory is a **modified fork** of `Goldoire/fefw-recomp` (the original Gi
 | `runtime/THIRD_PARTY_NOTICES.md` | 2026-11-23 | clarify unbundled AMD FidelityFX (v2.4.0 binary EULA & v1.1.4 MIT) and NVIDIA Streamline/DLSS binaries plus optional user-confirmed direct launcher downloads |
 | `runtime/include/nxrt/write_watch.h` | 2026-11-21 | write-watch: per-64 KiB-reservation queries (capture_poll) for submit-time captures; VAMM pages tracked by GetWriteWatch |
 | `runtime/src/mem/write_watch.cpp` | 2026-11-21 | write-watch: VAMM (MapPhysicalMemory) pages tracked through their write-watch record; capture_poll for submit-time captures |
+| `runtime/src/mem/write_watch.cpp` | 2026-12-28 | write-watch: a query ends at the last tracked page of its block |
 | `runtime/tests/test_svc_memory.cpp` | 2026-11-21 | test: a large UnmapPhysicalMemory followed by a map of the same range succeeds |
 | `runtime/src/gfx/nvn/api_device.cpp` | 2026-11-23 | [nvn] sync_scope switch: window-acquire syncs can wait for all GPU work (NVIDIA fallback) handle `nvnWindowGetCrop` out-of-order `(int*, int*, int*, int*)` call and sanitize `R11G11B10F` clear colors; `[nvn] acquire_wait` (`auto` skips slot wait while `mirror_capture` is on) |
 | `runtime/src/gfx/nvn/api_memory.cpp` | 2026-11-21 | [nvn] pool_prefetch_init: every GPU-reachable pool is imported in the background when it is made, not at its first draw |
