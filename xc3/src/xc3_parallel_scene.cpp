@@ -403,11 +403,24 @@ void request_plants(uint64_t plants) {
     if (!g_plant_start.is_early) *guest<uint32_t>(plants + 0xb180) |= 2;
 }
 
+// The plants read the engine's current view. The game sets it back to the first one before it starts them.
+bool draws_first_view_only() {
+    const uint64_t views = get_engine() + 0x7f0;
+    for (uint32_t i = 0; i < 8; ++i) {
+        const uint32_t flags = load<uint32_t>(views + i * 0x58 + 0x50);
+        const bool is_drawn = (flags & 0x11) == 1;
+        const bool is_first = i == 0;
+        if (is_drawn != is_first) return false;
+    }
+    return true;
+}
+
 // The plants need the wind of the last map and the request of its grass. A map with the wind of the last frame is taken for the last one, so
 // its grass starts them. Otherwise they start where the game does it.
 void start_plants_early(const Ctx& caller, uint64_t plants) {
     const bool has_last_wind = read_wind(plants) == g_plant_start.last_wind;
     if (g_plant_start.is_early || !has_last_wind) return;
+    if (!draws_first_view_only()) return;
     request_plants(plants);
     Ctx context = caller;
     context.x[0] = plants;

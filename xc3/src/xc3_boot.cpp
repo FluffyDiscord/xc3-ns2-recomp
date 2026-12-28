@@ -2368,10 +2368,14 @@ struct UwLayout {
     uint32_t drawn_frame = 0;
     float lo = 1.0f, hi = -1.0f;
     int side = 0;
-    bool is_beside_menu = false;    // a menu was on screen when it appeared: the menu's button hints stay with it
+    bool is_beside_menu = false;    // a menu was on screen when it appeared and still is: the menu's button hints stay with it
     bool has_inner_items = false;   // false: only items anchored on a screen edge, like the battle frame's corner glows
 };
 static thread_local uint32_t t_uw_menu_frame = 0;
+static thread_local std::chrono::steady_clock::time_point t_uw_menu_time;
+
+// A time, not a number of frames: at 240 fps, 30 frames are shorter than the change from one menu page to the next.
+static bool uw_is_menu_gone() { return std::chrono::steady_clock::now() - t_uw_menu_time > std::chrono::milliseconds(500); }
 
 static int uw_find_side(const UwLayout &layout) {
     if (layout.is_beside_menu) return 0;
@@ -2387,13 +2391,19 @@ static const UwLayout &uw_add_item(uint64_t object, float lo, float hi, bool is_
     if (is_new) {
         layout = {};
         layout.is_beside_menu = t_ui_frame - t_uw_menu_frame <= 2;
+        layout.drawn_frame = t_ui_frame;
+        std::erase_if(layouts, [](const auto &entry) { return t_ui_frame - entry.second.drawn_frame > UW_LAYOUT_GONE; });
     }
     layout.drawn_frame = t_ui_frame;
     layout.lo = (std::min)(layout.lo, lo);
     layout.hi = (std::max)(layout.hi, hi);
     layout.has_inner_items |= !is_on_edge;
     const bool is_menu = layout.has_inner_items && layout.lo < -UW_MENU_REACH && layout.hi > UW_MENU_REACH;
-    if (is_menu) t_uw_menu_frame = t_ui_frame;
+    if (is_menu) {
+        t_uw_menu_frame = t_ui_frame;
+        t_uw_menu_time = std::chrono::steady_clock::now();
+    }
+    if (layout.is_beside_menu) layout.is_beside_menu = !uw_is_menu_gone();
     const int side = uw_find_side(layout);
     if (g_uw_trace && (is_new || side != layout.side)) {
         NXLOG_I("xc3", "uw: layout %llx -> side %d (%s, ends %.3f..%.3f, beside a menu %d)", static_cast<unsigned long long>(object), side,
@@ -5710,11 +5720,12 @@ int main(int argc, char **argv) {
                                           {main_base + 0xf9fff0, 0x2d480c02u}, {main_base + 0x1104204, 0xa9bb7bfdu},
                                           {main_base + 0xfbdd00, 0x3100045fu}, {main_base + 0xfa8b60, 0xb0005a09u}, {main_base + 0xfa8d90, 0x90005cc8u},
                                           {main_base + 0x103ddb0, 0xf9455c08u}, {main_base + 0x103ddb4, 0xb7500968u}, {main_base + 0x1035dc0, 0x79562808u}, {main_base + 0x1035dc4, 0x37180248u},
+                                          {main_base + 0xfddce4, 0xa9bb7bfdu}, {main_base + 0xfdcd18, 0x97ff6c9eu}, {main_base + 0xfdcde8, 0x97ff6c62u},
                                           {main_base + 0xfb7fe4, 0xa9bb7bfdu}, {main_base + 0xfb67a4, 0x5400058bu}, {main_base + 0xfb75e4, 0xa9bd7bfdu},
                                           {main_base + 0xfb7684, 0xa9bd7bfdu}, {main_base + 0xfb7704, 0xa9bd7bfdu}, {main_base + 0xfb6104, 0xa9bc7bfdu}});
     if (has_scene_code) {
         xc3::arm_native_scene(main_base);
-        // safe with its hook on main+0x103ddb0, which fills a model's bones before the GPU reads them
+        // safe with its hooks on main+0x103ddb0 and main+0xfddce0, which fill what the game writes after its first use
         if (!nxrt::config_has("nvn", "send_ahead")) nxrt::config_set("nvn", "send_ahead", "1");
     }
     const bool has_blended_objects = has_code({{main_base + 0x1017c9c, 0x52a1041bu}, {main_base + 0x1017d08, 0x52800280u}, {main_base + 0x1017f2c, 0x52a1041bu},

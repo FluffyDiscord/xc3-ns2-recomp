@@ -1745,14 +1745,12 @@ public:
         : grid_(grid), size_(size), cells_(cells), frame_(grid.frames[grid.frame]) {}
 
     void run() {
-        const uint32_t layer = size_.height * size_.depth;
         for (uint32_t x = 0; x < size_.width; ++x) {
             for (uint32_t y = 0; y < size_.height; ++y) {
                 for (uint32_t z = 0; z < size_.depth; ++z) {
                     LightCell& cell = cells_[index_];
                     const bool has_lights = add_lights(cell);
-                    const bool is_shared = has_lights && ((z != 0 && share(cell, 1)) || (x != 0 && share(cell, layer)) || (y != 0 && share(cell, size_.depth)));
-                    if (is_shared) count_ = cell_start_;
+                    if (has_lights) share_with_neighbor(cell, x, y, z);
                     ++index_;
                 }
             }
@@ -1773,6 +1771,14 @@ private:
         const uint32_t start = count_;
         for (; node != nullptr; node = node->next) frame_.indices[count_++] = node->light;
         return static_cast<uint16_t>(count_ - start);
+    }
+
+    void share_with_neighbor(LightCell& cell, uint32_t x, uint32_t y, uint32_t z) {
+        const uint32_t layer = size_.height * size_.depth;
+        bool is_shared = z != 0 && share(cell, 1);
+        if (!is_shared) is_shared = x != 0 && share(cell, layer);
+        if (!is_shared) is_shared = y != 0 && share(cell, size_.depth);
+        if (is_shared) count_ = cell_start_;
     }
 
     bool share(LightCell& cell, uint32_t distance) {
@@ -1833,6 +1839,51 @@ int fill_model_before_skinning(Ctx* c, uint64_t, void*) {
     return 0;
 }
 
+// ---- main+0xfddce0: the first draw of an effect at half size ---------------------------------------------------------------------------
+
+void store_transposed(float* to, const Matrix& matrix) {
+    for (int column = 0; column < 4; ++column)
+        for (int row = 0; row < 4; ++row) *to++ = matrix.rows[row][column];
+}
+
+Matrix multiply(const Matrix& left, const Matrix& right) {
+    Matrix product;
+    for (int row = 0; row < 4; ++row) {
+        const float* factors = left.rows[row];
+        for (int column = 0; column < 4; ++column) {
+            float sum = right.rows[0][column] * factors[0];
+            for (int i = 1; i < 4; ++i) sum = std::fma(right.rows[i][column], factors[i], sum);
+            product.rows[row][column] = sum;
+        }
+    }
+    return product;
+}
+
+// The game draws the effect with these constants and fills them later in the frame, in main+0xfdcbb0: too late for a GPU that has started.
+int fill_effect_before_draw(Ctx* c, uint64_t, void*) {
+    const uint64_t effect = c->x[0];
+    const uint64_t state = load<uint64_t>(load<uint64_t>(g_main_base + 0x1b40698) + 0x48);
+    const bool has_effects = load<uint8_t>(state + 0x61) == 1;
+    const bool is_off = (load<uint8_t>(state + 0x62) & 1) != 0;
+    const bool is_loaded = load<uint64_t>(effect + 0x20) != 0;
+    const bool is_outdated = load<uint8_t>(effect + 0xd0) == 1;
+    if (!has_effects || is_off || !is_loaded || !is_outdated) return 0;
+
+    const uint64_t view = load<uint64_t>(state + 0x38);
+    const uint64_t target = load<uint64_t>(state + 0x40);
+    const Matrix& to_view = *guest<const Matrix>(view + 0x50);
+    const Matrix& projection = *guest<const Matrix>(view + 0xd0);
+    const float near_plane = load<float>(view + 0x3d0), far_plane = load<float>(view + 0x3d4);
+    const float width = static_cast<float>(load<uint32_t>(target + 0x14a4)), height = static_cast<float>(load<uint32_t>(target + 0x14a8));
+    const int32_t frame_copy = load<int32_t>(g_main_base + 0x1b40060);
+    float* constants = guest<float>(load<uint64_t>(effect + 0x88 + frame_copy * 8));
+    store_transposed(constants, to_view);
+    store_transposed(constants + 16, multiply(to_view, projection));
+    const float rest[8] = {far_plane - near_plane, far_plane * near_plane, far_plane, 0.0f, width, height, 1.0f / width, 1.0f / height};
+    std::copy(std::begin(rest), std::end(rest), constants + 32);
+    return 0;
+}
+
 }  // namespace
 
 void arm_native_scene(uint64_t main_base) {
@@ -1848,6 +1899,7 @@ void arm_native_scene(uint64_t main_base) {
     nxrt::hook_add_entry(main_base + 0xf9fff0, build_box_planes);
     nxrt::hook_add_entry(main_base + 0x1104200, bind_material_textures);
     nxrt::hook_add_entry(main_base + 0x103ddb0, fill_model_before_skinning);
+    nxrt::hook_add_entry(main_base + 0xfddce0, fill_effect_before_draw);
     nxrt::hook_add_mid(main_base + 0x10f21fc, write_light_cells);
     nxrt::hook_add_entry(main_base + 0xfb7fe0, bind_constant_buffer);
     nxrt::hook_add_entry(main_base + 0xfb67a0, copy_words);

@@ -304,6 +304,7 @@ entryhook 71010e3c40  # materials and textures a map uses
 entryhook 7100f9fff0  # planes of a turned box
 entryhook 7101104200  # binds the textures of a material
 entryhook 710103ddb0  # moves a model's vertices with its bones: bones and matrices are filled first
+entryhook 7100fddce0  # first draw of an effect at half size: its constants are filled first
 entryhook 7100fb7fe0  # binds a constant buffer
 entryhook 7100fb67a0  # copies constants
 entryhook 7100fb75e0  # finds a sampler of a program by name
