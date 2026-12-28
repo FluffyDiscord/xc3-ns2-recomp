@@ -64,6 +64,24 @@ namespace {
 constexpr const char* kTag = "gfx";
 constexpr const char* kValidationLayer = "VK_LAYER_KHRONOS_validation";
 
+std::atomic<uint64_t> g_destroyed_count{0};
+
+// The driver's function behind one of volk's pointers.
+template <auto* Function>
+inline std::remove_pointer_t<decltype(Function)> driver = nullptr;
+
+template <auto* Function, class Handle>
+void VKAPI_CALL destroy_and_count(VkDevice device, Handle handle, const VkAllocationCallbacks* allocator) {
+    g_destroyed_count.fetch_add(1);
+    driver<Function>(device, handle, allocator);
+}
+
+template <auto* Function, class Handle>
+void count_calls() {
+    driver<Function> = *Function;
+    *Function = destroy_and_count<Function, Handle>;
+}
+
 std::string lower(std::string s) {
     for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return s;
@@ -983,6 +1001,10 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     }
     volkLoadDevice(device_);
     recorder::install(config_get_bool("nvn", "render_threads", true));
+    count_calls<&vkDestroyImageView, VkImageView>();
+    count_calls<&vkDestroySampler, VkSampler>();
+    count_calls<&vkDestroyBuffer, VkBuffer>();
+    count_calls<&vkDestroyBufferView, VkBufferView>();
     vkGetDeviceQueue(device_, queue_family_, 0, &queue_);
     if (fg_queues) extras::ffx_fg_install(*this, fg_queues);
     if (presenter_queues) vkGetDeviceQueue(device_, queue_family_, 1 + fg_queues, &present_queue_);
@@ -1317,9 +1339,15 @@ VkResult Device::create_buffer(VkDeviceSize size, VkBufferUsageFlags usage, Memo
 }
 
 void Device::destroy_buffer(Buffer& b) {
-    if (b.buffer) { vmaDestroyBuffer(vma_, b.buffer, b.allocation); vk_gauge_buffers().sub(1); }
+    if (b.buffer) {
+        g_destroyed_count.fetch_add(1);   // the allocator has the driver's own function
+        vmaDestroyBuffer(vma_, b.buffer, b.allocation);
+        vk_gauge_buffers().sub(1);
+    }
     b = Buffer{};
 }
+
+uint64_t get_destroyed_count() { return g_destroyed_count.load(std::memory_order_acquire); }
 
 void Device::flush_buffer(const Buffer& b) {
     if (b.allocation) vmaFlushAllocation(vma_, b.allocation, 0, VK_WHOLE_SIZE);

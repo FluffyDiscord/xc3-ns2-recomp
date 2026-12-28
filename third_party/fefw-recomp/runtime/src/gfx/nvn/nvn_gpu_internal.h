@@ -93,6 +93,10 @@ struct Frame {
     VkCommandBuffer prologue();
     // A descriptor set of this submission's pool (freed when the slot is reused). Null on failure.
     VkDescriptorSet alloc_set(VkDescriptorSetLayout layout);
+    // A descriptor set for this submission and later ones, until release_kept_sets(). Null on failure.
+    VkDescriptorSet alloc_kept_set(VkDescriptorSetLayout layout);
+    // Frees them all once this submission has completed. No later submission may use one.
+    void release_kept_sets();
 };
 
 // [nvn] split_draws = N: at a pass boundary the replay hands the commands recorded so far to the GPU and goes on in a new command buffer

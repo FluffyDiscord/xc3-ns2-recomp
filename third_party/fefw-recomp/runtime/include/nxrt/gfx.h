@@ -172,6 +172,10 @@ struct Checkpoint {
     const char* shader = nullptr;
 };
 
+// Buffers, their views, image views and samplers destroyed so far, on any thread. When it changes, a handle kept from before may already
+// belong to something else.
+uint64_t get_destroyed_count();
+
 class Device {
 public:
     // Creates instance, device and allocator. Returns null and fills *error on failure. Needs platform::init() and a window

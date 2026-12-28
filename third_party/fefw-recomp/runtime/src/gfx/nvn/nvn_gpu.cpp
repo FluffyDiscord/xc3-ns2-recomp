@@ -134,6 +134,8 @@ struct Gpu {
     std::chrono::steady_clock::time_point last_present{};
     Slot slots[kSlots];
     std::vector<VkDescriptorPool> free_dpools;   // render thread: reset, for whichever slot needs one next
+    std::vector<VkDescriptorPool> kept_dpools;   // render thread: of the sets that outlive their submission; the last one is being filled
+    uint64_t kept_sets = 0;                      // sets allocated from kept_dpools
     std::deque<UploadChunk> uploads;      // render thread: oldest serial first, the last one is being filled (shared by successive submissions)
     VkQueryPool qpool = VK_NULL_HANDLE;   // frame trace: two timestamps per slot
     VkQueryPool gpool = VK_NULL_HANDLE;   // GPU pass profiler ([prof] gpu_passes): kGpMax timestamps per slot
@@ -674,25 +676,25 @@ void Frame::defer(std::function<void()> fn) {
     g_gauge_deferred.add(1);
 }
 
-VkDescriptorSet Frame::alloc_set(VkDescriptorSetLayout layout) {
+namespace {
+VkDescriptorSet alloc_set_from(std::vector<VkDescriptorPool>& pools, uint64_t& set_count, VkDescriptorSetLayout layout) {
     if (g->dev->device_lost()) return VK_NULL_HANDLE;
-    Slot& s = *static_cast<Slot*>(slot);
     for (int attempt = 0; attempt < 2; ++attempt) {
-        const bool needs_pool = s.dpools.empty() || attempt > 0;
+        const bool needs_pool = pools.empty() || attempt > 0;
         if (needs_pool) {
             VkDescriptorPool p = take_dpool();
             if (!p) return VK_NULL_HANDLE;
-            s.dpools.push_back(p);
+            pools.push_back(p);
         }
         VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-        ai.descriptorPool = s.dpools.back();
+        ai.descriptorPool = pools.back();
         ai.descriptorSetCount = 1;
         ai.pSetLayouts = &layout;
         VkDescriptorSet set = VK_NULL_HANDLE;
         const VkResult r = vkAllocateDescriptorSets(g->dev->device(), &ai, &set);
         if (r == VK_SUCCESS) {
             g->ctr.descriptor_sets.fetch_add(1, std::memory_order_relaxed);
-            s.sets_live++;
+            ++set_count;
             vk_gauge_descriptor_sets().add(1);
             return set;
         }
@@ -705,6 +707,21 @@ VkDescriptorSet Frame::alloc_set(VkDescriptorSetLayout layout) {
         if (r != VK_ERROR_OUT_OF_POOL_MEMORY && r != VK_ERROR_FRAGMENTED_POOL) return VK_NULL_HANDLE;
     }
     return VK_NULL_HANDLE;
+}
+}  // namespace
+
+VkDescriptorSet Frame::alloc_set(VkDescriptorSetLayout layout) {
+    Slot& s = *static_cast<Slot*>(slot);
+    return alloc_set_from(s.dpools, s.sets_live, layout);
+}
+
+VkDescriptorSet Frame::alloc_kept_set(VkDescriptorSetLayout layout) { return alloc_set_from(g->kept_dpools, g->kept_sets, layout); }
+
+void Frame::release_kept_sets() {
+    Slot& s = *static_cast<Slot*>(slot);
+    s.dpools.insert(s.dpools.begin(), g->kept_dpools.begin(), g->kept_dpools.end());
+    s.sets_live += std::exchange(g->kept_sets, 0);
+    g->kept_dpools.clear();
 }
 
 // ---- general helpers ---------------------------------------------------------------------------------------------------
@@ -1938,6 +1955,8 @@ void tear_down() {
             if (s.cb) vk_gauge_command_buffers().sub(1);
         }
     }
+    gp->free_dpools.insert(gp->free_dpools.end(), gp->kept_dpools.begin(), gp->kept_dpools.end());
+    vk_gauge_descriptor_sets().sub(static_cast<int64_t>(gp->kept_sets));
     for (VkDescriptorPool p : gp->free_dpools) vkDestroyDescriptorPool(d.device(), p, nullptr);
     vk_gauge_descriptor_pools().sub(static_cast<int64_t>(gp->free_dpools.size()));
     for (auto& chunk : gp->uploads) d.destroy_buffer(chunk.buffer);

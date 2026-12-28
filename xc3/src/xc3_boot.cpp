@@ -5713,7 +5713,7 @@ int main(int argc, char **argv) {
     if (has_scene_code) {
         xc3::arm_native_scene(main_base);
         // safe with its hook on main+0x103ddb0, which fills a model's bones before the GPU reads them
-        if (!nxrt::config_has("nvn", "send_ahead")) nxrt::config_set("nvn", "send_ahead", "2");
+        if (!nxrt::config_has("nvn", "send_ahead")) nxrt::config_set("nvn", "send_ahead", "1");
     }
     const bool has_blended_objects = has_code({{main_base + 0x1017c9c, 0x52a1041bu}, {main_base + 0x1017d08, 0x52800280u}, {main_base + 0x1017f2c, 0x52a1041bu},
                                                {main_base + 0x1017f6c, 0x52800280u}, {main_base + 0x101800c, 0xf9455e68u}});

@@ -195,8 +195,8 @@ extern bool g_texels_read_reports;
 void flush_pending_reports_if_overlaps(uint64_t addr, uint64_t size);
 void flush_pending_reports_for_query(VkQueryPool qp, uint32_t slot);
 void prepare_sample_query();
-// This submission's descriptor sets by content key: open addressing, emptied by moving the generation (an unordered_map's node per set
-// and its lookups were ~1.7 % of the render thread; rt agent, notes/rt.md). Grows when half full.
+// Descriptor sets by content key, kept across submissions (find_set): open addressing, emptied by moving the generation (an
+// unordered_map's node per set and its lookups were ~1.7 % of the render thread; rt agent, notes/rt.md). Grows when half full.
 struct SetCache {
     struct Slot { uint64_t key = 0, gen = 0; VkDescriptorSet ds = VK_NULL_HANDLE; };
     std::vector<Slot> slots = std::vector<Slot>(8192);
@@ -229,6 +229,21 @@ struct SetCache {
     void clear() { ++gen; used = 0; }
 };
 SetCache g_set_cache;
+
+// XC3 NS2's field binds about 1,400 different sets a frame, 97 % of them with the content of an earlier frame. They are kept until
+// something a set can point to is destroyed, or too many have piled up.
+VkDescriptorSet find_set(uint64_t key) {
+    static uint64_t known_destroyed = 0;
+    const uint64_t destroyed = gfx::get_destroyed_count();
+    const bool may_be_stale = destroyed != known_destroyed;
+    const bool is_full = g_set_cache.used >= 32768;
+    if (may_be_stale || is_full) {
+        known_destroyed = destroyed;
+        g_set_cache.clear();
+        F->release_kept_sets();
+    }
+    return g_set_cache.find(key);
+}
 VkPipeline g_bound_pipeline = VK_NULL_HANDLE;
 VkCommandBuffer g_bound_ds_cb = VK_NULL_HANDLE;
 VkPipelineLayout g_bound_ds_layout = VK_NULL_HANDLE;
@@ -3964,9 +3979,9 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
         return VK_NULL_HANDLE;
     }
     if (use_tpl) {
-        if (const VkDescriptorSet hit = g_set_cache.find(key)) { ++g_rs.set_hits; return hit; }
+        if (const VkDescriptorSet hit = find_set(key)) { ++g_rs.set_hits; return hit; }
         RsScope rs_alloc(kRsAlloc);
-        VkDescriptorSet ds = F->alloc_set(pl.sets[set]);
+        VkDescriptorSet ds = F->alloc_kept_set(pl.sets[set]);
         if (!ds) return VK_NULL_HANDLE;
         g_rs.set_writes += tpl_idx;
         vkUpdateDescriptorSetWithTemplate(vkdev(), ds, pl.templates[set], tpl_slots);
@@ -3974,7 +3989,7 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
         return ds;
     }
     std::vector<VkWriteDescriptorSet>& writes = *p_writes;
-    if (const VkDescriptorSet hit = g_set_cache.find(key)) { ++g_rs.set_hits; return hit; }
+    if (const VkDescriptorSet hit = find_set(key)) { ++g_rs.set_hits; return hit; }
     if (rs_on()) {   // replay_stats: what differs from the last set made for this layout
         struct D { uint32_t binding, type; uint64_t a, b, c; };
         static std::unordered_map<VkDescriptorSetLayout, std::vector<D>> last;
@@ -4008,7 +4023,7 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
         l.assign(cur.begin(), cur.end());
     }
     RsScope rs_alloc(kRsAlloc);   // replay_stats: the miss path (draw sets and dispatch sets)
-    VkDescriptorSet ds = F->alloc_set(pl.sets[set]);
+    VkDescriptorSet ds = F->alloc_kept_set(pl.sets[set]);
     if (!ds) return VK_NULL_HANDLE;
     g_rs.set_writes += writes.size();
     for (auto& w : writes) w.dstSet = ds;
@@ -9450,7 +9465,6 @@ void replay_begin_submit(Frame& f) {
     g_draw_idx = 0;
     ++g_dbg_frame;
     P = Pass();
-    g_set_cache.clear();
     {   // [nvn] tex_preupload (default on): textures whose background preparation has finished are uploaded here, outside every pass. An area
         // load (XC3 NS2: 402 textures, 256 MiB in one frame) otherwise ended and restarted the render pass at the first draw of each one
         // (prepare_textures): hundreds of pass breaks inside the G-buffer pass, ~90 ms of GPU time for one frame.
