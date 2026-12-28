@@ -5704,7 +5704,7 @@ int main(int argc, char **argv) {
     if (has_grass_code && wants_parallel_scene && !is_parallel) NXLOG_W("xc3", "parallel_scene: main+0x1025820 already has a hook");
     const bool has_scene_code = has_code({{main_base + 0x1027b40, 0x79404028u}, {main_base + 0x1025824, 0xfc180feau},
                                           {main_base + 0x10262c4, 0xd10283ffu}, {main_base + 0x10e58c4, 0xa9bc7bfdu}, {main_base + 0x10e6504, 0xfc190fe8u}, {main_base + 0x10e5b64, 0xd10343ffu},
-                                          {main_base + 0x103ed04, 0xd10343ffu}, {main_base + 0x10e3c44, 0xa9ba7bfdu},
+                                          {main_base + 0x10f0c64, 0x6db63befu}, {main_base + 0x10f21fc, 0xb9400308u}, {main_base + 0x103ed04, 0xd10343ffu}, {main_base + 0x10e3c44, 0xa9ba7bfdu},
                                           {main_base + 0xf9fff0, 0x2d480c02u}, {main_base + 0x1104204, 0xa9bb7bfdu},
                                           {main_base + 0xfbdd00, 0x3100045fu}, {main_base + 0xfa8b60, 0xb0005a09u}, {main_base + 0xfa8d90, 0x90005cc8u},
                                           {main_base + 0x103ddb0, 0xf9455c08u}, {main_base + 0x103ddb4, 0xb7500968u}, {main_base + 0x1035dc0, 0x79562808u}, {main_base + 0x1035dc4, 0x37180248u},

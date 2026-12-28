@@ -11,8 +11,6 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
-#include <vector>
 
 #include "nxrt/abi.h"
 
@@ -20,9 +18,8 @@ namespace xc3::scene {
 
 inline uint64_t g_main_base = 0;
 
-using PostponedWork = std::vector<std::function<void()>>;
-// Set while the parallel grass walk runs: main+0x1027b40 then only reserves its rows and adds the writing of them here.
-inline thread_local PostponedWork* t_postponed_rows = nullptr;
+// Set while the parallel grass walk runs: main+0x1027b40 then only reserves its rows and postpones the writing of them.
+inline thread_local bool t_postpones_rows = false;
 
 template <typename T>
 T* guest(uint64_t address) {

@@ -3,8 +3,12 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 
 namespace xc3 {
+
+// Drawing thread only: runs `work` on a worker, which is done with it before the recording of the scene starts.
+void postpone(std::function<void()> work);
 
 // Registers the parallel selection on its entry hooks. Call it before arm_native_scene; without the call the game's own loop runs.
 // False: another hook already answers main+0x1025820, nothing was registered.

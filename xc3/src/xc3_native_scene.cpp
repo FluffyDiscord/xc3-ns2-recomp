@@ -12,6 +12,7 @@
 //   main+0x1104200  binds the textures of a material
 //   main+0xfb7fe0   binds a constant buffer where the current program reads it
 //   main+0xfb67a0   copies constants
+//   main+0x10f21fc  the last part of main+0x10f0c60: joins the light lists of all cells of the view into one
 //   main+0xfb75e0, 0xfb7680, 0xfb7700, 0xfb6100   find a sampler, block, block member or option of a program by its name
 // One hook lets the lifted function run: main+0x103ddb0 (moves a model's vertices) first has the model's bones and matrices filled.
 // Structs mirror guest memory (guest pointers are host pointers). Only the fields these functions use have names.
@@ -32,6 +33,7 @@
 #include "nxrt/config.h"
 #include "nxrt/hooks.h"
 #include "nxrt/nvn_backend.h"
+#include "xc3_parallel_scene.h"
 #include "xc3_scene.h"
 
 namespace xc3 {
@@ -230,9 +232,9 @@ int write_instance_rows(Ctx* c, uint64_t, void*) {
     if (has_faded) cell.flags |= 8;
 
     InstanceRow* const faded_rows = guest<InstanceRow>(to_guest(rows) + solid_size);
-    if (t_postponed_rows != nullptr) {
-        t_postponed_rows->push_back([writer, solid, rows] { write_solid_rows(writer, solid, rows); });
-        if (has_faded) t_postponed_rows->push_back([writer, faded, faded_rows] { write_faded_rows(writer, faded, faded_rows); });
+    if (t_postpones_rows) {
+        postpone([writer, solid, rows] { write_solid_rows(writer, solid, rows); });
+        if (has_faded) postpone([writer, faded, faded_rows] { write_faded_rows(writer, faded, faded_rows); });
         return 1;
     }
     write_solid_rows(writer, solid, rows);
@@ -1698,6 +1700,120 @@ int find_option(Ctx* c, uint64_t, void*) {
     return 1;
 }
 
+// ---- main+0x10f21fc: the light lists of the cells -------------------------------------------------------------------------------------
+
+struct LightNode {
+    const LightNode* next;
+    uint8_t light;
+};
+
+struct LightCell {
+    uint32_t first;
+    uint16_t point_count;
+    uint16_t spot_count;
+};
+
+struct LightGridSize {
+    uint32_t width, height, depth;
+};
+
+struct LightGridFrame {
+    std::byte unused0[0x158];
+    uint32_t index_count;
+    std::byte unused1[44];
+    uint8_t* indices;
+};
+static_assert(offsetof(LightGridFrame, indices) == 0x188);
+static_assert(sizeof(LightGridFrame) == 0x190);
+
+struct LightGrid {
+    std::byte unused0[8];
+    int32_t frame;
+    std::byte unused1[20];
+    LightGridFrame frames[8];
+    std::byte unused2[32];
+    const LightNode** point_lists;
+    const LightNode** spot_lists;
+};
+static_assert(offsetof(LightGrid, frames) == 0x20);
+static_assert(offsetof(LightGrid, point_lists) == 0xcc0);
+
+// Cells with the same lights as the one before them in z, x or y share its part of the list.
+class LightCellWriter {
+public:
+    LightCellWriter(LightGrid& grid, const LightGridSize& size, LightCell* cells)
+        : grid_(grid), size_(size), cells_(cells), frame_(grid.frames[grid.frame]) {}
+
+    void run() {
+        const uint32_t layer = size_.height * size_.depth;
+        for (uint32_t x = 0; x < size_.width; ++x) {
+            for (uint32_t y = 0; y < size_.height; ++y) {
+                for (uint32_t z = 0; z < size_.depth; ++z) {
+                    LightCell& cell = cells_[index_];
+                    const bool has_lights = add_lights(cell);
+                    const bool is_shared = has_lights && ((z != 0 && share(cell, 1)) || (x != 0 && share(cell, layer)) || (y != 0 && share(cell, size_.depth)));
+                    if (is_shared) count_ = cell_start_;
+                    ++index_;
+                }
+            }
+        }
+        frame_.index_count = count_;
+    }
+
+private:
+    bool add_lights(LightCell& cell) {
+        cell_start_ = count_;
+        cell.first = count_;
+        cell.point_count = add_list(grid_.point_lists[index_]);
+        cell.spot_count = add_list(grid_.spot_lists[index_]);
+        return count_ != cell_start_;
+    }
+
+    uint16_t add_list(const LightNode* node) {
+        const uint32_t start = count_;
+        for (; node != nullptr; node = node->next) frame_.indices[count_++] = node->light;
+        return static_cast<uint16_t>(count_ - start);
+    }
+
+    bool share(LightCell& cell, uint32_t distance) {
+        const LightCell& other = *(&cell - distance);
+        const bool has_same_counts = other.point_count == cell.point_count && other.spot_count == cell.spot_count;
+        if (!has_same_counts) return false;
+        const uint8_t* lights = frame_.indices + cell.first;
+        const bool has_same_lights = std::equal(lights, lights + cell.point_count + cell.spot_count, frame_.indices + other.first);
+        if (has_same_lights) cell.first = other.first;
+        return has_same_lights;
+    }
+
+    LightGrid& grid_;
+    const LightGridSize& size_;
+    LightCell* cells_;
+    LightGridFrame& frame_;
+    uint32_t index_ = 0;
+    uint32_t count_ = 0;
+    uint32_t cell_start_ = 0;
+};
+
+// The end of main+0x10f0c60: its frame holds the caller's registers.
+void leave_light_grid(Ctx* c) {
+    c->x[31] += 0x200;
+    const uint64_t* saved = guest<const uint64_t>(c->x[31]);
+    for (int i = 0; i < 8; ++i) {
+        c->v[15 - i] = {};
+        c->v[15 - i].d[0] = saved[i];
+    }
+    c->x[29] = saved[8];
+    c->x[30] = saved[9];
+    for (int i = 0; i < 10; ++i) c->x[28 - i] = saved[10 + i];
+    c->x[31] += 0xa0;
+}
+
+int write_light_cells(Ctx* c, uint64_t, void*) {
+    LightCellWriter(*guest<LightGrid>(c->x[19]), *guest<const LightGridSize>(c->x[24]), guest<LightCell>(c->x[21])).run();
+    leave_light_grid(c);
+    return 1;
+}
+
 // ---- main+0x103ddb0: moves a model's vertices with its bones ---------------------------------------------------------------------------
 
 // For a model out of view, the game records this first and fills the bones and matrices later, for the shadow views: enough for a GPU that
@@ -1732,6 +1848,7 @@ void arm_native_scene(uint64_t main_base) {
     nxrt::hook_add_entry(main_base + 0xf9fff0, build_box_planes);
     nxrt::hook_add_entry(main_base + 0x1104200, bind_material_textures);
     nxrt::hook_add_entry(main_base + 0x103ddb0, fill_model_before_skinning);
+    nxrt::hook_add_mid(main_base + 0x10f21fc, write_light_cells);
     nxrt::hook_add_entry(main_base + 0xfb7fe0, bind_constant_buffer);
     nxrt::hook_add_entry(main_base + 0xfb67a0, copy_words);
     nxrt::hook_add_entry(main_base + 0xfb75e0, find_sampler);

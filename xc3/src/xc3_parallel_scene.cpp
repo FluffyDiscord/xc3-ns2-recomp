@@ -155,8 +155,8 @@ struct FoundBlock {
 struct alignas(64) SelectionTask {
     const InstanceType* types;
     const InstanceTile* tile;   // null: the task tests the blocks of one group
-    int32_t first_root;
-    int32_t end_root;
+    const TileNode* root;
+    uint32_t child;             // the branch of the root this task tests
     const InstanceBlock* first_block;
     uint32_t cell;
     uint16_t block_counts[16];
@@ -170,25 +170,27 @@ public:
     TileScan(const FrameValues& frame, SelectionTask& task) : frame_(frame), view_(*frame.view), task_(task), tile_(*task.tile), test_(view_) {}
 
     void run() {
-        for (int32_t root = task_.first_root; root < task_.end_root; ++root) {
-            const TileNode& node = tile_.nodes[root];
-            visit(node, task_.types[node.type].far_distance * frame_.tile_distance_scale);
-        }
+        const TileNode& root = *task_.root;
+        const float far_distance = task_.types[root.type].far_distance * frame_.tile_distance_scale;
+        if (!is_in_reach(root, far_distance)) return;
+        if (root.instance_count != 0) return scan_instances(root);
+        visit_child(root, task_.child, far_distance);
     }
 
 private:
-    void visit(const TileNode& node, float far_distance) {
+    bool is_in_reach(const TileNode& node, float far_distance) const {
         const Vec3 offset = {node.center.x - view_.position.x, node.center.y - view_.position.y, node.center.z - view_.position.z};
         const float reach = node.radius + far_distance;
-        const bool is_in_reach = reach * reach >= dot(offset, offset);
-        if (!is_in_reach) return;
-        if (node.instance_count != 0) return scan_instances(node);
+        return reach * reach >= dot(offset, offset);
+    }
 
-        const uint16_t* children = guest<const uint16_t>(tile_.indices + node.children_offset);
-        for (uint32_t i = 0; i < node.child_count; ++i) {
-            const TileNode& child = tile_.nodes[children[i]];
-            if (!is_outside(view_, child.center, child.radius)) visit(child, far_distance);
-        }
+    void visit_child(const TileNode& parent, uint32_t index, float far_distance) {
+        const uint16_t* children = guest<const uint16_t>(tile_.indices + parent.children_offset);
+        const TileNode& node = tile_.nodes[children[index]];
+        if (is_outside(view_, node.center, node.radius)) return;
+        if (!is_in_reach(node, far_distance)) return;
+        if (node.instance_count != 0) return scan_instances(node);
+        for (uint32_t i = 0; i < node.child_count; ++i) visit_child(node, i, far_distance);
     }
 
     void scan_instances(const TileNode& node) {
@@ -276,14 +278,12 @@ public:
 
     void open(RunTask run, uint32_t task_count) {
         finish();
-        if (task_count == 0) return;
-        if (!has_threads_) start();
         float_mode_ = _mm_getcsr();
         run_ = run;
         unfinished_.store(task_count, std::memory_order_relaxed);
         ++batch_;
         ticket_.store((batch_ << (2 * kIndexBits)) | (uint64_t{task_count} << kIndexBits), std::memory_order_release);
-        wake();
+        if (task_count != 0) wake();
     }
 
     // One more task for the open batch.
@@ -293,9 +293,10 @@ public:
         wake();
     }
 
-    bool run_next() {
+    // False: no task is left, or only ones from `end_task` on.
+    bool run_next(uint64_t end_task = kIndexMask) {
         uint64_t ticket = ticket_.load(std::memory_order_acquire);
-        while ((ticket & kIndexMask) < ((ticket >> kIndexBits) & kIndexMask)) {
+        while ((ticket & kIndexMask) < std::min((ticket >> kIndexBits) & kIndexMask, end_task)) {
             if (!ticket_.compare_exchange_weak(ticket, ticket + 1, std::memory_order_acq_rel, std::memory_order_acquire)) continue;
             run_(static_cast<uint32_t>(ticket & kIndexMask));
             unfinished_.fetch_sub(1, std::memory_order_release);
@@ -320,6 +321,7 @@ private:
     }
 
     void wake() {
+        if (!has_threads_) start();
         wake_count_.fetch_add(1);
         wake_count_.notify_all();
     }
@@ -352,38 +354,25 @@ WorkerPool& get_workers() {
     return workers;
 }
 
-PostponedWork& get_postponed_work() {
-    static PostponedWork& work = *new PostponedWork;
+std::vector<std::function<void()>>& get_postponed_work() {
+    static std::vector<std::function<void()>>& work = *new std::vector<std::function<void()>>;
     return work;
 }
 
-void run_postponed_work(uint32_t index) { get_postponed_work()[index](); }
+uint32_t g_selection_count = 0;
 
-void open_postponed_work() {
-    PostponedWork& work = get_postponed_work();
-    work.reserve(work.size() + 4);   // room for the functions postponed later
-    get_workers().open(run_postponed_work, static_cast<uint32_t>(work.size()));
+void run_batch_task(uint32_t index) {
+    if (index < g_selection_count) return run_task(index);
+    get_postponed_work()[index - g_selection_count]();
 }
 
-PostponedWork& finish_postponed_work() {
+// All the workers do until the recording is one batch: first the tests of a map, then what is postponed meanwhile.
+void open_batch(uint32_t selection_count) {
     get_workers().finish();
-    PostponedWork& work = get_postponed_work();
-    work.clear();
-    return work;
-}
-
-// @invariant the list never moves while workers read it: a full one is finished first.
-void postpone(std::function<void()> task) {
-    PostponedWork& work = get_postponed_work();
-    const bool is_full = work.size() == work.capacity();
-    if (is_full) finish_postponed_work();
-    work.push_back(std::move(task));
-    const bool is_first = work.size() == 1;
-    if (is_first) {
-        open_postponed_work();
-    } else {
-        get_workers().add_task();
-    }
+    get_postponed_work().clear();
+    get_postponed_work().reserve(64);
+    g_selection_count = selection_count;
+    get_workers().open(run_batch_task, selection_count);
 }
 
 thread_local bool t_runs_postponed_function = false;
@@ -409,15 +398,20 @@ struct PlantStart {
 
 float read_wind(uint64_t plants) { return load<float>(plants + 0xb174); }
 
-// The plants need the wind of the last map and a flag its grass sets. A map with the wind of the last frame is taken for the last one, so
+// @invariant the plants clear this flag, so nobody sets it after they start.
+void request_plants(uint64_t plants) {
+    if (!g_plant_start.is_early) *guest<uint32_t>(plants + 0xb180) |= 2;
+}
+
+// The plants need the wind of the last map and the request of its grass. A map with the wind of the last frame is taken for the last one, so
 // its grass starts them. Otherwise they start where the game does it.
-void add_plants_early(PostponedWork& work, const Ctx& caller, uint64_t plants) {
-    const bool has_visible_plants = (load<uint32_t>(plants + 0xb180) & 2) != 0;
+void start_plants_early(const Ctx& caller, uint64_t plants) {
     const bool has_last_wind = read_wind(plants) == g_plant_start.last_wind;
-    if (g_plant_start.is_early || !has_visible_plants || !has_last_wind) return;
+    if (g_plant_start.is_early || !has_last_wind) return;
+    request_plants(plants);
     Ctx context = caller;
     context.x[0] = plants;
-    work.push_back(make_function_task(context, 0x1061160, 0xfee1ac));
+    postpone(make_function_task(context, 0x1061160, 0xfee1ac));
     g_plant_start.is_early = true;
 }
 
@@ -538,6 +532,8 @@ int note_block_selection(Ctx* c, uint64_t, void*) {
 struct PreparedZone {
     GrassZone* zone;
     BlockRequest blocks;
+    uint32_t first_block_task;
+    uint32_t first_tile_task;
     uint32_t end_task;
     bool is_loaded;
 };
@@ -553,7 +549,7 @@ public:
 
     void run() {
         static std::vector<PreparedZone>& zones = *new std::vector<PreparedZone>;
-        PostponedWork& rows = finish_postponed_work();
+        workers_.finish();
         zones.clear();
         for (GrassZone* zone = map_.first_zone; zone != nullptr; zone = zone->next) {
             map_.resource = zone->resource;
@@ -562,12 +558,10 @@ public:
         const uint64_t last_resource = map_.resource;
 
         g_frame = read_frame_values();
-        workers_.open(run_task, task_count_);
-        t_postponed_rows = &rows;
+        open_batch(task_count_);
+        t_postpones_rows = true;
         for (const PreparedZone& prepared : zones) draw(prepared);
-        t_postponed_rows = nullptr;
-        add_plants_early(rows, *c_, grass_pool_);
-        open_postponed_work();
+        t_postpones_rows = false;
         map_.resource = last_resource;
     }
 
@@ -588,7 +582,7 @@ private:
         zone.draw_flags = 0;
         zone.drawn_cells = 0;
         std::fill(std::begin(zone.statistics), std::end(zone.statistics), 0u);
-        PreparedZone prepared = {&zone, {}, task_count_, false};
+        PreparedZone prepared = {&zone, {}, task_count_, task_count_, task_count_, false};
         const int32_t unload_level = *load<const int32_t*>(g_main_base + 0x1aea308);
         prepared.is_loaded = zone.unload_level < unload_level;
         if (!prepared.is_loaded) return prepared;
@@ -597,8 +591,9 @@ private:
         call_zone(0x10eb1e0, zone, 0x10ea4d8);
         call_zone(0x10eb460, zone, 0x10ea4e8);
         stream_blocks(zone, prepared.blocks);
+        if (prepared.blocks.set != nullptr) add_block_tasks(*prepared.blocks.set);   // first: the longest tasks, and the last ones needed
+        prepared.first_tile_task = task_count_;
         for (int32_t i = 0; i < zone.tile_count; ++i) add_tile_tasks(zone, *zone.tiles[i]);
-        if (prepared.blocks.set != nullptr) add_block_tasks(*prepared.blocks.set);
         prepared.end_task = task_count_;
         return prepared;
     }
@@ -627,13 +622,16 @@ private:
     }
 
     void add_tile_tasks(const GrassZone& zone, const InstanceTile& tile) {
-        constexpr int32_t kRootsPerTask = 16;
-        for (int32_t first = 0; first < tile.root_count; first += kRootsPerTask) {
-            SelectionTask& task = add_task();
-            task.types = zone.selection->types;
-            task.tile = &tile;
-            task.first_root = first;
-            task.end_root = std::min(first + kRootsPerTask, tile.root_count);
+        for (int32_t i = 0; i < tile.root_count; ++i) {
+            const TileNode& root = tile.nodes[i];
+            const uint32_t branch_count = root.instance_count != 0 ? 1 : root.child_count;
+            for (uint32_t branch = 0; branch < branch_count; ++branch) {
+                SelectionTask& task = add_task();
+                task.types = zone.selection->types;
+                task.tile = &tile;
+                task.root = &root;
+                task.child = branch;
+            }
         }
     }
 
@@ -660,7 +658,7 @@ private:
         if (zone.draw_flags != 0) {
             map_.draw_flags |= zone.draw_flags;
             map_.features |= 9;
-            *guest<uint32_t>(grass_pool_ + 0xb180) |= 2;
+            request_plants(grass_pool_);
             c_->x[0] = to_guest(&map_);
             call_guest(c_, g_main_base + 0x101ea20, 0x10570b8);
         }
@@ -677,20 +675,28 @@ private:
         const InstanceType* types = zone.selection->types;
         InstanceAppender tiles(c_, *view_, types, zone.manager);
         InstanceAppender blocks(c_, *view_, types, prepared.blocks.manager);
-        for (; next_task_ < prepared.end_task; ++next_task_) {
-            const SelectionTask& task = tasks_[next_task_];
+        for (uint32_t i = prepared.first_tile_task; i < prepared.end_task; ++i) {
+            const SelectionTask& task = tasks_[i];
             wait_for(task);
             for (const FoundInstance& found : task.instances) tiles.append(found);
-            const bool has_blocks = task.tile == nullptr;
-            if (!has_blocks) continue;
+        }
+        if (has_instances(zone)) start_plants_early(*c_, grass_pool_);   // while the drawing thread waits for the blocks
+        for (uint32_t i = prepared.first_block_task; i < prepared.first_tile_task; ++i) {
+            const SelectionTask& task = tasks_[i];
+            wait_for(task);
             for (const FoundBlock& found : task.blocks) blocks.append(found, task.cell);
             blocks.add_block_counts(task.block_counts, task.cell);
         }
     }
 
+    static bool has_instances(const GrassZone& zone) {
+        const DrawCell* cells = zone.manager->cells;
+        return std::any_of(cells, cells + zone.cell_count, [](const DrawCell& cell) { return cell.instance_count != 0; });
+    }
+
     void wait_for(const SelectionTask& task) {
         while (!task.is_done.load(std::memory_order_acquire)) {
-            if (!workers_.run_next()) _mm_pause();
+            if (!workers_.run_next(g_selection_count)) _mm_pause();
         }
     }
 
@@ -716,7 +722,6 @@ private:
     uint64_t instance_buffer_;
     uint64_t grass_pool_;
     uint32_t task_count_ = 0;
-    uint32_t next_task_ = 0;
 };
 
 int select_map_grass(Ctx* c, uint64_t, void*) {
@@ -740,18 +745,28 @@ int postpone_light_grid(Ctx* c, uint64_t, void*) {
 }
 
 int finish_before_recording(Ctx*, uint64_t, void*) {
-    finish_postponed_work();
+    open_batch(0);
     g_has_postponed_light_grid = false;
     return 0;
 }
 
 }  // namespace
 
+// @invariant the list never moves while workers read it: what finds it full runs at once.
+void postpone(std::function<void()> work) {
+    std::vector<std::function<void()>>& postponed = get_postponed_work();
+    const bool is_full = postponed.size() == postponed.capacity();
+    if (is_full) return work();
+    postponed.push_back(std::move(work));
+    get_workers().add_task();
+}
+
 bool arm_parallel_scene(uint64_t main_base) {
     const uint64_t block_selection = main_base + 0x1025820;
     const bool is_taken = nxrt::hook_count_at(block_selection, nxrt::HookKind::Entry) != 0;
     if (is_taken) return false;
     g_main_base = main_base;
+    open_batch(0);
     nxrt::hook_add_entry(block_selection, note_block_selection);
     nxrt::hook_add_entry(main_base + 0x1056fc0, select_map_grass);
     nxrt::hook_add_entry(main_base + 0x10f0a80, postpone_light_grid);
