@@ -170,7 +170,7 @@ bool should_save_pipeline_cache(const std::string& mode, uint32_t vendor_id);
 // ---- prewarm (nvn_prewarm.cpp) ----------------------------------------------------------------------------------------------
 // Every pipeline that had to be created at a draw is recorded in a key file ([nvn] pipeline_keys). The next run compiles the recorded
 // pipelines of a program on worker threads as soon as the game sets the program's shaders, long before its first draw.
-// A recorded key without an entry in the pipeline cache file is compiled from start; one with an entry is loaded when it is needed. Both use
+// A recorded key without an entry in the pipeline cache file is compiled from start; one with an entry is loaded when the game sets its program. Both use
 // stand-in shaders from the shader cache (ShaderCache::load_stub: the same SPIR-V and reflection as the game's own). A draw finds the pipeline
 // by content (shader hashes and key bytes), not by ShaderInfo pointer.
 struct PipeUpgrade;
@@ -178,7 +178,7 @@ std::shared_lock<std::shared_mutex> use_stand_in_shaders();               // hel
 void prewarm_init();                                                      // loads the key file, queues the keys that are not compiled yet (idempotent)
 void prewarm_record(const GraphicsKey& key);                              // a draw used this key (built, linked or waiting for its parts)
 size_t prewarm_program(const ShaderInfo* const stages[6]);                // a program got its shaders: its recorded pipelines go first in line (how many it has)
-void prewarm_program_bound(const ShaderInfo* const stages[6]);            // a command buffer uses the program: its recorded pipelines are loaded from the cache
+void prewarm_program_bound(const ShaderInfo* const stages[6]);            // a command buffer uses the program: recorded pipelines of its shaders with those of other programs are loaded from the cache
 // Ready: *out was built ahead. Loading: a background thread is making it and may_skip() allowed this draw to be left out, so the render thread
 // goes on; a draw that may not be left out waits. LoadHere: such a draw, and the cache file has the pipeline: load it. None: build it here, except that when can_link() says the draw can link it from parts now,
 // *later gets the whole pipeline that will replace the linked one (link with no upgrade of its own).

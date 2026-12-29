@@ -8,7 +8,8 @@
 //  * Precompiling. A recorded key without an entry in the pipeline cache file (first run, new driver) is built from start, in that order, on
 //    worker threads and from stand-in shaders of the shader cache (ShaderCache::load_stub: the same SPIR-V and reflection the game's own
 //    ShaderInfo gets, and the same shared pipeline layout).
-//  * Loading. A key with an entry needs no compile, so it is loaded only when a command buffer uses its shaders, also on a worker thread. The
+//  * Loading. A key with an entry needs no compile, so it is loaded only when the game sets a program of its shaders (or a command buffer uses
+//    them from separate programs), also on a worker thread. Most programs are set seconds before the first draw with them. The
 //    driver keeps memory for every pipeline it ever made, so the others are left on disk. The render thread never loads or compiles one: a
 //    draw that comes too early is left out for that frame, or waits when its target is drawn only once. A stream-out draw can never be left
 //    out: its pipeline is loaded when the game sets its shaders, and stays.
@@ -70,8 +71,9 @@ struct Job {
     const ShaderInfo* compute = nullptr;    // a compute pipeline instead of a recorded key
     uint64_t digest = 0;
     int state = 0;                          // 0 queued, 1 building, 2 done, 3 taken over by a draw (the worker skips it)
-    bool cached = false;                    // the cache file has it: loaded when a command buffer uses its shaders
+    bool cached = false;                    // the cache file has it: loaded when the game sets its program or a command buffer uses its shaders
     bool in_queue = false, promoted = false;
+    bool is_program = false;                // the game set a program of exactly these shaders: loaded then and kept, before its first draw
     void* builder = nullptr;                // the thread that builds it, while state is 1
     bool boosted = false;                   // a draw needs it now: first in line, and its thread runs at full speed
     VkPipeline pipe = VK_NULL_HANDLE;
@@ -360,7 +362,7 @@ void worker_main(bool only_urgent) {
             if (!j->cached) publish_backlog_locked();
             boosted = j->boosted;
             if (p) ++g_stats.built; else ++g_stats.failed;
-            const bool is_wanted = j->boosted || j->up || is_stream_out(j->rec) || uses_only(j->rec, g_bound_shaders);
+            const bool is_wanted = j->boosted || j->up || j->is_program || is_stream_out(j->rec) || uses_only(j->rec, g_bound_shaders);
             const bool waits_in_file = is_in_file && !is_wanted;
             j->state = waits_in_file ? 0 : 2;
             if (waits_in_file) {
@@ -413,12 +415,12 @@ void log_summary_locked() {
 }
 
 // Pipelines loaded ahead that no draw took: a shader has many recorded keys, and a scene draws with fewer than half of them. They go back to the
-// cache file; `promoted` stays set, so only a draw loads them again.
+// cache file; `promoted` stays set, so only a draw loads them again. Those of a program the game set stay until shutdown: its draw may come much later.
 void release_unused_locked(std::vector<VkPipeline>* unused) {
     const auto oldest = std::chrono::steady_clock::now() - std::chrono::seconds(10);
     std::erase_if(g_built_ahead, [&](const std::shared_ptr<Job>& j) {
         const bool is_taken = j->state != 2 || !j->pipe;
-        if (is_taken) return true;
+        if (is_taken || j->is_program) return true;
         if (j->built_at > oldest) return false;
         unused->push_back(std::exchange(j->pipe, VK_NULL_HANDLE));
         j->state = 0;
@@ -558,18 +560,27 @@ size_t prewarm_program(const ShaderInfo* const stages[6]) {
     {
         std::lock_guard<std::mutex> lk(g_mu);
         if (!g_enabled || g_stop) return 0;
-        // The game may draw with these shaders soon: every recorded key it can use now goes first in line. Keys in the cache file wait for
-        // prewarm_program_bound(): the game sets thousands of programs it does not use. Stream-out keys do not wait: their draws cannot be left out.
+        // The game may draw with these shaders soon: every recorded key it can use now goes first in line. A key in the cache file is loaded here
+        // when its shaders are this program: a command buffer uses the program in the frame that draws with it, too late for a load. The other
+        // pairs of set shaders wait for prewarm_program_bound(). Stream-out keys do not wait: their draws cannot be left out.
+        std::array<uint64_t, 3> program = {};
         for (int i = 0; i < 3; ++i)
-            if (stages[i]) g_set_shaders.insert(parse_hash(stages[i]->hash));
+            if (stages[i]) program[i] = parse_hash(stages[i]->hash);
+        for (const uint64_t hash : program)
+            if (hash) g_set_shaders.insert(hash);
         for (int i = 0; i < 3; ++i) {
             if (!stages[i]) continue;
-            auto range = g_by_any.equal_range(parse_hash(stages[i]->hash));
+            auto range = g_by_any.equal_range(program[i]);
             for (auto it = range.first; it != range.second; ++it) {
                 const std::shared_ptr<Job>& j = g_rec_jobs[it->second];
                 if (!j || !uses_only(j->rec, g_set_shaders)) continue;
                 ++recorded;
-                const bool waits_for_use = j->cached && !is_stream_out(j->rec);
+                const bool is_new_program = !j->is_program && std::ranges::equal(program, j->rec.h);
+                if (is_new_program) {
+                    j->is_program = true;
+                    if (j->cached) j->promoted = false;                  // one that was released as unused is loaded again
+                }
+                const bool waits_for_use = j->cached && !j->is_program && !is_stream_out(j->rec);
                 if (waits_for_use || j->state != 0 || j->promoted) continue;
                 j->promoted = true;
                 if (!j->in_queue) {
