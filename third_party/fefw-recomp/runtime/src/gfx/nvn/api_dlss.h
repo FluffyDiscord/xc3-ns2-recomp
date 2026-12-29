@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "nvn_core.h"
+#include "nxrt/panini.h"
 
 namespace nxrt::nvn::be {
 
@@ -89,6 +90,7 @@ struct DlssEval : Obj {
     bool has_color_view = false, has_output_view = false, has_motion_view = false, has_depth_view = false, has_mask_view = false;
     DlssParamsData p = {};
     int out_w = 0, out_h = 0;                     // the network's output resolution when it was recorded
+    PaniniView panini;                            // how the result is bent into the output; strength 0: it is copied
 };
 
 // NGX's optimal settings for an output size and a method, as the console's DLSS module computes them (subsdk0 0x7D200): optimal, minimum

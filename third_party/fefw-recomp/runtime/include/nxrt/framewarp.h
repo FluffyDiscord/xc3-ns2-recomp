@@ -8,6 +8,7 @@
 namespace nxrt::extras {
 
 bool framewarp_requested();   // [dlss] frame_gen = framewarp (DLSS Frame Generation is then off)
+bool framegen_requested();    // [dlss] frame_gen = a frame generation mode (1, 3); not Frame Warp
 
 struct FrameWarpTurn {
     float yaw = 0.0f, pitch = 0.0f;

@@ -15,6 +15,7 @@
 
 #include "nvn_cmd.h"
 #include "nvn_impl.h"
+#include "nxrt/gfx_tuning.h"
 #include "nxrt/log.h"
 
 struct NVNdlssNetworkBuilder;
@@ -268,6 +269,9 @@ void nvnCommandBufferEvaluateDlss(NVNcommandBuffer* cmd, const NVNdlssNetwork* n
     e->p = *pd(params);
     e->out_w = net->out_w.load();
     e->out_h = net->out_h.load();
+    const gfx::Tuning& tuning = gfx::tuning();
+    e->panini = make_panini_view(tuning.panini_strength.load(std::memory_order_relaxed), tuning.panini_fov.load(std::memory_order_relaxed),
+                                 tuning.panini_aspect.load(std::memory_order_relaxed));
     take_tex(e->color, e->color_view, e->has_color_view, e->p.color, e->p.color_view);
     take_tex(e->output, e->output_view, e->has_output_view, e->p.output, e->p.output_view);
     take_tex(e->motion, e->motion_view, e->has_motion_view, e->p.motion, e->p.motion_view);

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The render-thread half of NVN2 DLSS (api_dlss.h): an EvaluateDlss command upscales the input colour region into the output region with the
-// host upscaler of [dlss] upscaler, then copies the result into the output texture (a blit: any colour format, any resolution scale).
+// host upscaler of [dlss] upscaler, then copies the result into the output texture (a blit: any colour format, any resolution scale), or bends
+// it into that texture when the game module asks for the Panini projection (nxrt/panini.h).
 //   taau      the built-in temporal upscaler (extras/taau.h), default: jitter, motion vectors, depth, the bias mask and the reset are used
-//   bilinear  the input at its unjittered position, no history (a reference, and what Eden showed before its tensor fix)
+//   bilinear  no anti-aliasing: the input at its unjittered position, no history. XC3 then draws without jitter, so at 1:1 it is the input
 //   fsr3      AMD FSR 3.1 through the FidelityFX DLLs (extras/temporal_ffx.cpp), else taau
 //   dlss      NVIDIA DLSS through Streamline (extras/temporal_dlss.cpp; Streamline is started before the Vulkan instance), else taau
 //   auto      dlss when Streamline started, else fsr3 when its DLLs are there, else taau
@@ -435,6 +436,15 @@ void log_first(const DlssEval& e, const Region& c, const Region& o, Upscaler u) 
             static_cast<double>(e.p.jitter[0]), static_cast<double>(e.p.jitter[1]), e.p.reset, e.p.eval_index, static_cast<double>(e.p.pre_exposure));
 }
 
+// The region's corner in image texels.
+VkExtent2D find_size(const Region& o) {
+    return {std::max(1u, static_cast<uint32_t>(std::lround(o.w * o.sc))), std::max(1u, static_cast<uint32_t>(std::lround(o.h * o.sc)))};
+}
+
+VkOffset2D find_corner(const Region& o) {
+    return {std::min(static_cast<int32_t>(std::lround(o.x * o.sc)), o.img_w - 1), std::min(static_cast<int32_t>(std::lround(o.y * o.sc)), o.img_h - 1)};
+}
+
 // The result (GENERAL layout) into the output texture's region.
 void blit_out(Frame& f, const gfx::Image& src, Texture* out, const Region& o) {
     const VkFormat fmt = gpu::tex_vk_format(out);
@@ -453,11 +463,59 @@ void blit_out(Frame& f, const gfx::Image& src, Texture* out, const Region& o) {
     b.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     b.srcOffsets[1] = {static_cast<int32_t>(src.extent.width), static_cast<int32_t>(src.extent.height), 1};
     b.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, o.level, o.layer, 1};
-    const int32_t x0 = std::min(static_cast<int32_t>(std::lround(o.x * o.sc)), o.img_w - 1), y0 = std::min(static_cast<int32_t>(std::lround(o.y * o.sc)), o.img_h - 1);
-    b.dstOffsets[0] = {x0, y0, 0};
-    b.dstOffsets[1] = {std::min(x0 + static_cast<int32_t>(src.extent.width), o.img_w), std::min(y0 + static_cast<int32_t>(src.extent.height), o.img_h), 1};
-    vkCmdBlitImage(f.cb, src.image, VK_IMAGE_LAYOUT_GENERAL, gpu::tex_image(out), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, VK_FILTER_NEAREST);
+    const VkOffset2D corner = find_corner(o);
+    b.dstOffsets[0] = {corner.x, corner.y, 0};
+    const VkExtent2D size = find_size(o);
+    const bool is_same_size = src.extent.width == size.width && src.extent.height == size.height;
+    b.dstOffsets[1] = {std::min(corner.x + static_cast<int32_t>(size.width), o.img_w),
+                       std::min(corner.y + static_cast<int32_t>(size.height), o.img_h), 1};
+    vkCmdBlitImage(f.cb, src.image, VK_IMAGE_LAYOUT_GENERAL, gpu::tex_image(out), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b,
+                   is_same_size ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
     gpu::memory_barrier(f.cb);
+}
+
+// The size of the picture an upscaler makes. The Panini projection enlarges the middle, so the picture it bends is larger by as much: the
+// middle keeps its detail. One size for all fields of view, because upscalers start over when it changes.
+VkExtent2D find_size_to_bend(VkExtent2D out) {
+    constexpr float kFieldOfView = 45.0f;   // XC3's camera in the field and in fights
+    const gfx::Tuning& t = gfx::tuning();
+    const PaniniView view = make_panini_view(t.panini_strength.load(std::memory_order_relaxed), kFieldOfView, t.panini_aspect.load(std::memory_order_relaxed));
+    const auto enlarge = [&](uint32_t length) { return static_cast<uint32_t>(std::lround(static_cast<float>(length) * view.enlargement / 2.0f)) * 2u; };
+    return view.strength > 0.0f ? VkExtent2D{enlarge(out.width), enlarge(out.height)} : out;
+}
+
+// The result (GENERAL layout) bent into the output texture's region. False: nothing recorded.
+bool bend_out(Frame& f, const gfx::Image& src, Texture* out, const Region& o, const PaniniView& view) {
+    extras::Taau* passes = extras::Taau::get(device());
+    const VkFormat format = gpu::tex_vk_format(out);
+    const bool can_store = gpu::tex_has_storage(out) && gpu::tex_storage_format(out, format) == format;
+    const bool has_pass = passes && passes->panini_set_layout();
+    if (!can_store || !has_pass) return false;
+    gpu::tex_ensure_current(out, f);
+    const VkImageView target = gpu::tex_attachment_view(out, o.level, o.layer, 1, format);
+    const VkDescriptorSet set = target ? f.alloc_set(passes->panini_set_layout()) : VK_NULL_HANDLE;
+    if (!set) return false;
+    gpu::tex_transition(out, f, VK_IMAGE_LAYOUT_GENERAL);
+    gpu::tex_mark_gpu_written(out);
+    passes->record_panini(f.cb, set, src.view, target, find_corner(o), find_size(o), view);
+    gpu::memory_barrier(f.cb);
+    return true;
+}
+
+void write_out(Frame& f, const gfx::Image& src, Texture* out, const Region& o, const PaniniView& view) {
+    if (view.strength <= 0.0f) return blit_out(f, src, out, o);
+    const bool is_bent = bend_out(f, src, out, o, view);
+    static bool told = false;
+    if (!told) {
+        told = true;
+        if (is_bent) {
+            NXLOG_I(kTag, "Panini: first picture bent, strength %.3f, middle enlarged %.3f times, output %s", static_cast<double>(view.strength),
+                    static_cast<double>(view.enlargement), fmt_name(out));
+        } else {
+            NXLOG_W(kTag, "Panini: the pass can't write to output %s: the picture stays flat and shows a wider view", fmt_name(out));
+        }
+    }
+    if (!is_bent) blit_out(f, src, out, o);
 }
 
 float half_to_float(uint16_t h) {
@@ -743,13 +801,14 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
     const Region c = region_of(color, e->color_view, e->has_color_view, p.color_base[0], p.color_base[1], p.in_size[0], p.in_size[1]);
     const Region ro = region_of(out, e->output_view, e->has_output_view, p.out_base[0], p.out_base[1], e->out_w, e->out_h);
     if (c.w <= 0 || c.h <= 0 || ro.w <= 0 || ro.h <= 0) return;
-    const VkExtent2D in_img{std::max(1u, static_cast<uint32_t>(std::lround(c.w * c.sc))), std::max(1u, static_cast<uint32_t>(std::lround(c.h * c.sc)))};
-    const VkExtent2D out_img{std::max(1u, static_cast<uint32_t>(std::lround(ro.w * ro.sc))), std::max(1u, static_cast<uint32_t>(std::lround(ro.h * ro.sc)))};
+    const VkExtent2D in_img = find_size(c);
 
     NetGpu& n = *net_gpu(net);
     History& h = n.hist;
 
     Upscaler u = s.upscaler;
+    const bool gathers_pictures = u != Upscaler::Bilinear && u != Upscaler::Cmaa2;
+    const VkExtent2D out_img = gathers_pictures ? find_size_to_bend(find_size(ro)) : find_size(ro);
     if (u == Upscaler::Auto) u = extras::temporal_dlss_started() ? Upscaler::Dlss : extras::temporal_ffx_available() ? Upscaler::Fsr3 : Upscaler::Taau;
     if (!n.logged) {
         n.logged = true;
@@ -763,6 +822,7 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
         static const bool auto_mip_bias = config_get_bool("upscale", "auto_mip_bias", true);
         float want_bias = 0.0f;
         const bool spatial = u == Upscaler::Bilinear || u == Upscaler::Cmaa2;
+        gfx::tuning().upscaler_wants_jitter.store(!spatial, std::memory_order_relaxed);
         if (auto_mip_bias && !spatial && in_img.width > 0 && out_img.width > 0) {
             const float raw = std::log2(static_cast<float>(in_img.width) / static_cast<float>(out_img.width)) - 1.0f;
             want_bias = std::clamp(std::round(raw * 4.0f) * 0.25f, -3.0f, 0.0f);
@@ -867,7 +927,7 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
         const bool sdk_reset = p.reset != 0 || !n.sdk_valid || n.sdk_in.width != in_img.width || n.sdk_in.height != in_img.height ||
                                n.sdk_out.width != out_img.width || n.sdk_out.height != out_img.height;
         if (run_sdk(f, u, n, *e, prep, in_img, out_img, tf.jitter, sdk_reset, frame_ms)) {
-            blit_out(f, n.sdk[3].img, out, ro);
+            write_out(f, n.sdk[3].img, out, ro, e->panini);
             n.sdk_valid = true;
             n.sdk_in = in_img;
             n.sdk_out = out_img;
@@ -927,7 +987,7 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
     tf.spatial = u == Upscaler::Bilinear || u == Upscaler::Cmaa2;
     t->record(f.cb, set, tf);
     gpu::memory_barrier(f.cb);
-    blit_out(f, dst.img, out, ro);
+    write_out(f, dst.img, out, ro, e->panini);
     h.cur ^= 1u;
     h.valid = !tf.spatial;
     n.sdk_valid = false;

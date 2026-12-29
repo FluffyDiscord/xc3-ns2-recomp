@@ -8,12 +8,12 @@
 #include <cstdint>
 
 #include "extras/ngx_core.h"
+#include "nxrt/framewarp.h"
 
 namespace nxrt::extras {
 
 // [dlss] frame_gen (read once): 0 off; 1 (or dlss) DLSS; 3 (or fsr3) FSR 3 (framegen_ffx.h); 4 (or framewarp) Frame Warp (framewarp.h)
 int framegen_mode();
-bool framegen_requested();   // a frame generation mode (1, 3); not Frame Warp
 bool framegen_dlss();        // mode 1: Streamline is needed
 bool framegen_running();     // the chosen backend works (NVIDIA's runtime loaded, or the FSR 3 swapchain made)
 
