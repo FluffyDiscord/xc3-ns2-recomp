@@ -387,6 +387,8 @@ void LowLatency::input_sample() {
     s.marker(VK_LATENCY_MARKER_INPUT_SAMPLE_NV, id);
 }
 
+uint64_t LowLatency::sim_id() const { return impl_->running() ? impl_->sim_id.load() : 0; }
+
 bool LowLatency::paces_frames() const {
     static const bool keep_limiter = config_get_bool("latency", "reflex_limiter", false);
     const Impl& s = *impl_;

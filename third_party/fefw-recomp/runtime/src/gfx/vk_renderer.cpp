@@ -22,6 +22,7 @@
 #include "extras/hdr_live.h"
 #include "extras/hdr_capture.h"
 #include "extras/hdr_math.h"
+#include "extras/screen_times.h"
 #include "extras/win_display.h"
 #include "vk_gauges.h"
 
@@ -173,6 +174,7 @@ struct Renderer::Impl {
     VkColorSpaceKHR color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
     uint32_t format_serial = 0;
     std::unique_ptr<extras::LowLatency> latency;
+    extras::ScreenTimes screen_times;
     VkExtent2D extent = {0, 0};
     uint32_t headless_w = 0, headless_h = 0;
     struct Target {
@@ -526,6 +528,7 @@ struct Renderer::Impl {
         ci.clipped = VK_TRUE;
         ci.oldSwapchain = old;
         if (latency) latency->prepare_swapchain(&ci);
+        screen_times.prepare_swapchain(*dev, &ci);
 #ifdef _WIN32
         // borderless fullscreen stays a window: no exclusive mode behind our back, so switching away does not black the screen out.
         // On AMD Windows drivers (vendor 0x1002), VK_FULL_SCREEN_EXCLUSIVE_DISALLOWED_EXT in borderless fullscreen triggers
@@ -557,7 +560,8 @@ struct Renderer::Impl {
         swapchain = fresh;
         set_kind(got, chosen.colorSpace, chosen.format);
         extent = ext;
-        if (latency) latency->swapchain_created(swapchain);
+        screen_times.swapchain_created(swapchain);
+        if (latency) latency->swapchain_created(swapchain);   // from here on the game's thread uses the swapchain too
         apply_hdr_metadata();
         uint32_t count = 0;
         vkGetSwapchainImagesKHR(vk(), swapchain, &count, nullptr);
@@ -979,7 +983,9 @@ void Renderer::end_frame(SubmitPrefix* prefix) {
             VkResult pr;
             {   // @invariant Frame Warp presents from its own thread: a present holds the lock of the queue it runs on
                 std::lock_guard<std::mutex> lk(s.frame_queue_mutex());
+                s.screen_times.add_to_present(s.latency ? s.latency->present_sim_id() : 0, present_id, &pi);
                 pr = vkQueuePresentKHR(s.frame_queue(), &pi);
+                s.screen_times.collect();
             }
             s.st.presents++;
             if (pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_SUBOPTIMAL_KHR || pr == VK_ERROR_SURFACE_LOST_KHR) {

@@ -36,8 +36,10 @@ Default controls (`controls.ini`, `[bindings.all]`):
 |---|---|---|
 | `[xc3] fps` | `nxrt.ini` | frame rate: `display` (default) matches your display, a number from `30` up (e.g. `72`, `144`, `165`) sets the rate, `unlimited` has no limit, `0` is 30 fps; `[display] fps_limit` in `controls.ini` still applies, the lower one wins |
 | `[xc3] cutscene_fps` | `nxrt.ini` | frame rate of cutscenes and films when the game runs above 60 fps: `60` (default), `0` for the same rate as the game |
+| `[xc3] panini` | `nxrt.ini` | on screens wider than 16:9: `0` to `1`, how much the stretched left and right edges of the 3D picture are bent back (default `0.75`; `0.3` leaves as much stretch as the edges have at 16:9); a higher value costs a little detail in the middle and some graphics card time, `0` turns it off; it stays off with `[dlss] frame_gen` |
+| `[xc3] camera_lower` | `nxrt.ini` | `0` to `20`: how much lower the camera of the field and of fights looks, in percent of the picture's height (default `6` on screens wider than 16:9, else `0`); a higher value shows more of the ground in front of the character |
 | `[gfx] present_mode` | `nxrt.ini` | `fifo` (default), `fifo_relaxed` for VRR |
-| `[dlss] upscaler` | `nxrt.ini` | `taau` (default), `fsr3` or `dlss` |
+| `[dlss] upscaler` | `nxrt.ini` | `taau` (default), `fsr3`, `dlss` (with `render_quality = native` this is DLAA) or `bilinear` (no anti-aliasing) |
 | `[upscale] render_quality` | `nxrt.ini` | internal resolution: `native`, `quality`, ... (the F1 page writes it) |
 | `[upscale] fsr_dll`, `dlss_dll` | `nxrt.ini` | where the FSR 3 / Streamline DLLs are, if not in `upscalers\` |
 | `[dlss] frame_gen` | `nxrt.ini` | `0` (default), `dlss`, `fsr3` or `framewarp` (NVIDIA Reflex 2 Frame Warp, with `dlss` upscaling) |

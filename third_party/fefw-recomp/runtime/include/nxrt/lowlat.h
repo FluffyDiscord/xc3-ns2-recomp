@@ -49,6 +49,7 @@ public:
     void sim_begin();
     void input_sample();
     void sim_end();
+    uint64_t sim_id() const;      // of the frame in progress (0: frames are not counted)
     // True while Reflex sets the frame pace itself (its sleep keeps the cap as the minimum interval between simulation starts): the frame limiter then does not
     // wait at the frame boundary, because two pacers on one frame accumulate each other's sleeps (S21, [latency] reflex_limiter).
     bool paces_frames() const;

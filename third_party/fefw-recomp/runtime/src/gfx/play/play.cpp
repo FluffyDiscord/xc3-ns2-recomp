@@ -1908,6 +1908,9 @@ void frame_boundary_tick() {
         ll->sim_begin();
         ll->input_sample();
     }
+    // @invariant every frame gets the mouse motion of its own time: collected every 8 ms (keyboard_service), a 6 ms frame has none or twice
+    const bool on_pump_thread = std::this_thread::get_id() == st.pump_thread;
+    if (st.window && on_pump_thread) platform::pump_events();
 }
 
 FrameClock frame_clock() {

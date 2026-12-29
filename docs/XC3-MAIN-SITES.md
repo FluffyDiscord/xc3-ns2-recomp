@@ -42,12 +42,17 @@ adds the stick's turn in every picture:
    waiting turn. The average follows the stick's whole path, so a change of direction inside a frame does not jump.
 2. When the drawing thread starts a picture, the blended camera turns about its target by the waiting turn.
 3. The next step takes the waiting turn instead of its own reading of the stick, so both always agree and the speed stays
-   the game's. A step takes one full turn at most, and the rest waits for the next step.
+   the game's. The rest of a turn that is too large for one step waits for the next one.
 
 The limit in point 3 matters because of the game's check for camera cuts (`main+0x1467df0`): an eye that moves more than 2
 units and turns more than 5 degrees between two steps is a cut, and the game then draws the older step. A full turn at the
-farthest zoom of the field save moves the eye by 1.9 units. If the check still finds a cut and the target did not jump, the
-picture gets its turn from the older step.
+farthest zoom of the field save moves the eye by 1.9 units. A step may always take one full turn. A quick mouse turn may take more, as
+long as the eye moves 1.6 units and turns 20 degrees at most (`find_largest_turn()`). If the check still finds a cut and the target did
+not jump, the picture gets its turn from the older step.
+
+The mouse turns the camera at the same place: its motion since the last frame goes into the waiting turn as it is, without the
+thumbstick's curve. `[mouse] stick_scale` sets the counts for a full step turn (10 times its value). With Frame Warp on, and outside the
+field camera, the mouse still moves the right stick.
 
 Walls are looked for two steps ahead on a held stick, where the camera is when the step is drawn. Only the distance is
 kept from there: the eye then turns back to the step's own angle.
@@ -65,16 +70,17 @@ Every other line was found by cross-referencing a call site against its effect, 
 
 | site | how it was verified |
 |---|---|
-| `entryhook 7101167ec0` (UI draw-list walker) | it draws one layout object and calls itself for each child object (`bl` at `+0x1168078`); recording the object per activation gives each UI draw its object tree, and the ultrawide UI fit moves everything under one top object as one. In a trace of the title screen's options (three layouts: list, panel, button hints) no layout changes its side, and the minimap, objective, button hint and party list sit at the screen edges |
+| `entryhook 7101167ec0` (UI draw-list walker) | it draws one layout object and calls itself for each child object (`bl` at `+0x1168078`); recording the object per activation gives each UI draw its object tree, and the ultrawide UI fit moves everything under one top object as one. In a trace of the title screen's options (three layouts: list, panel, button hints) no layout changes its side, and the minimap, objective, button hint and party list sit at the screen edges. A layout object has its drawing layer at `+0x120` (16 bits, read by `+0x1146fb0`, set by `+0x1146fa0`): in runs the display of the field and of fights was on `0x26` to `0x2d`, the main menu and its pages on `0x34` to `0x3e`, title, load and options menus on `0x38` to `0x3e`, the loading screen on `0x59` and the title's button hints on `0x5a`. The ultrawide UI fit moves only layouts below `0x30` to the screen edges |
 | `inline 71010793d8`, `7101079554` (scene scale apply) | `+0x10792b0` stores the 3D scene scale at `RTmgr+0xabc/+0xac0` from a fixed branch (1.0 or 0.5, in `s0`) and a computed branch (the dynamic-resolution level's ladder entry, in `s8`/`s9`), the computed branch compares it with the stored one first and rebuilds the 3D set on a change, the fixed branch's compare ignores the value. The scale is against the full table size (3440x1440): 0.5 set before the computed compare and before the fixed store holds the scene at the upscaler's output size (1720x720) for `native` render quality (0.9 gave a 3096x1296 set, above the upscaler's 1720x720 output, which the game draws without its upscaler: a black scene). Not yet confirmed in play |
 | `entryhook 7101150760` (UI layout position setter) | it writes an object's x,y at `[obj+0x140]+0x10`; UI at a world position reaches it through the thunk `+0x1146e50` from `+0x7bdc40`, `+0x7be890`, `+0x8c1f3c`, `+0x8c2b9c` (enemy labels, name plates) and via `+0x708410` from `+0x64965c`, `+0x6496cc` (quest markers), `+0x96ebe0` (target ring), `+0x96dc18`, `+0x77f994` (talk bubble), `+0x8b1440`, `+0x8c61bc`, `+0x8c61e0`. The ultrawide UI fit records how far the projected point is from the object and moves its draws by the part of the edge shift that point has (none at the centre, all of it at an edge). The canvas place itself has to stay the game's: every draw item whose bounds leave the canvas is skipped (`+0x1150690`, `+0x114f278`, `+0x115b258` and others compare `[item+0x400..0x40c]` with 0 and 1) |
-| `inline 7100649634` (s2), `71007be2b4`, `71008c25b4`, `710096dc08`, `710096eb38` (s0), `71002b1b40` ([x20]), `710077f988` (world points on the canvas) | where each kind of world UI has its point's final canvas x: the quest marker, the enemy label, the name plate, `+0x96dc18`'s widget and the target ring after their own clamps (the ring also picks a side for a target behind the camera there, `+0x96eaf0`), everything else at the shared projection `+0x2b1af0` (leaf `+0x1467810`, always given 1920x1080); `+0x77f988` is a talk bubble that takes a fixed place instead. They only record the point: the canvas spans the whole 3D frame, so the game's own clamps and on-screen tests stay right on `0..1920` |
+| `inline 7100649634` (s2), `71007be2b4`, `71008c25b4`, `710096dc08`, `710096eb38` (s0), `71002b1b40` ([x20]), `710077f988` (world points on the canvas) | where each kind of world UI has its point's final canvas x: the quest marker, the enemy label, the name plate, `+0x96dc18`'s widget and the target ring after their own clamps (the ring also picks a side for a target behind the camera there, `+0x96eaf0`), everything else at the shared projection `+0x2b1af0` (leaf `+0x1467810`, always given 1920x1080); `+0x77f988` is a talk bubble that takes a fixed place instead. They only record the point: the canvas spans the whole 3D frame, so the game's own clamps and on-screen tests stay right on `0..1920`. With `[xc3] panini`, `71002b1b40` also writes the point back where the bent picture shows it: `x1` is still the camera the leaf used, with its state at `+0x80` and the vertical field of view in degrees at state `+0x1f8` |
+| `inline 7100fccf98` (render view update, for `[xc3] panini` and the jitter) | `+0xfccf00` updates one render view (`x19`) from its camera and is called once a frame per view (`+0xfee338`, in the view loop at `+0xfee06c`). `s6` holds the camera state's vertical field of view (`+0x1f8`, degrees), loaded by the instruction before and not yet used, `s4` the width over the height of the view's 3D size. The function builds the view's projection, frustum planes and last-frame matrices from them and keeps the angle at view `+0x5f4`. The engine object at view `+0x8e0` has the index of the current view at `+0x4af8` (stored at `+0xfee254`): 0 is the screen's. In a run at 3440x1440 it had the aspect 2.3889 and 45 degrees in the field. The same function sets the picture's jitter at view `+0xdf0` (last picture's at `+0xe00`): `+0xfcd908` reads how many places it takes in turn from view `+0xbdc` or `+0xbe0`, and with fewer than 2 the game sets no jitter |
 | `inline 710114e994` (layout object constructor) | the object in `x19` is new: a mark left by the object that had this memory before is dropped. `[obj+0x3c0]` is the canvas x the object draws at in this frame, which the game moves between the places the setter was given (twice as many frames as places at 60 fps) |
 | `main+0x116ea44` (UI blur target creation, not hooked: the runtime matches it as a return address) | `+0x116e960` creates the menus' blur targets from the size at `+0x818`/`+0x81c` (256x256): the object at `+0x3f8` (return `+0x116ea08`) and the one at `+0x10` (return `+0x116ea44`). A frame trace of the title menu shows the `+0x10` target drawn from the whole 3440x1440 window with five filtered taps per texel, the `+0x3f8` target blurred from it with five taps in texture coordinates, and the panel drawn from the `+0x3f8` target. Not yet confirmed in play |
 | `inline 710127a7e4` (Frame Warp camera) | after `bl 0x11f8960` every matrix of the ScnObjCam in `x22` is current (view `+0x000` and projection `+0x040`, row-major with the translation in the last column, eye `+0x3d4`); the field camera is the view with the eye the turned camera has, at the screen's aspect, looking at its orbit target (about 4 views a frame share the eye) |
 | `entryhook 71002bc0b0`, `inline 71002bc504`, `71002bc518`, `71002bc5d4`, `71002bc608`, `71002ba460` (field camera turn) | the field camera controller's stick turn (one caller, `71002ba044`; main thread, skipped while bit 0 of `+0x2ed` is set): `x0` = controller (yaw `+0x250` and pitch `+0x258` in radians, pitch limits `+0xec`/`+0xf0` in degrees less `+0x260`, input held off while the float at `+0x294` is above 0), `x1` = the step (seconds `+8`, turn steps `+0xc`); the invert options in `w8` before the `fcsel`/`cmp` at `bc504`/`bc518`; the turn per step at full stick curve, in radians, in `s0` at `bc5d4` (yaw: `lerp(+0x100, +0x104, camera speed / 4)`) and `bc608` (pitch: `+0x10c`, `+0x110`). Then `ba2ec`..`ba438` builds eye = target + d (sin yaw cos e, sin e, cos yaw cos e), e = pitch + `+0x260`, target = `+0x5390` raised; at `ba460` (`x19` = controller, after the collision pull at `ba45c`) the eye is at `sp+0x50` and the target at `sp+0x40`; the stick the turn read is at controller `+0x1b0`/`+0x1b4`, its curve in `s8` at `bc5d4` and `s10` at `bc608`. Run on the field save: rates 4.189 rad/s yaw and 2.618 rad/s pitch, the game's stick flipped on both axes against the controller's, and the yaw these rates predict from the controller matched the game's own yaw over 55 turns (`%TEMP%\xc3-run-fw9.log`) |
 | `inline 71002ba300` (field camera, wall two steps ahead) | the angles the field camera's eye is built from, loaded and not yet used: `s1` = yaw, `s0` = -(pitch offset + pitch), `x19` = controller. The controller's own angles stay as they are, and the collision pull at `+0x2bed70` runs after it |
-| `inline 71002bae60` (field camera, final eye) | the eye at `sp+0x50` and the target at `sp+0x40` are final and `x19` is the controller. Every path of the step reaches it. Near the ground the game moves the eye again after `ba460`, so an eye read at `ba460` is not always the one that is drawn |
+| `inline 71002bae60` (field camera, final eye) | the eye at `sp+0x50` and the target at `sp+0x40` are final and `x19` is the controller. Every path of the step reaches it. Near the ground the game moves the eye again after `ba460`, so an eye read at `ba460` is not always the one that is drawn. `+0x14340` then points the camera from the eye at the target, so a target moved here (`[xc3] camera_lower`) turns the view and changes nothing the controller keeps |
 | `entryhook 7100fba990`, `inline 710143ca88` (present at once) | `fba990` submits the command set that is *not* the one at `[[main+0x1ae9478]]`, presents its picture and acquires the next; `143ca88` follows the call that ends the recording. The handler points the index at the other set for the call, so the set just recorded is presented |
 | `entryhook 71011f8950`, `71011fec50` (ScnObjCam) | the perspective setter and the projection updater both write the 16:9 constant 1.7778; with the hook the log shows the window aspect (e.g. 2.3889 at 3440×1440) and circles stay circles |
 | `inline 71010749ac` (upscaler output remake) | `+0x1074950` remakes the upscaler's output only when the 3D size differs from the one it stored; at boot it made an 8x8 stand-in and stored the base size, so a 3D set at the base size (`native` render quality) kept the stand-in and DLSS refused it (`slEvaluateFeature failed`, a black scene). The handler lets the remake run when the stored output size is not the wanted one (`[[x19+8]+0x1914]`). Not yet confirmed in play |
@@ -105,13 +111,26 @@ waits for the frame at the higher rate.
 ## The Frame Rate above 60 fps
 
 `arm_frame_clock()` in `xc3/src/xc3_boot.cpp` compares the instruction word at every site below before it adds a hook. The hooks
-change nothing at 60 fps or less. The addresses and their meaning come from reading the binary. Runs in the field at 60, 72, 90, 144 and
-165 fps confirm the clock: 30 world steps and 60 counter ticks a second at every rate, and UI layouts advance 1.00 s a second (measured
-at 60 and 165 fps). The effects, fades and cutscene flags are not confirmed by a run.
+change nothing at 60 fps or less, except the one for baked UI animations. The addresses and their meaning come from reading the binary.
+Runs in the field at 60, 72, 90, 144 and 165 fps confirm the clock: 30 world steps and 60 counter ticks a second at every rate, and UI
+layouts advance 1.00 s a second (measured at 60 and 165 fps). The effects, fades and cutscene flags are not confirmed by a run.
 
 The world moves 30 times a second at any rate: `main+0x148d400` takes the length of the last frame from `[[main+0x1b0ca20]+0x2f9c]`
 and counts down to the next step. The game starts to measure that length after the runtime's limiter has waited, so the frame boundary
-writes the time from frame start to frame start there. At 60 fps the game's own limiter holds the rate, and its value stays. The rest of the game takes 1/60 s a frame, or counts frames:
+writes the length there. At 60 fps the game's own limiter holds the rate, and its value stays.
+
+That length is the time the frame stays on the screen, not the time between two frame starts. Frames start up to some milliseconds early
+or late, and a steady camera turn shakes when the game takes that for their length. The driver reports when each picture reached the
+screen (`VK_EXT_present_timing`, `gfx/extras/screen_times.cpp`). `nxrt::ScreenClock` learns from it how long a frame is on its way, and
+names the refresh the new frame will be shown at. The game takes the measured time between two frame starts without these reports (no
+driver support, frame generation, Frame Warp, `present_mode` `mailbox` or `immediate`). Measured in a window at 3440x1440 and 164.9 Hz
+over 3,500 field frames: the length matches the time on the screen in 97 % of the frames, 86 % with the measured time.
+
+A VRR screen shows a frame when it is finished, so the measured time is used there too. NVIDIA's driver reports a VRR screen as fixed and
+repeats old times for new pictures. `ScreenClock` finds VRR by the reported times: on a fixed refresh at least 48 of 64 pictures come
+whole refreshes after the one before.
+
+The rest of the game takes 1/60 s a frame, or counts frames:
 
 | site | what the hook does above 60 fps |
 |---|---|
@@ -122,6 +141,7 @@ writes the time from frame start to frame start there. At 60 fps the game's own 
 | `entryhook 7100063380` | deletes objects that waited for a number of draws. It runs 60 times a second: at 240 fps the logic thread freed a model's data while the drawing thread still read it |
 | `inline 7100010684`, `7100010874` (`w8`) | launcher shutdown (`main+0x10640`), which waits 3 and 2 frames: the counter moves 60 times a second |
 | `inline 7101157c30`, `71011513f8`, `7101151420` | UI motion between world steps: `s0` = frames in a world step (2.0 at 60 fps) |
+| `entryhook 7101157e60` | baked UI animations (menu parts, the ability wheel, damage numbers): the function looks up the entry of the whole step in time, 30 a second. The hook runs it for this step and the next. It blends each part's own place (`+0x40`) and color (`+0xa0`), then applies the parent's into `+0x00` and `+0x80`, as `main+0x11583e4` does. The parts are at `[[x0+0x5a8]+0x30]`, `0xd0` bytes each, and each one's time is the float at `+4` of its track at `[x0+0x5c0]`. A part that hides, shows or jumps half a screen between two steps keeps the game's own look |
 | `inline 7100ffa9dc`, `7100ffaa38`, `7100ffaa98`, `7100ffaaf4` | fades: `s0`, the share of a fade in one draw, times the frame length over 1/60 s |
 
 Cutscenes and films run at `[xc3] cutscene_fps`. Any of these marks one:
@@ -130,6 +150,35 @@ Cutscenes and films run at `[xc3] cutscene_fps`. Any of these marks one:
   or a title menu is up. The offset, bit and callers match the Switch 1 game's.
 - The event id at `[[main+0x1b286d8]+0x1e0]`: `main+0x3876a0` stores it when a story event starts and `main+0x387700` clears it at the end.
 - `media::is_movie_playing()` for films.
+
+## Distant Characters
+
+The world moves 30 times a second, and every character near the camera gets a new pose each time. The game saves work on the others: each
+has a level at `+0x12c` of its distance component, from 0 (near) to 3 (far). Once a step, `main+0xc931a0` decides whether a character's
+animation runs, with values from `/param/devxml/LOD.bin` (`x20+0xab8` is its start):
+
+| site | in the game's file | what the hook does |
+|---|---|---|
+| `inline 7100c932f0` | `+0xb44` = 2: level 2 gets a cheap animation with few real poses | `w10` = no level |
+| `inline 7100c93390` | `+0xb38` = 1, `+0xb3c` = 2: steps without a pose after each pose at level 2 and 3 | `w9` = 0 |
+
+Without the hooks, a character at level 3 gets 10 poses a second. The game still skips characters outside the view (`+0x132`).
+
+## Shading Values of Models
+
+A weapon that appears out of fire changes its shading values, not its pose. The logic writes such values once a step. They wait in one of
+three slots, and every written value sets a mark in its slot. `main+0x1032f40` prepares a model (`x19`) for each picture and copies the
+marked values of the due slot into a fourth slot, which the model is drawn with.
+
+There are seven tables of such slots, at `+0x1e0` to `+0x218` of the model's data (`[model+0x30]`). The game blends the first one, the
+material colors, with the slot of the next step (`main+0x103f360`). The share is at `[[model+0x78]+0x70]`, the same as for the bones. The
+other six are copied as they are, so their values change 30 times a second at any frame rate. The hooks blend those too:
+
+| site | what the hook does |
+|---|---|
+| `inline 710101e7a8`, `7101030c5c`, `71010318c8`, `71010415c8`, `71010417b4` (`x0`), `7101047808`, `7101047c08`, `710104800c`, `7101048060`, `710104c8d4`, `710104ce54` | how visible a whole model is (`+0xa88`), one site for each kind of model: the same blend for its own three slots at `+0xa70`, where an empty slot holds the largest float |
+| `inline 7101033070` | before the six copies: remembers which tables have marks in the due slot (`[[main+0x1ae9cc0]]`). The copies clear the marks |
+| `inline 71010330a0` | after them: blends each value that is marked in the next slot too, and sets the marks again. They stay cleared after the last picture of a step (`[[main+0x1aee8c0]]`), as in `main+0x103f360` |
 
 ## Native Scene Code
 

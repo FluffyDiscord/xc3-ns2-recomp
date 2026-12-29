@@ -45,17 +45,37 @@ entryhook 7100063380  # deferred deletion: counts its list down once a draw and 
 inline 7100010684     # launcher shutdown: frame counter in w8, up to 3
 inline 7100010874     # launcher shutdown: frame counter in w8, up to 2
 inline 7101157c30     # UI motion between two world steps: 2.0 frames a step in s0
+entryhook 7101157e60  # baked UI animation: looks up the entries of an object (x0) by the whole step in time, 30 a second
 inline 71011513f8     # UI motion: mode / 30 in s0 (two copies)
 inline 7101151420
 inline 7100ffa9dc     # fades: share of the fade per draw in s0 (four copies)
 inline 7100ffaa38
 inline 7100ffaa98
 inline 7100ffaaf4
+
+# Distant characters: their animation runs in every world step.
+inline 7100c932f0     # the level that gets the cheap animation, in w10
+inline 7100c93390     # steps to skip after a pose, in w9
+inline 710101e7a8     # a model (x19) has taken how visible it is in the step that is due
+inline 7101030c5c     # the same, for another kind of model
+inline 71010318c8     # the same, for another kind of model
+inline 71010415c8     # the same, for another kind of model
+inline 71010417b4     # the same, for another kind of model (x0)
+inline 7101047808     # the same, for another kind of model
+inline 7101047c08     # the same, for another kind of model
+inline 710104800c     # the same, for another kind of model
+inline 7101048060     # the same, for another kind of model
+inline 710104c8d4     # the same, for another kind of model
+inline 710104ce54     # the same, for another kind of model
+inline 7101033070     # a model (x19) copies the shading values of the step that is due: before the copies
+inline 71010330a0     # the same, after the copies
+
 entryhook 71011f8950  # ScnObjCam perspective params setter: patch 16:9 aspect for ultrawide / 16:10
 entryhook 71011fec50  # ScnObjCam projection updater: patch 16:9 aspect for ultrawide / 16:10
+inline 7100fccf98     # render view update (x19 = view): its vertical field of view in s6 (degrees), its aspect in s4, for Panini
 entryhook 7101167ec0  # UI draw-list walker (recursive per layout object): the ultrawide UI fit learns each draw's object tree
 entryhook 7101150760  # UI layout position setter: the ultrawide UI fit records the objects placed at a world position
-inline 71002b1b40     # world to canvas projection, after the leaf: {x, y} at [x20]
+inline 71002b1b40     # world to canvas projection, after the leaf: {x, y} at [x20], the camera in x1
 inline 7100649634     # quest marker: its point's final canvas x in s2
 inline 71007be2b4     # enemy label: its point's final canvas x in s0
 inline 71008c25b4     # name plate: its point's final canvas x in s0

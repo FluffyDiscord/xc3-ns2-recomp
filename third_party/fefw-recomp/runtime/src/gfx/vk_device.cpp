@@ -810,6 +810,11 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     const bool x_pid = !headless && add_ext(VK_KHR_PRESENT_ID_EXTENSION_NAME, &apid);
     const bool x_ll2 = x_pid && has_dext(VK_NV_LOW_LATENCY_2_EXTENSION_NAME);
     if (x_ll2) dev_exts.push_back(VK_NV_LOW_LATENCY_2_EXTENSION_NAME);
+    VkPhysicalDevicePresentId2FeaturesKHR apid2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR};
+    VkPhysicalDevicePresentTimingFeaturesEXT aptm = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_TIMING_FEATURES_EXT};
+    const bool x_ptm = !headless && x_surfcaps2 && has_dext(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) &&
+                       has_dext(VK_EXT_PRESENT_TIMING_EXTENSION_NAME) && add_ext(VK_KHR_PRESENT_ID_2_EXTENSION_NAME, &apid2) &&
+                       add_ext(VK_EXT_PRESENT_TIMING_EXTENSION_NAME, &aptm);
     const bool x_aal = !headless && add_ext(VK_AMD_ANTI_LAG_EXTENSION_NAME, &aal);
     VkPhysicalDeviceShaderEarlyAndLateFragmentTestsFeaturesAMD aeal = {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_EARLY_AND_LATE_FRAGMENT_TESTS_FEATURES_AMD};
@@ -930,6 +935,7 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     }
     features_.hdr_metadata = x_hdrmd;
     features_.present_id = x_pid && apid.presentId;
+    features_.present_timing = x_ptm && apid2.presentId2 && aptm.presentTiming;
     features_.low_latency2 = x_ll2 && features_.present_id;
     features_.anti_lag = x_aal && aal.antiLag;
     features_.device_fault = adf.deviceFault == VK_TRUE;

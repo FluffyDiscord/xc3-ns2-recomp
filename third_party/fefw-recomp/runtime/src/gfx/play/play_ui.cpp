@@ -1646,8 +1646,8 @@ void tab_controls(UiHost& host, const LiveStatus& live, Page& p, float bottom_h)
         mark(p);
     }
     if (card_slider_f("mouse_scale", "鼠标灵敏度", "Mouse sensitivity",
-                      "鼠标移动多少计数让右摇杆满偏：数值越小转得越快（1 ~ 60）。",
-                      "Mouse counts for a fully deflected right stick: smaller turns faster (1 - 60).",
+                      "数值越小转得越快（1 ~ 60）。",
+                      "Smaller turns faster (1 - 60).",
                       &p.edit.mouse.stick_scale, 1.0, 60.0, 1.0, "%.0f", false, true)) {
         mark(p);
     }
