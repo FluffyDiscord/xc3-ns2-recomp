@@ -150,6 +150,12 @@ void unwait(Program* p) {
     g_waiting.erase(p);
 }
 
+// Before a program's shaders change or go: the translator thread may be linking it right now.
+void take_shaders(Program* p) {
+    unwait(p);
+    if (p->linked && gpu::active()) gpu::prewarm_program_gone(p->stage);
+}
+
 // Copies guest memory under SEH: the game may have unmapped the pool of a program it dropped without finalising it.
 bool copy_guarded(const uint8_t* src, size_t n, uint8_t* dst) {
     __try {
@@ -229,7 +235,7 @@ NVNboolean nvnProgramInitialize(NVNprogram* program, NVNdevice* device) {
     (void)device;   // the program needs no device state of its own
     if (!program) return 0;
     const bool was_live = host_of<Program>(program) != nullptr;   // initialised over a live program: replaced, not added
-    if (was_live) unwait(host_of<Program>(program));
+    if (was_live) take_shaders(host_of<Program>(program));
     bind_guest(program, new Program());
     if (!was_live) g_programs.add(1);
     return 1;
@@ -237,7 +243,7 @@ NVNboolean nvnProgramInitialize(NVNprogram* program, NVNdevice* device) {
 
 void nvnProgramFinalize(NVNprogram* program) {
     if (!host_of<Program>(program)) return;
-    unwait(host_of<Program>(program));
+    take_shaders(host_of<Program>(program));
     g_programs.sub(1);
     unbind_guest(program);
 }
@@ -249,7 +255,7 @@ void nvnProgramSetDebugLabel(NVNprogram* program, const char* label) {
 NVNboolean nvnProgramSetShaders(NVNprogram* program, int count, const NVNshaderData* shaders) {
     Program* p = host_of<Program>(program);
     if (!p) return 0;
-    unwait(p);   // before the fields change: the translator thread may be linking this program right now
+    take_shaders(p);
     for (int s = 0; s < 6; ++s) {
         p->stage[s] = nullptr;
         p->code_hash[s] = 0;

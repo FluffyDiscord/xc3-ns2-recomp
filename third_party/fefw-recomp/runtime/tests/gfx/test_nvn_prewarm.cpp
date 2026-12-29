@@ -115,7 +115,8 @@ void wait_for_queued_builds(const gpu::PrewarmStats& from) {
 }
 
 // The triangle of test_nvn_scene_triangle on `app`: program, vertex data, one draw, frame captured. False when a setup step fails.
-bool draw_triangle(App& app, std::vector<uint8_t>* px) {
+// *before_use: the counters once the program was set and before a command buffer used it.
+bool draw_triangle(App& app, std::vector<uint8_t>* px, gpu::PrewarmStats* before_use = nullptr) {
     App::ShaderBlob vs, fsh;
     if (!App::load_shader("a656883b0cdb8ebc", &vs)) return false;   // vertex: gl_Position.xyz = attribute 0
     if (!App::load_shader("062cfa5657f5388d", &fsh)) return false;  // fragment: colour (1, 0, 1, 1)
@@ -123,6 +124,7 @@ bool draw_triangle(App& app, std::vector<uint8_t>* px) {
     auto prog = app.make_program({&vs, &fsh});
     if (!prog) return false;
     wait_for_queued_builds(before);
+    if (before_use) *before_use = since(before);
 
     const float verts[] = {-0.5f, -0.5f, 0.0f, 0.5f, -0.5f, 0.0f, 0.0f, 0.5f, 0.0f};
     App::Buf vb = app.make_buffer(sizeof verts, verts);
@@ -212,16 +214,18 @@ NXTEST(key_file_written_and_reloaded) {
         REQUIRE(app.init(o));
         const gpu::PrewarmStats before = gpu::prewarm_stats();
         std::vector<uint8_t> px;
-        REQUIRE(draw_triangle(app, &px));
+        gpu::PrewarmStats before_use;
+        REQUIRE(draw_triangle(app, &px, &before_use));
         check_triangle(px);
         const auto v = app.validation();
         CHECK_EQ(v.errors, 0ull);
         const gpu::PrewarmStats now = gpu::prewarm_stats();
         const gpu::PrewarmStats d = since(before);
+        print_stats("run 2 (once the program was set)", before_use);
         print_stats("run 2 (counters since its start)", d);
         CHECK(now.loaded >= 1);
-        CHECK(d.queued >= 1);
-        CHECK(d.built >= 1);
+        CHECK(before_use.queued >= 1);
+        CHECK(before_use.built >= 1);
         CHECK(d.taken >= 1);
         CHECK(d.claimed + d.taken >= d.queued);
         CHECK_EQ(d.recorded, 0ull);

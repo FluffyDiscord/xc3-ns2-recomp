@@ -4519,6 +4519,7 @@ bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
         key.uint_samplers = 0;
         key.sdr_tone_map = 0;
     }
+    clear_unused_blends(key);
     return true;
 }
 

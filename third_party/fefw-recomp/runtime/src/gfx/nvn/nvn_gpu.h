@@ -48,8 +48,10 @@ void release_texture_gpu(Texture* t);
 // A pool was created: import it into Vulkan on a background thread so the first draw that uses it does not wait for the driver (the import
 // pins the pages; it takes 10 to 80 ms). A no-op without a back end and for virtual pools.
 void prefetch_pool(MemoryPool* p);
-// A program got its shaders: queue the recorded pipelines that use exactly these shaders (nvn_prewarm.cpp). A no-op without a back end.
+// A program got its shaders: queue the recorded pipelines that the game can draw with it now (nvn_prewarm.cpp). A no-op without a back end.
 void prewarm_program_shaders(const ShaderInfo* const stages[6]);
+// It has them no longer: pipelines that no other program needs and no draw has used are freed.
+void prewarm_program_gone(const ShaderInfo* const stages[6]);
 // A command buffer was recorded with this program bound (nvn_gpl.cpp): the shader parts of its pipelines are compiled first. Any thread.
 void program_bound(const ShaderInfo* const stages[6]);
 // The CPU wrote texture memory (nvnMemoryPoolFlushMappedRange, nvnTextureWriteTexels ...): upload again before the next use.

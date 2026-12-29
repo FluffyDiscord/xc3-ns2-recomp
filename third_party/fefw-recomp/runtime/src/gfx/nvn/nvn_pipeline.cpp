@@ -1311,6 +1311,14 @@ VkPipeline build_graphics_pipeline(const GraphicsKey& key, const ProgLayout& lay
     return pipe;
 }
 
+void clear_unused_blends(GraphicsKey& key) {
+    for (size_t slot = 0; slot < std::size(key.blend_enable); ++slot) {
+        if (key.blend_enable[slot]) continue;
+        key.blend_src_rgb[slot] = key.blend_dst_rgb[slot] = key.blend_src_a[slot] = key.blend_dst_a[slot] = VK_BLEND_FACTOR_ZERO;
+        key.blend_op_rgb[slot] = key.blend_op_a[slot] = VK_BLEND_OP_ADD;
+    }
+}
+
 VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout, DeferPolicy may_defer) {
     const uint64_t h = key.hash();
     GfxFastSlot& fs = g_gfx_fast[h & (kGfxFastSlots - 1)];
@@ -1345,13 +1353,6 @@ VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout, D
     auto may_skip = [&] { return !key.xfb && gpl_defer_possible() && (!may_defer || may_defer()); };
     const PrewarmResult ahead = prewarm_take(key, &pipe, [&] { return gpl_ready(key, layout); }, may_skip, &later);
     if (ahead == PrewarmResult::Loading) return VK_NULL_HANDLE;
-    if (ahead == PrewarmResult::LoadHere) {
-        const auto started = std::chrono::steady_clock::now();
-        pipe = build_graphics_pipeline(key, layout);
-        const auto spent = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started);
-        g_built_at_draw.fetch_add(1, std::memory_order_relaxed);
-        g_built_at_draw_us.fetch_add(static_cast<uint64_t>(spent.count()), std::memory_order_relaxed);
-    }
     if (pipe) {
         ++g_pipeline_count;
         g_gfx_keys.add(1);

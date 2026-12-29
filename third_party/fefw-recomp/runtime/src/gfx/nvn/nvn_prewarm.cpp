@@ -8,9 +8,9 @@
 //  * Precompiling. A recorded key without an entry in the pipeline cache file (first run, new driver) is built from start, in that order, on
 //    worker threads and from stand-in shaders of the shader cache (ShaderCache::load_stub: the same SPIR-V and reflection the game's own
 //    ShaderInfo gets, and the same shared pipeline layout).
-//  * Loading. A key with an entry needs no compile, so it is loaded only when the game sets a program of its shaders (or a command buffer uses
-//    them from separate programs), also on a worker thread. Most programs are set seconds before the first draw with them. The
-//    driver keeps memory for every pipeline it ever made, so the others are left on disk. The render thread never loads or compiles one: a
+//  * Loading. A key with an entry needs no compile, so it is loaded only once the game has the programs to draw it, also on a worker thread.
+//    Most programs are set seconds before the first draw with them. The driver keeps memory for every pipeline it ever made, so the others
+//    are left on disk, and one that no draw took is freed when the game gives its program back. The render thread never loads or compiles one: a
 //    draw that comes too early is left out for that frame, or waits when its target is drawn only once. A stream-out draw can never be left
 //    out: its pipeline is loaded when the game sets its shaders, and stays.
 //    A draw finds its pipeline by content (shader hashes and key bytes): it takes the finished one, links one from the
@@ -31,6 +31,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -71,13 +72,11 @@ struct Job {
     const ShaderInfo* compute = nullptr;    // a compute pipeline instead of a recorded key
     uint64_t digest = 0;
     int state = 0;                          // 0 queued, 1 building, 2 done, 3 taken over by a draw (the worker skips it)
-    bool cached = false;                    // the cache file has it: loaded when the game sets its program or a command buffer uses its shaders
+    bool cached = false;                    // the cache file has it: loaded when the game has the programs to draw it
     bool in_queue = false, promoted = false;
-    bool is_program = false;                // the game set a program of exactly these shaders: loaded then and kept, before its first draw
     void* builder = nullptr;                // the thread that builds it, while state is 1
     bool boosted = false;                   // a draw needs it now: first in line, and its thread runs at full speed
     VkPipeline pipe = VK_NULL_HANDLE;
-    std::chrono::steady_clock::time_point built_at;
     std::shared_ptr<PipeUpgrade> up;        // a draw linked the key from parts meanwhile: the whole pipeline goes here and replaces that one
 };
 
@@ -85,7 +84,10 @@ std::mutex g_mu;
 std::condition_variable g_cv;
 bool g_inited = false, g_enabled = true, g_stop = false;
 std::unordered_set<uint64_t> g_set_shaders;                  // g_mu: code hashes of the shaders the game has set
-std::unordered_set<uint64_t> g_bound_shaders;                // g_mu: ... and of those a command buffer has used
+using ProgramShaders = std::array<uint64_t, 3>;              // code hashes as in Rec::h
+std::map<ProgramShaders, int> g_programs;                    // g_mu: how many programs of the game have exactly these shaders
+std::unordered_map<uint64_t, int> g_lone_shaders;            // g_mu: how many programs without a vertex or a fragment stage have this shader: the game combines them
+bool g_lost_programs = false;                                // g_mu: the game gave programs back since the last release of unused pipelines
 int g_building = 0;                                          // g_mu: whole pipelines under way
 std::vector<std::shared_ptr<Job>> g_built_ahead;             // g_mu: pipelines of the cache file that wait for a draw
 bool g_stand_ins_held = false;                               // g_mu: a build loaded stand-in shaders since the last release_stand_ins()
@@ -144,6 +146,18 @@ void normalise_xfb(Rec& r) {
     r.rest[offsetof(GraphicsKey, sdr_tone_map) - kStageBytes] = 0;
 }
 
+// The record of the key a draw asks for: records that differ only in unused blend settings become the same one.
+Rec find_asked(Rec r) {
+    GraphicsKey key;
+    uint8_t* const rest = reinterpret_cast<uint8_t*>(&key) + kStageBytes;
+    std::memcpy(rest, r.rest, kRestBytes);
+    clear_unused_blends(key);
+    std::memcpy(r.rest, rest, kRestBytes);
+    return r;
+}
+
+uint64_t file_key_of(const Rec& r) { return pipeline_file_key('W', {digest_of(r)}); }
+
 uint64_t get_code_id(const ShaderInfo* shader) {
     if (!shader) return 0;
     return shader->rewritten_id ? shader->rewritten_id : parse_hash(shader->hash);
@@ -194,7 +208,7 @@ void queue_parts(const std::shared_ptr<Job>& j) {
             std::lock_guard<std::mutex> lk(g_mu);
             if (j->state > 1) return false;
         }
-        return stub_key(j->rec, k, pl);
+        return stub_key(find_asked(j->rec), k, pl);
     });
 }
 
@@ -223,6 +237,40 @@ void release_stand_ins_after_batch() {
 
 bool uses_only(const Rec& r, const std::unordered_set<uint64_t>& shaders) {
     return std::all_of(std::begin(r.h), std::end(r.h), [&](uint64_t hash) { return hash == 0 || shaders.contains(hash); });
+}
+
+ProgramShaders find_program_shaders(const ShaderInfo* const stages[6]) {
+    ProgramShaders shaders = {};
+    for (size_t i = 0; i < shaders.size(); ++i)
+        if (stages[i]) shaders[i] = parse_hash(stages[i]->hash);
+    return shaders;
+}
+
+// The game has the programs to draw this key now. A stream-out key counts always: its draw can't be left out.
+bool can_be_drawn_locked(const Rec& r) {
+    if (is_stream_out(r) || g_programs.contains(std::to_array(r.h))) return true;
+    return std::all_of(std::begin(r.h), std::end(r.h), [](uint64_t hash) { return hash == 0 || g_lone_shaders.contains(hash); });
+}
+
+void add_program_locked(const ProgramShaders& program) {
+    ++g_programs[program];
+    const bool is_whole = program[0] != 0 && program[1] != 0;
+    if (is_whole) return;
+    for (const uint64_t hash : program)
+        if (hash) ++g_lone_shaders[hash];
+}
+
+void remove_program_locked(const ProgramShaders& program) {
+    const auto found = g_programs.find(program);
+    if (found == g_programs.end()) return;
+    if (--found->second == 0) g_programs.erase(found);
+    g_lost_programs = true;
+    const bool is_whole = program[0] != 0 && program[1] != 0;
+    if (is_whole) return;
+    for (const uint64_t hash : program) {
+        const auto lone = g_lone_shaders.find(hash);
+        if (lone != g_lone_shaders.end() && --lone->second == 0) g_lone_shaders.erase(lone);
+    }
 }
 
 void lend_speed_locked(const std::shared_ptr<Job>& j) {
@@ -276,9 +324,16 @@ void load_file() {
         return;
     }
     Rec r;
+    std::unordered_map<uint64_t, size_t> indexes;            // in g_recs, by the digest a draw looks for
     while (g_recs.size() < kMaxRecords && f.read(reinterpret_cast<char*>(&r), sizeof r)) {
         normalise_xfb(r);
-        if (!g_digests.insert(digest_of(r)).second) continue;
+        const auto [known, is_new] = indexes.try_emplace(digest_of(find_asked(r)), g_recs.size());
+        if (!is_new) {
+            Rec& kept = g_recs[known->second];
+            if (!pipeline_is_cached(file_key_of(kept))) kept = r;   // the cache file may have only one of them
+            continue;
+        }
+        g_digests.insert(known->first);
         for (uint64_t h : r.h)
             if (h) g_by_any.emplace(h, g_recs.size());
         g_recs.push_back(r);
@@ -354,7 +409,7 @@ void worker_main(bool only_urgent) {
             set_compile_thread_priority();
             continue;
         }
-        const bool is_in_file = p && pipeline_is_cached(pipeline_file_key('W', {j->digest}));
+        const bool is_in_file = p && pipeline_is_cached(file_key_of(j->rec));
         VkPipeline unused = VK_NULL_HANDLE;
         {
             std::lock_guard<std::mutex> lk(g_mu);
@@ -362,7 +417,7 @@ void worker_main(bool only_urgent) {
             if (!j->cached) publish_backlog_locked();
             boosted = j->boosted;
             if (p) ++g_stats.built; else ++g_stats.failed;
-            const bool is_wanted = j->boosted || j->up || j->is_program || is_stream_out(j->rec) || uses_only(j->rec, g_bound_shaders);
+            const bool is_wanted = j->boosted || j->up || can_be_drawn_locked(j->rec);
             const bool waits_in_file = is_in_file && !is_wanted;
             j->state = waits_in_file ? 0 : 2;
             if (waits_in_file) {
@@ -377,7 +432,6 @@ void worker_main(bool only_urgent) {
             } else {
                 j->pipe = p;
                 j->cached = is_in_file;
-                j->built_at = std::chrono::steady_clock::now();
                 if (is_in_file && !is_stream_out(j->rec)) g_built_ahead.push_back(j);
             }
         }
@@ -414,17 +468,16 @@ void log_summary_locked() {
     last = now;
 }
 
-// Pipelines loaded ahead that no draw took: a shader has many recorded keys, and a scene draws with fewer than half of them. They go back to the
-// cache file; `promoted` stays set, so only a draw loads them again. Those of a program the game set stay until shutdown: its draw may come much later.
+// Pipelines loaded ahead that no draw took, once the game has given their programs back. They are loaded again when it sets them again.
 void release_unused_locked(std::vector<VkPipeline>* unused) {
-    const auto oldest = std::chrono::steady_clock::now() - std::chrono::seconds(10);
+    if (!std::exchange(g_lost_programs, false)) return;
     std::erase_if(g_built_ahead, [&](const std::shared_ptr<Job>& j) {
         const bool is_taken = j->state != 2 || !j->pipe;
-        if (is_taken || j->is_program) return true;
-        if (j->built_at > oldest) return false;
+        if (is_taken) return true;
+        if (can_be_drawn_locked(j->rec)) return false;
         unused->push_back(std::exchange(j->pipe, VK_NULL_HANDLE));
         j->state = 0;
-        j->in_queue = j->boosted = false;
+        j->in_queue = j->promoted = j->boosted = false;
         j->builder = nullptr;
         ++g_stats.released;
         return true;
@@ -505,10 +558,10 @@ void prewarm_init() {
         for (size_t i = 0; i < g_recs.size(); ++i) {
             auto j = std::make_shared<Job>();
             j->rec = g_recs[i];
-            j->digest = digest_of(j->rec);
+            j->digest = digest_of(find_asked(j->rec));
             g_rec_jobs[i] = j;
             g_jobs[j->digest].push_back(j);
-            j->cached = pipeline_is_cached(pipeline_file_key('W', {j->digest}));
+            j->cached = pipeline_is_cached(file_key_of(j->rec));
             if (boot && !j->cached) {
                 j->in_queue = true;
                 g_queue.push_back(j);
@@ -560,12 +613,11 @@ size_t prewarm_program(const ShaderInfo* const stages[6]) {
     {
         std::lock_guard<std::mutex> lk(g_mu);
         if (!g_enabled || g_stop) return 0;
-        // The game may draw with these shaders soon: every recorded key it can use now goes first in line. A key in the cache file is loaded here
-        // when its shaders are this program: a command buffer uses the program in the frame that draws with it, too late for a load. The other
-        // pairs of set shaders wait for prewarm_program_bound(). Stream-out keys do not wait: their draws cannot be left out.
-        std::array<uint64_t, 3> program = {};
-        for (int i = 0; i < 3; ++i)
-            if (stages[i]) program[i] = parse_hash(stages[i]->hash);
+        // The game may draw with these shaders soon: every recorded key it can use now goes first in line. A key in the cache file waits until the
+        // game has the programs to draw it. A command buffer uses a program in the frame that draws with it, which is too late for a load.
+        const ProgramShaders program = find_program_shaders(stages);
+        if (program == ProgramShaders{}) return 0;
+        add_program_locked(program);
         for (const uint64_t hash : program)
             if (hash) g_set_shaders.insert(hash);
         for (int i = 0; i < 3; ++i) {
@@ -575,13 +627,9 @@ size_t prewarm_program(const ShaderInfo* const stages[6]) {
                 const std::shared_ptr<Job>& j = g_rec_jobs[it->second];
                 if (!j || !uses_only(j->rec, g_set_shaders)) continue;
                 ++recorded;
-                const bool is_new_program = !j->is_program && std::ranges::equal(program, j->rec.h);
-                if (is_new_program) {
-                    j->is_program = true;
-                    if (j->cached) j->promoted = false;                  // one that was released as unused is loaded again
-                }
-                const bool waits_for_use = j->cached && !j->is_program && !is_stream_out(j->rec);
-                if (waits_for_use || j->state != 0 || j->promoted) continue;
+                if (j->state != 0 || j->promoted) continue;
+                const bool waits_for_program = j->cached && !can_be_drawn_locked(j->rec);
+                if (waits_for_program) continue;
                 j->promoted = true;
                 if (!j->in_queue) {
                     j->in_queue = true;
@@ -605,28 +653,12 @@ size_t prewarm_program(const ShaderInfo* const stages[6]) {
 
 void prewarm_program_bound(const ShaderInfo* const stages[6]) {
     if (stages && stages[5]) prewarm_compute(stages[5]);
-    if (!stages || stages[3] || stages[4]) return;
-    std::vector<uint64_t> hashes;
-    for (int i = 0; i < 3; ++i)
-        if (stages[i]) hashes.push_back(parse_hash(stages[i]->hash));
-    {
-        std::lock_guard<std::mutex> lk(g_mu);
-        if (!g_enabled || g_stop) return;
-        g_bound_shaders.insert(hashes.begin(), hashes.end());
-        for (const uint64_t hash : hashes) {
-            auto range = g_by_any.equal_range(hash);
-            for (auto it = range.first; it != range.second; ++it) {
-                const std::shared_ptr<Job>& j = g_rec_jobs[it->second];
-                if (!j || !j->cached || j->state != 0 || j->promoted || !uses_only(j->rec, g_bound_shaders)) continue;
-                j->promoted = true;
-                j->in_queue = true;
-                g_urgent.push_front(j);
-                ++g_stats.queued;
-                ++g_stats.promoted;
-            }
-        }
-    }
-    g_cv.notify_all();
+}
+
+void prewarm_program_gone(const ShaderInfo* const stages[6]) {
+    if (stages[3] || stages[4]) return;                         // as in prewarm_program()
+    std::lock_guard<std::mutex> lk(g_mu);
+    remove_program_locked(find_program_shaders(stages));
 }
 
 void prewarm_compute(const ShaderInfo* shader) {
@@ -652,8 +684,10 @@ PrewarmResult prewarm_take(const GraphicsKey& key, VkPipeline* out, const std::f
     {
         auto it = g_jobs.find(digest);
         if (it == g_jobs.end()) return PrewarmResult::None;
-        for (const auto& e : it->second)
-            if (std::memcmp(&e->rec, &want, sizeof want) == 0) { j = e; break; }
+        for (const auto& e : it->second) {
+            const Rec asked = find_asked(e->rec);
+            if (std::memcmp(&asked, &want, sizeof want) == 0) { j = e; break; }
+        }
     }
     if (!j) return PrewarmResult::None;
     bool asked = false;
@@ -686,11 +720,11 @@ PrewarmResult prewarm_take(const GraphicsKey& key, VkPipeline* out, const std::f
             ++g_stats.skipped;
             return PrewarmResult::Loading;
         }
-        if (j->state == 0) {                                     // still queued: make it here instead of behind the others
+        if (j->state == 0 && !j->cached) {                       // still queued: make it here instead of behind the others
             j->state = 3;
             erase_job_locked(j);
             ++g_stats.claimed;
-            return j->cached ? PrewarmResult::LoadHere : PrewarmResult::None;
+            return PrewarmResult::None;
         }
         lend_speed_locked(j);
         const auto t0 = std::chrono::steady_clock::now();
@@ -733,6 +767,8 @@ void prewarm_shutdown() {
             if (j->state == 2 && j->pipe) vkDestroyPipeline(vkdev(), j->pipe, nullptr);     // built and never used
     g_jobs.clear();
     g_built_ahead.clear();
+    g_programs.clear();
+    g_lone_shaders.clear();
     NXLOG_I(kTag, "prewarm: %llu recorded, %llu loaded, %llu queued, %llu built ahead (%llu failed), %llu taken (%llu waited %.1f ms), %llu linked from parts while building, "
                   "%llu taken over by a draw",
             static_cast<unsigned long long>(g_stats.recorded), static_cast<unsigned long long>(g_stats.loaded), static_cast<unsigned long long>(g_stats.queued),
