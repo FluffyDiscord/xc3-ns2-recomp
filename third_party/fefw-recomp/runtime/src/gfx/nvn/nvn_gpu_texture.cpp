@@ -805,7 +805,7 @@ const QualityScales& quality_scales() {
             if (m->share > 0.0) {
                 const double sh = static_cast<double>(r.out_h) * m->share / static_cast<double>(r.base_scene_h);
                 const double sw = static_cast<double>(uw_w) * m->share / static_cast<double>(r.base_scene_w);
-                r.scene = static_cast<float>(std::min(sh, sw));
+                r.scene = static_cast<float>(std::max(sh, sw));   // a line below the share, and DLSS refuses the picture
                 r.out = static_cast<float>(static_cast<double>(r.out_h) / static_cast<double>(r.base_out_h));
             }
             hold_scene_at_output(r);

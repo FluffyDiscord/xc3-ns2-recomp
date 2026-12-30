@@ -280,6 +280,8 @@ public:
     void poll(nxrt::hid::InputSnapshot &out) override {
         nxrt::hid::ManualInputSource::poll(out);   // scripted presses / connected pads from the harness
         live(out);
+        const nxrt::hid::StickValue& camera = out.npad[0].right;   // the field camera and Frame Warp turn with the stick the game gets
+        nxrt::extras::framewarp_note_stick(static_cast<float>(camera.x) / 32767.0f, static_cast<float>(camera.y) / 32767.0f);
         route_record(out);                         // what the game saw, for XC3_ROUTE_OUT
     }
 
@@ -816,10 +818,6 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
     }
     const uint64_t b_all = kb | pb;
     const int sx = kx ? kx : px, sy = ky ? ky : py, rx = klx ? klx : prx, ry = kly ? kly : pry;
-    // Frame Warp turns with the stick the game gets: none while the F1 page or the picker has the input
-    const float stick_x = menu_blocked ? 0.0f : static_cast<float>(rx) / 32767.0f;
-    const float stick_y = menu_blocked ? 0.0f : static_cast<float>(ry) / 32767.0f;
-    nxrt::extras::framewarp_note_stick(stick_x, stick_y);
     // Gamepad chords for 3D Navigation (Minus+Plus stays the F1 menu), remappable in F1 > Overlay > Controller Shortcuts:
     //   [xc3] nav_pad_toggle (default ZL + L3) = toggle 3D nav mode (F3)
     //   [xc3] nav_pad_picker (default ZL + R3) = open/close 3D nav destination picker (F4)
@@ -1787,8 +1785,17 @@ static void arm_engine_scale(uint64_t main_base) {
 // one it stored (b.eq at main+0x10749ac), but at boot it made an 8x8 stand-in and stored the base size (1720x720), which the 3D size
 // now equals: the stand-in stayed, DLSS refused the 8x8 output and the scene was black. The skip is taken only when the stored output
 // size (+0x38/+0x3c) is also the wanted one ([[x19+8]+0x1914/+0x1918]), as the code after it checks.
+// The other qualities hold the scene at level 0 instead, and the runtime's scene scale makes it the size they ask for.
 static constexpr float kNativeSceneShare = 0.5f;
+static float g_scene_share_x = kNativeSceneShare, g_scene_share_y = kNativeSceneShare;
 static std::atomic<bool> g_native_scene_hit[3];
+
+// Level 0 as the game rounds it (main+0x1079488): a third of the length, up to a multiple of 4
+static float find_top_level_share(unsigned length) {
+    const unsigned third = length / 3;
+    const unsigned rounded = (third + 3) & ~3u;
+    return (static_cast<float>(rounded) + 1e-4f) / static_cast<float>(length);
+}
 
 static void note_native_scene_hit(int site) {
     static const char *const kSiteNames[] = {"computed scale branch", "fixed scale branch", "upscaler output remake"};
@@ -1813,8 +1820,14 @@ static void native_scene_output_remake(::Ctx* c, uint64_t, void*) {
 
 static void arm_native_scene(uint64_t main_base) {
     const nxrt::RenderQualityMode* m = nxrt::render_quality_mode(nxrt::config_get_str("upscale", "render_quality", "").c_str());
-    if (!m || m->share != 1.0) return;
+    if (!m || m->share <= 0.0) return;
     if (nxrt::gfx::tuning().engine_scene_scaled.load(std::memory_order_relaxed)) return;
+    const bool is_native = m->share == 1.0;
+    if (!is_native) {
+        const int wide_w = nxrt::gfx::tuning().uw_base_w.load(std::memory_order_relaxed), wide_h = nxrt::gfx::tuning().uw_base_h.load(std::memory_order_relaxed);
+        g_scene_share_x = find_top_level_share(wide_w > 0 ? wide_w : 3840);
+        g_scene_share_y = find_top_level_share(wide_h > 0 ? wide_h : 2160);
+    }
     struct Site { uint64_t off; uint32_t word; };
     static const Site kSites[] = {{0x1079554ull, 0xbd4abe60u}, {0x10793d8ull, 0xbd4abe61u}, {0x10749acull, 0x540007e0u}};
     for (const Site& s : kSites) {
@@ -1828,16 +1841,19 @@ static void arm_native_scene(uint64_t main_base) {
         }
     }
     nxrt::hook_add_inline(main_base + 0x1079554ull, [](::Ctx* c, uint64_t, void*) {
-        c->v[8].f[0] = c->v[9].f[0] = kNativeSceneShare;
+        c->v[8].f[0] = g_scene_share_x;
+        c->v[9].f[0] = g_scene_share_y;
         note_native_scene_hit(0);
     });
     nxrt::hook_add_inline(main_base + 0x10793d8ull, [](::Ctx* c, uint64_t, void*) {
-        c->v[0].f[0] = kNativeSceneShare;
+        c->v[0].f[0] = g_scene_share_x;
         note_native_scene_hit(1);
     });
-    nxrt::hook_add_inline(main_base + 0x10749acull, native_scene_output_remake);
-    nxrt::gfx::tuning().engine_scene_share.store(1.0f, std::memory_order_relaxed);
-    NXLOG_I("xc3", "native_scene: the game's 3D scene is held at its upscaler's output size every frame (dynamic resolution off)");
+    if (is_native) {
+        nxrt::hook_add_inline(main_base + 0x10749acull, native_scene_output_remake);
+        nxrt::gfx::tuning().engine_scene_share.store(1.0f, std::memory_order_relaxed);
+    }
+    NXLOG_I("xc3", "native_scene: the game's 3D scene is held at its %s every frame (dynamic resolution off)", is_native ? "upscaler's output size" : "largest dynamic size");
 }
 
 // True when the upscaler the runtime is actually running keeps no temporal history. Only a spatial upscaler
@@ -2083,6 +2099,23 @@ static void uw_note_projection(::Ctx *c, uint64_t, void *) {
         guest_store(c->x[20], t_uw_projected.canvas);
     }
     t_uw_point_x = t_uw_projected.canvas.x;
+}
+
+// main+0x96ef00, the target ring's own projection, for the world point x2 and the scene at [x0 + 0x10], to [x1]. It takes the shared one
+// instead, so it is noted and bent like all others. Only its own turns a point behind the camera around (+0x96f084), to the right edge.
+static int uw_project_ring(::Ctx *c, uint64_t, void *) {
+    static const nxrt::GuestFn project = nxrt::fn_lookup(g_main_base + 0x2b1af0);
+    if (!project) return 0;
+    const uint64_t ring = c->x[0], canvas_point = c->x[1], world_point = c->x[2];
+    c->x[0] = canvas_point;
+    c->x[1] = guest_load<uint64_t>(ring + 0x10);
+    project(c);
+    const bool is_in_front = (c->x[0] & 1) != 0;
+    if (is_in_front) return 1;
+    c->x[0] = ring;
+    c->x[1] = canvas_point;
+    c->x[2] = world_point;
+    return 0;
 }
 
 // main+0x77f988: a talk bubble that takes a fixed place on the canvas instead of its speaker's.
@@ -2880,6 +2913,7 @@ static void arm_world_ui(uint64_t main_base) {
     for (const UwPointSite &site : kUwPointSites)
         nxrt::hook_add_inline(main_base + site.offset, uw_note_point, const_cast<UwPointSite *>(&site));
     nxrt::hook_add_inline(main_base + 0x2b1b40, uw_note_projection);
+    nxrt::hook_add_entry(main_base + 0x96ef00, uw_project_ring);
     nxrt::hook_add_inline(main_base + 0x77f988, uw_note_fixed_place);
     nxrt::hook_add_inline(main_base + 0x114e994, uw_forget_object);
     nxrt::hook_add_entry(main_base + UW_PLACER, uw_placer_entry);
@@ -2996,21 +3030,13 @@ static void arm_ns2_camera_aspect(uint64_t main_base, float aspect) {
     });
 }
 
-// The game moves the picture by a part of a pixel, a new part in every picture, for upscalers that gather pictures. The view's two counts are
-// how many parts it takes in turn; below 2 the game leaves the picture where it is.
-static void set_view_jitter(uint64_t view, bool is_wanted) {
-    static uint32_t kept_counts[2] = {};
-    for (int i = 0; i < 2; ++i) {
-        const uint64_t address = view + 0xbdc + 4 * static_cast<uint64_t>(i);
-        const uint32_t count = guest_load<uint32_t>(address);
-        if (!is_wanted && count > 1) {
-            kept_counts[i] = count;
-            guest_store<uint32_t>(address, 1);
-        } else if (is_wanted && kept_counts[i] != 0) {
-            guest_store<uint32_t>(address, kept_counts[i]);
-            kept_counts[i] = 0;
-        }
-    }
+// main+0xfcd99c, in the update of a render view: s0, s1 = how far it moves the next picture, in parts of a pixel, from the game's DLSS or its own
+// table. Only upscalers that gather pictures need that.
+static void hold_view_still(::Ctx* c, uint64_t, void*) {
+    const bool is_jitter_wanted = nxrt::gfx::tuning().upscaler_wants_jitter.load(std::memory_order_relaxed);
+    if (is_jitter_wanted) return;
+    c->v[0].f[0] = 0.0f;
+    c->v[1].f[0] = 0.0f;
 }
 
 // main+0xfccf98, in the update of render view x19 from its camera: s6 = the vertical field of view in degrees, s4 = the view's aspect. The
@@ -3019,7 +3045,6 @@ static void update_screen_view(::Ctx* c, uint64_t, void*) {
     const uint64_t engine = guest_load<uint64_t>(c->x[19] + 0x8e0);
     const uint32_t view_index = guest_load<uint32_t>(engine + 0x4af8);
     if (view_index != 0) return;
-    set_view_jitter(c->x[19], nxrt::gfx::tuning().upscaler_wants_jitter.load(std::memory_order_relaxed));
     nxrt::gfx::Tuning& tuning = nxrt::gfx::tuning();
     const bool has_screen_aspect = std::fabs(c->v[4].f[0] - g_ns2_camera_aspect) < 0.01f;
     const float fov = has_screen_aspect ? c->v[6].f[0] : 0.0f;
@@ -3044,7 +3069,7 @@ static void arm_panini() {
 
 static void arm_screen_view(uint64_t main_base) {
     const bool is_300 = has_code({{main_base + 0xfccf00, 0xd503237fu}, {main_base + 0xfccf94, 0xbd41f906u}, {main_base + 0xfccf98, 0x529f46a8u},
-                                  {main_base + 0xfccfb0, 0x1e3f08c6u}, {main_base + 0xfcd908, 0xb94be26au}, {main_base + 0xfcd90c, 0xb94bde6bu},
+                                  {main_base + 0xfccfb0, 0x1e3f08c6u}, {main_base + 0xfcd998, 0x2d400520u}, {main_base + 0xfcd99c, 0xf945a109u},
                                   {main_base + 0xfee254, 0xb8366801u}, {main_base + 0x1467844, 0x1e240864u}});
     if (!is_300) {
         NXLOG_W("xc3", "the screen's view: not the 3.0.0 code, no Panini projection and the game's jitter stays on");
@@ -3052,6 +3077,7 @@ static void arm_screen_view(uint64_t main_base) {
     }
     if (g_uw_w != 0) arm_panini();
     nxrt::hook_add_inline(main_base + 0xfccf98, update_screen_view);
+    nxrt::hook_add_inline(main_base + 0xfcd99c, hold_view_still);
 }
 
 static void arm_xc3_ns2_ultrawide(uint64_t main_base) {
@@ -5829,7 +5855,8 @@ int main(int argc, char **argv) {
         gfx_device = nxrt::gfx::Device::create(dd, &err);
         if (!gfx_device) die("graphics device: %s", err.c_str());
         nxrt::gfx::RendererDesc rd;
-        rd.headless_width = 1280; rd.headless_height = 720;
+        rd.headless_width = std::max<int32_t>(1280, g_boot_win_w);
+        rd.headless_height = std::max<int32_t>(720, g_boot_win_h);
         gfx_renderer = nxrt::gfx::Renderer::create(*gfx_device, rd, &err);
         if (!gfx_renderer) die("renderer: %s", err.c_str());
         // Enter borderless/exclusive fullscreen only after the Vulkan device and initial swapchain exist so Windows

@@ -484,6 +484,14 @@ VkExtent2D find_size_to_bend(VkExtent2D out) {
     return view.strength > 0.0f ? VkExtent2D{enlarge(out.width), enlarge(out.height)} : out;
 }
 
+// DLSS makes each side at most twice as long, so a picture to bend ends there. Its Ultra Performance mode makes it exactly three times as long:
+// a third of the output, rounded up to a multiple of 4, needs a few pixels more.
+VkExtent2D fit_to_dlss(VkExtent2D to_bend, VkExtent2D out, VkExtent2D in) {
+    const auto is_rounded_third = [](uint32_t length, uint32_t of) { return length * 3 >= of && length * 3 < of + 12; };
+    if (is_rounded_third(in.width, out.width) && is_rounded_third(in.height, out.height)) return {in.width * 3, in.height * 3};
+    return {std::max(out.width, std::min(to_bend.width, in.width * 2)), std::max(out.height, std::min(to_bend.height, in.height * 2))};
+}
+
 // The result (GENERAL layout) bent into the output texture's region. False: nothing recorded.
 bool bend_out(Frame& f, const gfx::Image& src, Texture* out, const Region& o, const PaniniView& view) {
     extras::Taau* passes = extras::Taau::get(device());
@@ -540,7 +548,8 @@ void maybe_dump(Frame& f, NetGpu& n, const DlssEval& e, const Region& c, const R
     n.dump_pair = false;
     if (every <= 0 || dumps >= max_dumps || (!second && n.evals % static_cast<uint64_t>(every) != 0)) return;
     const VkExtent2D in{static_cast<uint32_t>(std::lround(c.w * c.sc)), static_cast<uint32_t>(std::lround(c.h * c.sc))};
-    if (!ensure(n, n.dump, in, VK_FORMAT_R16G16B16A16_SFLOAT, "dlss dump")) return;
+    const VkExtent2D largest{std::max(in.width, result.extent.width), std::max(in.height, result.extent.height)};   // it takes the input, then the result
+    if (!ensure(n, n.dump, largest, VK_FORMAT_R16G16B16A16_SFLOAT, "dlss dump")) return;
     Texture* color = e.color.get();
     Texture* motion = e.motion.get();
     const bool mv_ok = motion && gpu::tex_gpu(motion) && gpu::tex_vk_format(motion) == VK_FORMAT_R16G16_SFLOAT && rm.w > 0 && rm.h > 0;
@@ -807,9 +816,10 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
     History& h = n.hist;
 
     Upscaler u = s.upscaler;
-    const bool gathers_pictures = u != Upscaler::Bilinear && u != Upscaler::Cmaa2;
-    const VkExtent2D out_img = gathers_pictures ? find_size_to_bend(find_size(ro)) : find_size(ro);
     if (u == Upscaler::Auto) u = extras::temporal_dlss_started() ? Upscaler::Dlss : extras::temporal_ffx_available() ? Upscaler::Fsr3 : Upscaler::Taau;
+    const bool gathers_pictures = u != Upscaler::Bilinear && u != Upscaler::Cmaa2;
+    VkExtent2D out_img = gathers_pictures ? find_size_to_bend(find_size(ro)) : find_size(ro);
+    if (u == Upscaler::Dlss && extras::temporal_dlss_started()) out_img = fit_to_dlss(out_img, find_size(ro), in_img);
     if (!n.logged) {
         n.logged = true;
         log_first(*e, c, ro, u);
