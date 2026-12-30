@@ -1021,6 +1021,7 @@ void record_submission(OpenSubmission& submission, const std::function<void(Fram
         }
         reset_commands(s);
         gfx::recorder::begin(s.cb);
+        mirror_capture_end(s.cb);    // what the parts that went ahead wrote still belongs to this serial
         s.timed = false;
         s.gp_n = 0;
         s.gp_labels.clear();

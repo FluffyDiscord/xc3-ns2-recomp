@@ -703,6 +703,8 @@ constexpr uint32_t kXfbSlots = 4096, kXfbSlotBytes = 16;
 std::unordered_map<uint64_t, uint32_t> g_xfb_slot_of;
 uint32_t g_xfb_slot_next = 0, g_xfb_cur = 0;
 bool g_xfb_slot_written[kXfbSlots] = {};
+bool g_xfb_slot_written_sent[kXfbSlots] = {};   // the same without the commands still being recorded: a recording that threw never writes them
+void note_xfb_sent() { std::memcpy(g_xfb_slot_written_sent, g_xfb_slot_written, sizeof g_xfb_slot_written); }
 uint64_t g_xfb_slot_addr[kXfbSlots] = {};
 uint64_t g_xfb_slot_use[kXfbSlots] = {};
 uint64_t g_xfb_use_seq = 0;
@@ -1234,6 +1236,7 @@ uint64_t g_split_since = 0;
 bool hand_over_recorded() {
     flush_pending_reports();
     if (!split_flush(*F)) return false;
+    note_xfb_sent();
     mirror_part_sent();
     invalidate_bound_state();
     g_dirty = kAllDirty;      // a fresh command buffer: no bound pipeline, no descriptor sets, no dynamic state
@@ -8015,8 +8018,10 @@ void pending_reports_before_op(const RecordReader& r) {
                 const uint64_t cmd = p.type != 0xffffffffu ? 20 : 16;
                 const uint64_t stride = p.stride ? static_cast<uint64_t>(p.stride) : cmd;
                 const uint64_t n = p.multi && p.count_address ? std::max<uint64_t>(1, p.max_count) : 1;
+                const bool is_indexed = p.type != 0xffffffffu && p.index_address;
                 if (pending_report_overlaps(p.indirect_address, stride * (n - 1) + cmd) ||
-                    (p.multi && p.count_address && pending_report_overlaps(p.count_address, 4)))
+                    (p.multi && p.count_address && pending_report_overlaps(p.count_address, 4)) ||
+                    (is_indexed && pending_report_overlaps(p.index_address, indirect_index_span(p))))
                     flush_pending_reports();
             }
             return;
@@ -9353,6 +9358,7 @@ void run_list(const CmdList& list, int depth) {
                                 if (g_xfb_slot_use[s] < oldest) { oldest = g_xfb_slot_use[s]; slot = s; }
                             }
                             g_xfb_slot_of.erase(g_xfb_slot_addr[slot]);
+                            g_xfb_slot_written_sent[slot] = false;   // the bytes of another control buffer
                         }
                         g_xfb_slot_addr[slot] = p.address;
                         sit = g_xfb_slot_of.emplace(p.address, slot).first;
@@ -9771,6 +9777,7 @@ void replay_end_submit(Frame& f) {
     }
     for (; g_dbg_depth > 0; --g_dbg_depth) vkCmdEndDebugUtilsLabelEXT(f.cb);   // labels cannot outlive their command buffer either
     flush_sub_counters();
+    note_xfb_sent();
     F = nullptr;
 }
 
@@ -9782,7 +9789,9 @@ void replay_abort_submit() {
     P.targets_clean = false;
     invalidate_bound_state();
     tsr_cache_clear();
-    g_xfb_began = false;
+    g_xfb_began = g_xfb_active = g_xfb_have_counter = false;
+    std::memcpy(g_xfb_slot_written, g_xfb_slot_written_sent, sizeof g_xfb_slot_written);
+    mirror_capture_abort();
     forget_owed_barriers();
     g_occ_next = (g_occ_next + kOccBlock - 1u) & ~(kOccBlock - 1u);
     g_occ_reset_block = UINT32_MAX;
@@ -9811,6 +9820,7 @@ void replay_shutdown() {
     g_xfb_slot_next = g_xfb_cur = 0;
     g_xfb_use_seq = 0;
     std::memset(g_xfb_slot_written, 0, sizeof g_xfb_slot_written);
+    note_xfb_sent();
     std::memset(g_xfb_slot_addr, 0, sizeof g_xfb_slot_addr);
     std::memset(g_xfb_slot_use, 0, sizeof g_xfb_slot_use);
     for (CounterWindow& w : g_cw) {

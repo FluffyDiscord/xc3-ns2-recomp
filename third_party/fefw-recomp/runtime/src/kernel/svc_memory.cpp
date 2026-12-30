@@ -749,8 +749,8 @@ bool reserve_block(uint64_t base, uint64_t end) {
     const uint64_t block_end = std::min(end, (base & ~(mem::ww::kWatchBlock - 1)) + mem::ww::kWatchBlock);
     uint64_t top = base + kGranule;
     while (top < block_end && !g_phys.contains(top)) top += kGranule;
-    // MEM_WRITE_WATCH: the write tracker reads which pages the CPU wrote (GetWriteWatch) instead of making them read-only; a
-    // protection change under a live GPU import of these pages hung the NVIDIA GPU once the CPU and GPU overlapped (write_watch.cpp)
+    // MEM_WRITE_WATCH: the write tracker reads which pages the CPU wrote (GetWriteWatch) and makes only quiet ones read-only; a protection
+    // change under a live GPU import of these pages hung the NVIDIA GPU once the CPU and GPU overlapped (write_watch.cpp, keep_awake)
     void* const wanted = reinterpret_cast<void*>(base);
     if (VirtualAlloc(wanted, static_cast<SIZE_T>(top - base), MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE) != wanted) return false;
     g_phys_blocks[base] = PhysBlock{top - base, 0};

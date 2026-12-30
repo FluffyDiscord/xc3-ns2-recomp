@@ -26,6 +26,9 @@ public:
     // the two rates whatever the target, the display's refresh rate and vsync. Safe to call from any thread.
     void set_game_fps(double fps);
     double game_fps() const;
+    // The rate at which a display that pictures wait for takes the game's frames (0 = none): no frame starts sooner than that after the one
+    // before. A late frame would otherwise be made up for by a short one, which only queues behind the display. Safe to call from any thread.
+    void set_display_hz(double hz);
     double effective_fps() const;       // the rate begin_frame paces to: the lower of target_fps and game_fps that is set (0 = none)
 
     // A function that runs at the very start of every begin_frame(), on the thread that calls it (the presenting thread). Play mode uses it to

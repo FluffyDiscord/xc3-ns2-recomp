@@ -45,6 +45,7 @@ struct PoolChunk {
     VkDeviceSize size = 0;
     bool tried = false;               // import attempted
     bool failed = false;
+    uint64_t awake_address = 0;       // an import at its own address: mem::ww::keep_awake until the memory is freed
 };
 
 // A pool is imported whole (one chunk; the background importer does it) or, when it is larger than one chunk ([nvn] pool_import_chunk_mb), in
@@ -150,6 +151,10 @@ bool import_range(PoolGpu* g, PoolChunk& c, uint64_t off, uint64_t size, const c
             import_ptr = static_cast<uint8_t*>(v) + delta;
         }
     }
+    if (!c.view && !c.awake_address) {
+        c.awake_address = start;
+        mem::ww::keep_awake(start, size);
+    }
 
     VkMemoryHostPointerPropertiesEXT hp = {VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
     VkResult r;
@@ -236,6 +241,7 @@ void destroy_chunk(PoolChunk& c) {
         vk_gauge_memory_bytes().sub(static_cast<int64_t>(c.size));   // the size the allocation was made with
     }
     if (c.view) mem::heap_private_view_unmap(c.view);
+    if (c.awake_address) mem::ww::let_sleep(c.awake_address, c.size);
     c = PoolChunk{};
 }
 
@@ -882,7 +888,7 @@ Mirror* mirror_for(PoolGpu* pg, MemoryPool* mp) {
     // Tracked copies change the protection of the CPU's view of the pages. With [nvn] pool_view = false the GPU import is that same view;
     // that combination is not tried: no copy.
     // [nvn] pool_mirror_vamm (default on): a pool imported at its own address in the alias window (MapPhysicalMemory pages: XC3 NS2's
-    // big vertex/index pools) gets a copy too. Its pages are tracked by their write-watch record (write_watch.cpp), never by protection.
+    // big vertex/index pools) gets a copy too. Its pages are tracked by their write-watch record (write_watch.cpp); imported ones keep their protection.
     static const bool vamm = config_get_bool("nvn", "pool_mirror_vamm", true);
     const uint64_t b0 = reinterpret_cast<uint64_t>(pg->base);
     const uint64_t ab = mem::alias_base();
@@ -1338,6 +1344,7 @@ std::vector<CapWrite> g_cap_wr;          // render thread: writes not known to b
 std::vector<CapWrite> g_cap_wb;          // render thread: the submission's writes, copied back to the pool at its end
 std::vector<CapWrite> g_cap_all_wr;      // render thread: every range the submission's commands write in a copy, written back or not
 size_t g_cap_sent_wr = 0;                // render thread: how many of them are in parts that went to the GPU already
+size_t g_cap_sent_wb = 0;                // render thread: the same for g_cap_wb
 VkCommandBuffer g_cap_pc = VK_NULL_HANDLE;   // the prologue the last first-use copy went into
 enum CapEsc { kEscNoPool, kEscBig, kEscNoMirror, kEscNoChunk, kEscUntracked, kEscNoFrame, kEscUpload, kEscCount };
 int64_t g_cap_esc[kEscCount] = {};       // render thread: bindings served from the pool's live bytes, by reason
@@ -1357,11 +1364,11 @@ void cap_log() {
             (long long)g_cap_binds, (long long)g_cap_wbinds, (long long)(g_cap_first >> 10), (long long)(g_cap_poll >> 10), (long long)(g_cap_excl >> 10),
             (long long)(g_cap_wbb >> 10), (long long)g_cap_wbn, (long long)(g_cap_vb_subpage_wb >> 10), (long long)g_cap_pool_writes, (long long)g_cap_esc[0], (long long)g_cap_esc[1], (long long)g_cap_esc[2], (long long)g_cap_esc[3],
             (long long)g_cap_esc[4], (long long)g_cap_esc[5], (long long)g_cap_esc[6]);
-    uint64_t forgot = 0, pollfail = 0;
-    mem::ww::capture_stats(&forgot, &pollfail);
+    const mem::ww::CaptureStats pages = mem::ww::take_capture_stats();
     NXLOG_I(kTag, "mirror_capture diag: first-use pages copied again %lld KiB (new %lld KiB); tracked pages dropped by Map/UnmapPhysicalMemory %llu KiB; "
-            "write-watch queries failed %llu", (long long)(g_cap_again >> 10), (long long)((g_cap_first - g_cap_again) >> 10),
-            (unsigned long long)(forgot * 4), (unsigned long long)pollfail);
+            "write-watch queries failed %llu; pages watched %llu, asleep %llu, woken %llu", (long long)(g_cap_again >> 10), (long long)((g_cap_first - g_cap_again) >> 10),
+            (unsigned long long)(pages.forgotten * 4), (unsigned long long)pages.failed_queries, (unsigned long long)pages.watched,
+            (unsigned long long)pages.asleep, (unsigned long long)pages.woken);
     std::vector<Mirror*> top(g_mirrors.begin(), g_mirrors.end());
     std::sort(top.begin(), top.end(), [](const Mirror* a, const Mirror* b) { return a->st_copied > b->st_copied; });
     for (size_t i = 0; i < top.size() && i < 4 && top[i]->st_copied; ++i)
@@ -1743,11 +1750,12 @@ void arena_put(CapArena* a) {
     delete a;
 }
 struct CapRun { Mirror* m; uint64_t id, lo, hi; CapArena* a; uint64_t src; };
+struct LostPage { Mirror* m; uint64_t id, page; };
 struct MirrorCapture {
     uint64_t done = 0;                   // completed_serial() before the copies: GPU writes of later submissions are not in the bytes
     std::vector<CapArena*> arenas;
     std::vector<CapRun> runs;
-    std::vector<std::pair<Mirror*, uint64_t>> lost;   // pages that did not fit: no longer current in the copy
+    std::vector<LostPage> lost;          // pages that did not fit: no longer current in the copy
     int64_t ns = 0;
     ~MirrorCapture() {
         for (CapArena* a : arenas) arena_put(a);
@@ -1785,7 +1793,7 @@ std::shared_ptr<void> mirror_capture_take() {
                 if (a) cap->arenas.push_back(a);
             }
             if (!a) {
-                for (size_t k = i; k < j; ++k) cap->lost.emplace_back(mp, pages[k]);
+                for (size_t k = i; k < j; ++k) cap->lost.push_back({mp, m.cap_id, pages[k]});
                 i = j;
                 continue;
             }
@@ -1829,6 +1837,14 @@ void mirror_forget_prologue() { g_cap_pc = VK_NULL_HANDLE; }
 void mirror_part_sent() {
     mirror_forget_prologue();
     g_cap_sent_wr = g_cap_all_wr.size();
+    g_cap_sent_wb = g_cap_wb.size();
+}
+
+// The commands recorded since the last part was sent never run: the copies hold nothing of theirs to write back.
+void mirror_capture_abort() {
+    const auto unsent = static_cast<std::ptrdiff_t>(g_cap_wb.size() - g_cap_sent_wb);
+    g_cap_wb.erase(g_cap_wb.end() - unsent, g_cap_wb.end());
+    g_cap_wr.erase(g_cap_wr.end() - unsent, g_cap_wr.end());
 }
 
 // Start of a submission: the pages the CPU wrote (captured at its submit call, or polled now), copied into the copies before anything of it.
@@ -1861,8 +1877,8 @@ void mirror_capture_begin(Frame& f) {
             cap_put(f.cb, barrier, *r.m, r.a->buf.buffer, r.src, r.lo, r.hi, excl);
             g_cap_poll += static_cast<int64_t>(r.hi - r.lo);
         }
-        for (const auto& l : cap->lost)
-            if (mirror_alive(l.first, l.first->cap_id)) mem::ww::release_written(l.first->ww, l.second);
+        for (const LostPage& l : cap->lost)
+            if (mirror_alive(l.m, l.id)) mem::ww::release_written(l.m->ww, l.page);
         if (!cap->arenas.empty()) {
             auto arenas = std::make_shared<std::vector<CapArena*>>(std::move(cap->arenas));
             defer_destroy([arenas] { for (CapArena* a : *arenas) arena_put(a); });
@@ -1929,7 +1945,9 @@ void mirror_capture_begin(Frame& f) {
 // End of a submission (no pass open): what its commands wrote into the copies goes back to the pools before its serial signals.
 void mirror_capture_end(VkCommandBuffer cb) {
     if (g_cap_wb.empty()) return;
-    std::sort(g_cap_wb.begin(), g_cap_wb.end(), [](const CapWrite& a, const CapWrite& b) { return a.m != b.m ? a.m < b.m : a.lo < b.lo; });
+    static std::vector<CapWrite> writes;
+    writes = g_cap_wb;           // a throw below leaves that one in its order, which mirror_capture_abort needs
+    std::sort(writes.begin(), writes.end(), [](const CapWrite& a, const CapWrite& b) { return a.m != b.m ? a.m < b.m : a.lo < b.lo; });
     memory_barrier(cb);
     static std::vector<VkBufferCopy> wb_batch;
     wb_batch.clear();
@@ -1941,8 +1959,8 @@ void mirror_capture_end(VkCommandBuffer cb) {
         }
         wb_batch.clear();
     };
-    for (size_t i = 0; i < g_cap_wb.size();) {
-        Mirror* m = g_cap_wb[i].m;
+    for (size_t i = 0; i < writes.size();) {
+        Mirror* m = writes[i].m;
         auto flush = [&](uint64_t a, uint64_t b) {   // [a, b) of the pool, split at its mirror chunks and import chunks
             while (a < b) {
                 const size_t ci = static_cast<size_t>(a / granule_bytes());
@@ -1965,19 +1983,20 @@ void mirror_capture_end(VkCommandBuffer cb) {
                 a = e;
             }
         };
-        uint64_t lo = g_cap_wb[i].lo, hi = g_cap_wb[i].hi;
+        uint64_t lo = writes[i].lo, hi = writes[i].hi;
         size_t j = i + 1;
-        for (; j < g_cap_wb.size() && g_cap_wb[j].m == m; ++j) {
-            if (g_cap_wb[j].lo <= hi) { hi = std::max(hi, g_cap_wb[j].hi); continue; }
+        for (; j < writes.size() && writes[j].m == m; ++j) {
+            if (writes[j].lo <= hi) { hi = std::max(hi, writes[j].hi); continue; }
             flush(lo, hi);
-            lo = g_cap_wb[j].lo;
-            hi = g_cap_wb[j].hi;
+            lo = writes[j].lo;
+            hi = writes[j].hi;
         }
         flush(lo, hi);
         i = j;
     }
     emit_batch();
     g_cap_wb.clear();
+    g_cap_sent_wb = 0;
     memory_barrier(cb);
 }
 

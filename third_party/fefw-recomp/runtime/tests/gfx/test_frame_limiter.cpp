@@ -162,6 +162,22 @@ NXTEST(stall_resync_no_burst) {
     CHECK_MSG(std::fabs(tail_mean - period_ns) / period_ns < 0.02, "intervals did not return to the period");
 }
 
+NXTEST(late_frame_is_not_followed_by_a_short_one) {
+    ScopedBoost boost;
+    const double hz = 120.0, refresh_ns = 1e9 / hz;
+    FrameLimiter l;
+    l.set_target_fps(hz * 0.9995);
+    l.set_display_hz(hz);
+    run_frames(l, 10, hz);
+    l.begin_frame();
+    spin_ns(static_cast<uint64_t>(refresh_ns * 1.08));
+    const uint64_t late = l.begin_frame();
+    const uint64_t next = l.begin_frame();
+    const double interval = static_cast<double>(next - late) / refresh_ns;
+    std::printf("    frame after a late one: %.3f refreshes later\n", interval);
+    CHECK_MSG(interval > 0.99, "the frame after a late one came sooner than the display can show it");
+}
+
 NXTEST(target_change_honoured_within_10_frames) {
     ScopedBoost boost;
     FrameLimiter l;

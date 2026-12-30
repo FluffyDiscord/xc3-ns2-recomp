@@ -189,6 +189,7 @@ std::shared_ptr<void> mirror_capture_take();          // game thread, in the sub
 void mirror_capture_set(std::shared_ptr<void> cap);   // render thread: the capture of the submission about to start
 void mirror_capture_end(VkCommandBuffer cb);
 void mirror_part_sent();                              // the submission goes on in new command buffers, which run after what is recorded so far
+void mirror_capture_abort();                          // the recording threw: what it recorded since the last part was sent never runs
 void mirror_forget_prologue();                        // the open prologue is another command buffer now
 uint64_t mirror_capture_no_chunk_escapes();           // render thread: cumulative kEscNoChunk escape counter
 void vram_log_periodic();                             // thread-safe: periodic VRAM + pool copy usage log line

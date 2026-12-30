@@ -1396,6 +1396,7 @@ struct RomfsImage::Impl {
         li.QuadPart = static_cast<LONGLONG>(at);
         bool ok = SetFilePointerEx(h, li, nullptr, FILE_BEGIN) != 0;
         if (ok) {
+            const mem::ww::OsWriteScope ws(dst, len);   // ReadFile fails on a page the write tracker made read-only
             DWORD got = 0;
             ok = ReadFile(h, dst, static_cast<DWORD>(len), &got, nullptr) != 0 && got == len;
         }

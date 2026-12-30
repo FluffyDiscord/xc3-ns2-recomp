@@ -552,6 +552,10 @@ void apply_frame_cap(const Settings& s) {
         if (shown_twice > 0 && (cap <= 0 || cap > shown_twice)) cap = shown_twice;
     }
     st.limiter.set_target_fps(cap);
+    const gfx::PresentMode mode = present_mode_for(s.display);
+    const bool waits_for_display = mode == gfx::PresentMode::Fifo || mode == gfx::PresentMode::FifoRelaxed;
+    const double display_hz = waits_for_display && st.window ? platform::display_refresh_hz() : 0.0;
+    st.limiter.set_display_hz(st.capped_for_frame_gen ? display_hz * 0.5 : display_hz);
     extras::lowlat_note_cap(cap);     // Reflex / Anti-Lag pace to the same cap (remembered for a renderer that is created later)
 }
 

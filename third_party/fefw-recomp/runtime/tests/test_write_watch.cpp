@@ -229,3 +229,152 @@ NXTEST(writers_race_for_the_same_armed_pages) {
     CHECK(ww::faults() > faults0);
     teardown(r);
 }
+
+// ---- pages whose writes the OS records (the alias window), and [memory] ww_sleep ----------------------------------------------------
+namespace {
+
+constexpr int kPollsToSleep = 600;      // more than the two windows without a write that a page needs
+
+// kPages pages in two reservations, as MapPhysicalMemory makes them, with a region over them.
+struct RecordedPages {
+    uint64_t base = 0;
+    ww::Region* region = nullptr;
+
+    RecordedPages() {
+        mem::shutdown();
+        if (!mem::init()) return;
+        mem::release_alias_guard();
+        base = mem::alias_base();
+        for (uint64_t half = 0; half < 2; ++half) {
+            void* const at = reinterpret_cast<void*>(base + half * kPages / 2 * kPg);
+            if (VirtualAlloc(at, kPages / 2 * kPg, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) != at) return;
+        }
+        region = ww::region_create(base, kPages * kPg);
+    }
+
+    ~RecordedPages() {
+        ww::region_destroy(region);
+        for (uint64_t half = 0; half < 2; ++half) VirtualFree(reinterpret_cast<void*>(base + half * kPages / 2 * kPg), 0, MEM_RELEASE);
+        mem::shutdown();
+    }
+
+    std::vector<uint64_t> poll() const {
+        std::vector<uint64_t> written;
+        ww::capture_poll(region, written);
+        return written;
+    }
+
+    void poll_until_quiet() const {
+        for (int i = 0; i < kPollsToSleep; ++i) poll();
+    }
+
+    volatile uint64_t& value(uint64_t page) const { return *reinterpret_cast<volatile uint64_t*>(base + page * kPg + 16); }
+    bool is_asleep(uint64_t page) const { return prot_of(base + page * kPg) == PAGE_READONLY; }
+};
+
+}  // namespace
+
+NXTEST(quiet_pages_sleep_until_somebody_writes) {
+    const RecordedPages pages;
+    ww::Region* const r = pages.region;
+    REQUIRE(r != nullptr && ww::region_is_vamm(r));
+    CHECK(ww::arm(r, 0, kPages));
+    int wrong_polls = 0;
+    for (int i = 0; i < kPollsToSleep; ++i) {
+        pages.value(5) = i;
+        wrong_polls += pages.poll() != std::vector<uint64_t>{5};
+    }
+    CHECK_EQ(wrong_polls, 0);
+    CHECK(!pages.is_asleep(5) && pages.is_asleep(20) && pages.is_asleep(kPages - 1));
+    const ww::CaptureStats stats = ww::take_capture_stats();
+    CHECK(stats.asleep == kPages - 1 && stats.watched == 1);
+
+    const uint64_t faults = ww::faults();
+    pages.value(20) = 77;
+    CHECK(pages.value(20) == 77 && ww::faults() == faults + 1);
+    CHECK(ww::page_valid(r, 20) && !pages.is_asleep(20));
+    CHECK(pages.poll() == std::vector<uint64_t>{20});
+    CHECK(pages.poll().empty());
+    pages.value(20) = 78;
+    CHECK(pages.poll() == std::vector<uint64_t>{20} && ww::faults() == faults + 1);
+
+    {
+        const ww::OsWriteScope scope(reinterpret_cast<const void*>(pages.base + 30 * kPg), 2 * kPg);
+        CHECK(!pages.is_asleep(30) && !pages.is_asleep(31) && !ww::page_valid(r, 30));
+    }
+    ww::release_written(r, 40);                              // given back asleep: its next write only wakes it
+    pages.value(40) = 1;
+    CHECK(!pages.is_asleep(40) && !ww::all_armed(r, 40, 1));
+    CHECK(pages.poll().empty());
+    ww::forget(pages.base + 41 * kPg, kPg, false);
+    CHECK(!pages.is_asleep(41) && !ww::all_armed(r, 41, 1));
+
+    ww::keep_awake(pages.base + 48 * kPg, 8 * kPg);          // as a GPU import does
+    ww::keep_awake(pages.base + 52 * kPg, 4 * kPg);
+    CHECK(!pages.is_asleep(48) && !pages.is_asleep(55) && pages.is_asleep(56));
+    pages.poll_until_quiet();
+    CHECK(!pages.is_asleep(48) && !pages.is_asleep(55));
+    ww::let_sleep(pages.base + 48 * kPg, 8 * kPg);
+    pages.poll_until_quiet();
+    CHECK(!pages.is_asleep(52));                             // the second import still holds it
+    ww::let_sleep(pages.base + 52 * kPg, 4 * kPg);
+    pages.poll_until_quiet();
+    CHECK(pages.is_asleep(48) && pages.is_asleep(52));
+}
+
+NXTEST(second_region_keeps_its_pages_awake) {
+    const RecordedPages pages;
+    REQUIRE(pages.region != nullptr);
+    CHECK(ww::arm(pages.region, 0, kPages));
+    pages.poll_until_quiet();
+    CHECK(pages.is_asleep(10) && pages.is_asleep(20));
+    ww::Region* const second = ww::region_create(pages.base + 8 * kPg, 4 * kPg);
+    REQUIRE(second != nullptr);
+    CHECK(ww::arm(second, 0, 4));
+    pages.poll_until_quiet();
+    CHECK(!pages.is_asleep(10) && pages.is_asleep(20));
+    ww::region_destroy(second);
+}
+
+NXTEST(destroy_wakes_every_page) {
+    RecordedPages pages;
+    REQUIRE(pages.region != nullptr);
+    CHECK(ww::arm(pages.region, 0, kPages));
+    pages.poll_until_quiet();
+    CHECK(pages.is_asleep(10));
+    ww::region_destroy(pages.region);
+    pages.region = nullptr;
+    CHECK(!pages.is_asleep(10));
+}
+
+NXTEST(no_write_to_a_sleeping_page_gets_lost) {
+    const RecordedPages pages;
+    REQUIRE(pages.region != nullptr);
+    CHECK(ww::arm(pages.region, 0, kPages));
+    std::vector<std::atomic<uint64_t>> written(kPages);
+    std::vector<uint64_t> copies(kPages);
+    std::atomic<bool> stop{false};
+    std::thread writer([&] {
+        for (uint64_t n = 1; !stop.load(); ++n) {
+            const uint64_t page = n % kPages;
+            pages.value(page) = n;
+            written[page].store(n, std::memory_order_seq_cst);
+            const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(100);
+            while (std::chrono::steady_clock::now() < until) YieldProcessor();
+        }
+    });
+    uint64_t lost = 0;
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (std::chrono::steady_clock::now() < end) {
+        std::vector<uint64_t> before(kPages);
+        for (uint64_t page = 0; page < kPages; ++page) before[page] = written[page].load(std::memory_order_seq_cst);
+        for (const uint64_t page : pages.poll()) copies[page] = pages.value(page);
+        for (uint64_t page = 0; page < kPages; ++page) lost += copies[page] < before[page];
+    }
+    stop.store(true);
+    writer.join();
+    const uint64_t woken = ww::take_capture_stats().woken;
+    std::printf("    sleeping pages woken by a write: %llu\n", static_cast<unsigned long long>(woken));
+    CHECK_EQ(lost, 0ull);
+    CHECK(woken > 100);
+}

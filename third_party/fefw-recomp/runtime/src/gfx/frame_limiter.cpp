@@ -32,6 +32,7 @@ constexpr std::size_t kRing = 8192;         // frame intervals kept for stats()
 struct FrameLimiter::Impl {
     std::atomic<double> target_fps{0.0};
     std::atomic<double> game_fps{0.0};
+    std::atomic<double> display_hz{0.0};
     std::atomic<FrameLimiter::PreFrameFn> pre_fn{nullptr};
     std::atomic<void*> pre_user{nullptr};
     HANDLE timer = nullptr;  // high-resolution waitable timer; null means the Sleep(1) coarse wait
@@ -40,6 +41,7 @@ struct FrameLimiter::Impl {
     std::mutex mu;
     bool has_sched = false;
     double sched_ns = 0.0;    // scheduled start of the last frame (double, so a fractional period does not round away)
+    double planned_ns = 0.0;  // the same, or its arrival when it came later. Without the wake-up's delay, which would push every later frame back
     bool has_prev = false;
     uint64_t prev_start = 0;  // actual start of the last frame
     uint64_t ring[kRing] = {};
@@ -125,6 +127,8 @@ void FrameLimiter::set_game_fps(double fps) { impl_->game_fps.store(fps > 0.0 ? 
 
 double FrameLimiter::game_fps() const { return impl_->game_fps.load(std::memory_order_relaxed); }
 
+void FrameLimiter::set_display_hz(double hz) { impl_->display_hz.store(hz > 0.0 ? hz : 0.0, std::memory_order_relaxed); }
+
 double FrameLimiter::effective_fps() const {
     const double t = impl_->target_fps.load(), g = impl_->game_fps.load(std::memory_order_relaxed);
     return g > 0.0 && !(t > 0.0 && t <= g) ? g : t;
@@ -178,7 +182,10 @@ uint64_t FrameLimiter::begin_frame_nohook() {
             next = s.sched_ns + period;
             if (now > next + kResyncPeriods * period) next = now;  // stall: restart from now, no catch-up burst
             else if (now > next + kMaxCarryPeriods * period) next = now - kMaxCarryPeriods * period;  // late: carry only a little
+            const double display_hz = s.display_hz.load(std::memory_order_relaxed);
+            if (display_hz > 0.0) next = std::max(next, s.planned_ns + 1e9 / display_hz);
         }
+        s.planned_ns = std::max(next, now);
         s.sched_ns = next;
         s.has_sched = true;
     }
