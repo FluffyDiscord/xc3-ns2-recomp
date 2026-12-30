@@ -31,6 +31,8 @@ limiter. The drawing thread records the picture of the step before.
 
 As built, the drawing thread submits and presents a picture (`main+0xfba990`) at the start of its *next* frame.
 `arm_present_at_once()` calls that function as soon as the recording ends (`main+0x143ca88`) and skips the late call.
+Films keep the late call: a worker copies each film picture into the memory the GPU reads (`main+0xf93fc0`), and the game
+waits for it only in the next frame (`main+0xf94480`). An early submit would show half of the new picture and half of an old one.
 
 ## The Field Camera
 

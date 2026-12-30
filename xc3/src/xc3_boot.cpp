@@ -4668,6 +4668,9 @@ static void arm_present_at_once(uint64_t main_base) {
         return done ? 1 : 0;
     });
     nxrt::hook_add_inline(main_base + 0x143ca88, [](::Ctx* c, uint64_t, void*) {
+        // @invariant a worker still copies the film's picture here: the game waits for it between this point and its own submit
+        const bool copies_film = nxrt::media::is_movie_playing();
+        if (copies_film) return;
         const uint64_t graphics = guest_load<uint64_t>(g_main_base + 0x1b0ca30);
         const uint64_t display = graphics ? guest_load<uint64_t>(graphics + 0x6020) : 0;
         if (!display) return;
