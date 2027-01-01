@@ -3203,6 +3203,23 @@ static void keep_creature_list_in_bounds(Ctx* c, uint64_t, void*) {
     if (is_full) guest_store<uint64_t>(count_address, kPlaces - 1);
 }
 
+// Swaying plants write their vertices into a 100 MiB buffer on the GPU. Each plant binds the whole rest of it, which fits no piece of the
+// pool's copy in video memory (nvn_gpu_pool.cpp), so the GPU would read and write them in the PC's memory. main+0x1102ac0 resets the mark of
+// what a frame has used, before the next frame takes anything: after a frame that used little, the plants bind a part that fits.
+static int bind_used_plant_memory(Ctx* c, uint64_t, void*) {
+    constexpr uint64_t kBoundSize = 0xd08 + 4, kUsedSize = 0xd40;
+    constexpr uint32_t kLittleUsed = 8u << 20, kPartSize = 24u << 20, kWholeSize = 100u << 20;
+    const uint64_t renderer = guest_load<uint64_t>(c->x[0]);
+    const uint32_t used_size = guest_load<uint32_t>(renderer + kUsedSize);
+    guest_store<uint32_t>(renderer + kBoundSize, used_size <= kLittleUsed ? kPartSize : kWholeSize);
+    return 0;
+}
+
+static void arm_plant_memory(uint64_t main_base) {
+    const bool is_known = has_code({{main_base + 0x1102ac4, 0xa9be7bfdu}, {main_base + 0x1102ae8, 0xb90d411fu}, {main_base + 0xfc0890, 0xb9400400u}, {main_base + 0x10fb9fc, 0x52a0c801u}});
+    if (is_known) nxrt::hook_add_entry(main_base + 0x1102ac0, bind_used_plant_memory);
+}
+
 // A grass draw count the game just stored as u16: 65535 when the sum it came from no longer fits, instead of the wrapped value.
 static void saturate_u16_count(uint64_t sum, uint64_t address) {
     if (static_cast<uint32_t>(sum) > 0xffffu) guest_store<uint16_t>(address, 0xffffu);
@@ -6129,6 +6146,7 @@ int main(int argc, char **argv) {
     // without a re-lift: both site addresses are already in build\sites-main.txt (HANDOVER 19.9, step P3).
     arm_xc3_nvn_defaults();
     arm_engine_scale(main_base);
+    arm_plant_memory(main_base);
     arm_native_scene(main_base);
     arm_limiter_sleep(main_base);
     arm_frame_clock(main_base);
