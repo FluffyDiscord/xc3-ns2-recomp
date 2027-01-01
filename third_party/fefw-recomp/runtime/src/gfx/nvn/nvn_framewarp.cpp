@@ -44,7 +44,7 @@ struct Slot {
     VkCommandBuffer cb = VK_NULL_HANDLE;
     uint64_t filled = 0;   // fill timeline value of its last fill
     uint64_t read = 0;     // read timeline value of the last present that read it
-    uint64_t frame = 0;    // the game frame it holds (counted from 1)
+    uint64_t frame = 0;    // the game frame it holds (counted from 1; 0: none, or it is being filled)
 };
 
 enum class Show { Generated, Game, Again };   // Again: a picture without a successor
@@ -425,6 +425,20 @@ void wait_half_a_frame(State& s, uint64_t interval_ns) {
         s.cv.wait_for(lk, std::chrono::nanoseconds(due - now));
 }
 
+// The newest picture that the GPU has finished and the screen has not shown, or -1. Under mu.
+int find_finished_picture(const State& s) {
+    int found = -1;
+    uint64_t newest_frame = s.shown_frame;
+    for (int i = 0; i < kSlots; ++i) {
+        const Slot& slot = s.slots[i];
+        const bool is_newer = slot.frame > newest_frame;
+        if (!is_newer || !timeline_reached(s.fill_timeline, slot.filled)) continue;
+        found = i;
+        newest_frame = slot.frame;
+    }
+    return found;
+}
+
 void presenter_loop() {
     State& s = state();
     for (;;) {
@@ -438,24 +452,22 @@ void presenter_loop() {
                     s.cv.wait(lk);
                     continue;
                 }
-                const Slot& newest = s.slots[s.newest];
-                const bool new_picture = newest.frame != s.shown_frame;
                 // @invariant a picture is shown once the GPU has filled it: presenting it earlier holds the present past its refresh
-                const bool new_picture_ready = new_picture && timeline_reached(s.fill_timeline, newest.filled);
-                if (new_picture_ready) {
-                    index = s.newest;
+                const int finished = find_finished_picture(s);
+                if (finished >= 0) {
+                    index = finished;
                     fresh = true;
                     break;
                 }
-                const int again = new_picture ? s.shown : s.newest;
                 const uint64_t due = s.shown_ns + kRepeatNs;
                 const uint64_t now = FrameLimiter::now_ns();
-                if (again >= 0 && now >= due) {
-                    index = again;
+                if (s.shown >= 0 && now >= due) {
+                    index = s.shown;
                     break;
                 }
+                const bool is_picture_coming = s.slots[s.newest].frame != s.shown_frame;
                 const uint64_t until_due = due > now ? due - now : 0;
-                const uint64_t poll = new_picture ? (std::min)(until_due, 500000ull) : until_due;
+                const uint64_t poll = is_picture_coming ? (std::min)(until_due, 500000ull) : until_due;
                 s.cv.wait_for(lk, std::chrono::nanoseconds(poll ? poll : 500000ull));
             }
             s.shown = index;
@@ -555,20 +567,19 @@ bool fw_presenter_owns() {
 
 bool fw_fill_begin(Frame& f, gfx::FrameInfo* fi) {
     State& s = state();
+    // @invariant one unfinished picture at most: with a slow GPU, every picture would be filled again before the presenter could show it
+    wait_timeline(s.fill_timeline, s.fill_value);
     int index = -1;
+    uint64_t last_read = 0;
     {
         std::lock_guard<std::mutex> lk(s.mu);
         for (int i = 0; i < kSlots && index < 0; ++i)
             if (i != s.newest && i != s.shown) index = i;
+        if (index < 0) return false;
+        s.slots[index].frame = 0;
+        last_read = s.slots[index].read;
     }
-    if (index < 0) return false;
     Slot& sl = s.slots[index];
-    uint64_t last_read = 0;
-    {
-        std::lock_guard<std::mutex> lk(s.mu);
-        last_read = sl.read;
-    }
-    wait_timeline(s.fill_timeline, sl.filled);
     // @invariant ensure() below may remake the images; its deferred destroy does not track the presenter's reads
     wait_timeline(s.read_timeline, last_read);
     vkResetCommandBuffer(sl.cb, 0);
@@ -730,9 +741,9 @@ void fw_fill_submit(gfx::Renderer::SubmitPrefix* pre) {
     s.last_fill_ns = now;
     s.interval_ns = s.interval_ns ? (s.interval_ns * 7 + since_last) / 8 : since_last;
     sl.interval_ns = s.interval_ns;
-    sl.frame = ++s.frames;
     {
         std::lock_guard<std::mutex> lk(s.mu);
+        sl.frame = ++s.frames;
         s.newest = index;
     }
     s.cv.notify_all();
