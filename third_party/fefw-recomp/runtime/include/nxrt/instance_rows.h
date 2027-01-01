@@ -39,17 +39,24 @@ enum KindFlag : uint32_t {
     kIsListed = 8,          // its instances are points of the list
 };
 
+constexpr uint32_t kCopyCapacity = 12;
+
 // What the instances of one cell share
 struct Kind {
     float origin[3];
     uint32_t flags;
     uint32_t first_address;   // the address of instance 0 if the instances were in one piece, its low 32 bits
     uint32_t pusher_count;
-    uint32_t unused[2];
+    uint32_t unused;
+    float copy_share;         // what each copy takes of the circle around its instance
     float sizes[16];
     float pushers[6][4];      // what pushes the instances down
+    // Copies of matrix rows (Span::copies): copy 0 is the instance, the others stand around it on the slope its normal shows
+    float viewer[3];
+    float copy_reach;                 // the radius of that circle
+    float copy_ends[kCopyCapacity];   // the distance from the viewer at which a copy has shrunk to nothing, falling
 };
-static_assert(sizeof(Kind) == 192);
+static_assert(sizeof(Kind) == 256);
 
 // Rows at equal distances, in 4-byte words from the target's start
 struct Span {
@@ -57,13 +64,14 @@ struct Span {
     uint32_t step;        // wraps around: a span can go down
     uint32_t kind;
     uint32_t has_alpha;   // 1: the alpha of the run replaces the last byte of the color
+    uint32_t copies;      // the rows of each instance, one after another
 };
-static_assert(sizeof(Span) == 16);
+static_assert(sizeof(Span) == 20);
 
 // Up to eight instances that follow one another, as do their rows in a span
 struct Run {
     uint32_t instances;   // bits 0 to 20: the first, 21 to 23: how many more, the last byte: the alpha
-    uint32_t rows;        // bits 0 to 20: the first, from 21 on: the span
+    uint32_t rows;        // bits 0 to 20: the place of the first among the instances of the span, from 21 on: the span
 };
 constexpr uint32_t kIndexBits = 21, kIndexMask = (1u << kIndexBits) - 1;
 constexpr uint32_t kRunLength = 8;

@@ -168,9 +168,16 @@ static_assert(offsetof(InstanceManager, fader) == 64);
 static_assert(offsetof(InstanceManager, types) == 80);
 
 struct BlockGroup {
-    uint32_t unused0;
+    uint8_t plants_a_side;   // of a tile
+    uint8_t method;          // 3: a jittered grid
+    uint8_t unused0[2];
     uint8_t cell;
-    std::byte unused1[7];
+    uint8_t tile_class;      // of the grid, 0: 5 m
+    uint8_t unused1[6];
+
+    // The others are flowers, single tufts and flat decoration
+    bool is_grass() const { return method == 3 && tile_class == 0; }
+    float get_grass_spacing() const { return 5.0f / static_cast<float>(plants_a_side); }
 };
 static_assert(sizeof(BlockGroup) == 12);
 

@@ -1324,6 +1324,12 @@ static void arm_manual_exposure_ring_fix_301(uint64_t main_base) {
     }
 }
 
+// [xc3] grass_density: plants in place of each one of the grass
+static uint32_t read_grass_density() {
+    const double density = std::clamp(nxrt::config_get_double("xc3", "grass_density", 1.0), 1.0, 10.0);
+    return static_cast<uint32_t>(std::lround(density));
+}
+
 // NVN performance/correctness defaults that do not depend on main-relative hook addresses (must run on 3.0.0 as well as
 // builds with XC3_ARM_XC3_MAIN_SITES). User settings in nxrt.ini or NXRT_* env vars always win (config_has check).
 static void arm_xc3_nvn_defaults() {
@@ -1364,9 +1370,10 @@ static void arm_xc3_nvn_defaults() {
     // went over the CPU's next-frame words and the waterfall mist blinked (nvn_replay.cpp, [nvn] mirror_gfx_storage_writeback).
     if (!nxrt::config_has("nvn", "mirror_gfx_storage_writeback")) nxrt::config_set("nvn", "mirror_gfx_storage_writeback", "0");
     // Longer distances bring thousands of plants, which bind up to 100 MiB of the 320 MiB geometry pool each (nvn_gpu_pool.cpp). The game's own
-    // distances keep the smaller copy, for cards with little video memory.
+    // distances keep the smaller copy, for cards with little video memory. Denser grass needs the whole one too: the GPU writes its rows there.
     const bool is_drawn_farther = nxrt::config_get_double("xc3", "draw_distance", 1.0) > 1.0 || nxrt::config_get_double("xc3", "grass_distance", 1.0) > 1.0;
-    if (is_drawn_farther && !nxrt::config_has("nvn", "pool_mirror_whole_mb")) nxrt::config_set("nvn", "pool_mirror_whole_mb", "320");
+    const bool needs_whole_copy = is_drawn_farther || read_grass_density() > 1;
+    if (needs_whole_copy && !nxrt::config_has("nvn", "pool_mirror_whole_mb")) nxrt::config_set("nvn", "pool_mirror_whole_mb", "320");
     if (!nxrt::config_has("nvn", "early_fragment_tests")) nxrt::config_set("nvn", "early_fragment_tests", "early");
     NXLOG_I("xc3", "present_ahead = %s (0: the game waits for each present; [nvn] present_ahead overrides this default)",
             nxrt::config_get_str("nvn", "present_ahead", "").c_str());
@@ -3244,6 +3251,7 @@ static void arm_distances(uint64_t main_base) {
     const float draw = static_cast<float>(std::clamp(nxrt::config_get_double("xc3", "draw_distance", 1.0), 0.5, 10.0));
     const float enemy = static_cast<float>(std::clamp(nxrt::config_get_double("xc3", "enemy_distance", 1.0), 0.5, 3.0));
     const float grass = static_cast<float>(std::clamp(nxrt::config_get_double("xc3", "grass_distance", 1.0), 0.5, 10.0));
+    xc3::set_grass_density(read_grass_density(), grass);
     g_distances.geometry_inv_sq = 1.0f / (draw * draw);
     g_distances.geometry = draw;
     g_distances.grass = grass;

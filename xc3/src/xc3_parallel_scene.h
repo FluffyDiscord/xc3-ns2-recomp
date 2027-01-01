@@ -14,4 +14,8 @@ void postpone(std::function<void()> work);
 // False: another hook already answers main+0x1025820, nothing was registered.
 bool arm_parallel_scene(uint64_t main_base);
 
+// Once, before the first map, both as in the settings: the parallel selection draws each plant of the grass `density` times (1: as the game
+// does, at most 10), the copies close around it and only near the camera.
+void set_grass_density(uint32_t density, float grass_distance);
+
 }  // namespace xc3

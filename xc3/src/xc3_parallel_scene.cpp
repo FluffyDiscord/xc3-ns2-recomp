@@ -705,8 +705,9 @@ private:
         task.list = list;
         task.first_block = first;
         task.end_block = nullptr;
-        task.cell = list.set->groups[list.group].cell;
-        task.rows.open(*blocks.manager, task.cell, *view_);
+        const BlockGroup& group = list.set->groups[list.group];
+        task.cell = group.cell;
+        task.rows.open(*blocks.manager, group, *view_);
         return task;
     }
 

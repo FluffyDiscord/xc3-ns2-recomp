@@ -233,6 +233,17 @@ to eight instances instead of rows. One compute dispatch writes the rows from th
 - The rows share no memory page with other data of the game, because a page that the processor writes is copied over the card's.
 - Worker threads write the same rows when the card cannot: `[xc3] gpu_instance_rows`.
 
+With `[xc3] grass_density` above 1, each plant of the grass gets that many rows one after another: its own, unchanged, and copies of it.
+
+- Grass is a group of blocks with byte 1 = 3 (a jittered grid) and byte 5 = 0 (tiles of 5 m). Byte 0 is the number of plants on each side of
+  a tile. The other groups are flowers, single tufts and flat decoration, and get no copies.
+- Copies stand on a spiral around the plant, at most 0.6 times the distance between two plants away from it, on the slope of the plant's normal
+  (`+16`, stored as -x, y, -z). Their places, turns and sizes come from the plant's address, so they stay the same in every frame.
+- Each copy has its own distance from the camera at which it has shrunk to nothing. A block uses the smallest of five row counts that loses no
+  visible copy, and each row count has its own spans.
+- The game counts the rows of a draw in 16 bits and never checks the end of its buffer (32 MiB a frame). A cell that would not fit gets fewer
+  copies. The plants of the game are always all there.
+
 ## Graphics options (PR 151)
 
 The "Graphics options" and "Draw, enemy and grass distance" blocks port jmars125/xc3-recomp pull request 151, whose

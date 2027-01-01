@@ -70,6 +70,7 @@ Graphics options section writes them). Each default is the console's look, and t
 | `draw_distance` | `1` | `0.5` to `10`: how far terrain, props and buildings are drawn |
 | `enemy_distance` | `1` | `0.5` to `3`: how far enemies and people appear (above `1`, more can be out at once) |
 | `grass_distance` | `1` | `0.5` to `10`: how far grass reaches |
+| `grass_density` | `1` | `1` to `10`, recommended: `3`: how many blades of grass stand near the camera for each one the console draws |
 
 The game always has room for the larger distances: its spawner table, physics contact pool, two heaps, GPU
 instance buffers and grass arena are larger than the console's, as in the pull request.

@@ -50,6 +50,20 @@ const TurnTable& get_turn_table(Ctx* c = nullptr) {
     return table;
 }
 
+// ---- the density of the grass -----------------------------------------------------------------------------------------------------------
+
+struct GrassCopies {
+    uint32_t density = 1;   // at most the capacity
+    float ends[gpu::kCopyCapacity] = {};
+} g_grass_copies;
+
+void add_copies(gpu::Kind& kind, const BlockGroup& group, Vec3 camera) {
+    std::memcpy(kind.viewer, &camera, sizeof kind.viewer);
+    std::memcpy(kind.copy_ends, g_grass_copies.ends, sizeof kind.copy_ends);
+    kind.copy_reach = group.get_grass_spacing() * 0.6f;
+    kind.copy_share = 1.0f / static_cast<float>(g_grass_copies.density - 1);
+}
+
 // ---- kinds ------------------------------------------------------------------------------------------------------------------------------
 
 // What pushes plants down: the characters, at most six.
@@ -117,7 +131,7 @@ public:
 
     void write(const InstancePoint& point, std::byte* row) const {
         if (is_billboard()) return write_billboard(point, *reinterpret_cast<BillboardRow*>(row));
-        write_matrix(point, {point.get_angle(), point.get_size_index(), get_lift(point.position)}, *reinterpret_cast<MatrixRow*>(row));
+        write_matrix(point, {point.get_angle(), kind_.sizes[point.get_size_index()], get_lift(point.position)}, *reinterpret_cast<MatrixRow*>(row));
     }
 
     // The turn and the size of a plant come from its address.
@@ -132,8 +146,29 @@ public:
         }
         const uint32_t address = static_cast<uint32_t>(to_guest(&plant));
         const uint8_t angle = static_cast<uint8_t>(address + (address >> 1) + (address >> 2));
-        const uint8_t size_index = static_cast<uint8_t>(get_slot(address));
-        write_matrix(plant.point, {angle, size_index, get_lift(plant.point.position)}, *reinterpret_cast<MatrixRow*>(row));
+        write_matrix(plant.point, {angle, kind_.sizes[get_slot(address)], get_lift(plant.point.position)}, *reinterpret_cast<MatrixRow*>(row));
+    }
+
+    // Copies follow a golden-angle spiral from their plant outwards. All that differs between them comes from the plant's address, so it stays.
+    void write_copy(const Plant& plant, uint32_t copy, std::byte* row) const {
+        constexpr uint32_t kGoldenTurn = 158;
+        constexpr float kShrinkPart = 0.15f, kFlattest = 0.2f;
+        const uint32_t seed = mix_bits(static_cast<uint32_t>(to_guest(&plant)) / sizeof(Plant));
+        const uint32_t hash = mix_bits(seed + copy * 0x9e3779b9u);
+        const float place = static_cast<float>(copy) - static_cast<float>(hash & 0xff) / 256.0f;
+        const float reach = kind_.copy_reach * std::sqrt(place * kind_.copy_share);
+        const float* turn = table_.turns[(seed + copy * kGoldenTurn) & 0xff];
+        const float x = turn[0] * reach, z = turn[1] * reach;
+        const Vec3 own = plant.point.position;
+        const float slope = plant.normal.x * x + plant.normal.z * z;   // the game's x and z point the other way
+
+        InstancePoint point = plant.point;
+        point.position = {own.x + x, own.y + slope / std::max(plant.normal.y, kFlattest), own.z + z};
+        const Vec3 away = {own.x - kind_.viewer[0], own.y - kind_.viewer[1], own.z - kind_.viewer[2]};
+        const float end = kind_.copy_ends[copy];
+        const float scale = std::clamp((end - std::sqrt(dot(away, away))) / (end * kShrinkPart), 0.0f, 1.0f);
+        const Pose pose = {static_cast<uint8_t>(hash >> 8), kind_.sizes[(hash >> 16) & 15] * scale, get_lift(point.position)};
+        write_matrix(point, pose, *reinterpret_cast<MatrixRow*>(row));
     }
 
     void set_alpha(std::byte* row, uint32_t alpha) const {
@@ -144,9 +179,15 @@ public:
 private:
     struct Pose {
         uint8_t angle;
-        uint8_t size_index;
+        float size;
         float lift;
     };
+
+    static uint32_t mix_bits(uint32_t value) {
+        value = (value ^ (value >> 16)) * 0x7feb352du;
+        value = (value ^ (value >> 15)) * 0x846ca68bu;
+        return value ^ (value >> 16);
+    }
 
     bool is_billboard() const { return (kind_.flags & gpu::kBillboard) != 0; }
 
@@ -167,7 +208,7 @@ private:
     }
 
     [[gnu::target("sse4.1")]] void write_matrix(const InstancePoint& point, Pose pose, MatrixRow& row) const {
-        const __m128 basis = _mm_mul_ps(_mm_load_ps(table_.turns[pose.angle]), _mm_set1_ps(kind_.sizes[pose.size_index]));
+        const __m128 basis = _mm_mul_ps(_mm_load_ps(table_.turns[pose.angle]), _mm_set1_ps(pose.size));
         const __m128 position_mask = _mm_castsi128_ps(_mm_setr_epi32(-1, -1, -1, 0));
         const __m128 position = _mm_and_ps(_mm_loadu_ps(&point.position.x), position_mask);
         const __m128 lifted = _mm_add_ps(position, _mm_setr_ps(-0.0f, pose.lift, -0.0f, 0.0f));
@@ -453,8 +494,8 @@ SingleRows make_single_rows(RowBatch& batch, const RowStyle& style, const gpu::K
     const uint32_t first_span = add_spans(batch, get_span_count(style.has_slot_table));
     const uint32_t step = style.get_row_size() / 4;
     const auto set_spans = [&](uint32_t slot, uint32_t solid_row, uint32_t faded_row) {
-        batch.spans[first_span + slot * 2] = {get_word(buffer, batch.target, solid_row), step, kind_index, 0};
-        batch.spans[first_span + slot * 2 + 1] = {get_word(buffer, batch.target, faded_row), step, kind_index, 1};
+        batch.spans[first_span + slot * 2] = {get_word(buffer, batch.target, solid_row), step, kind_index, 0, 1};
+        batch.spans[first_span + slot * 2 + 1] = {get_word(buffer, batch.target, faded_row), step, kind_index, 1, 1};
     };
     const bool is_in_one_piece = !style.has_slot_table;
     if (is_in_one_piece) {
@@ -532,16 +573,32 @@ RowStyle get_row_style(const InstanceManager& manager, uint32_t cell_index, bool
     return {(flags & 1) == 0, (flags & 4) != 0, has_blocks, size};
 }
 
-void BlockRows::open(const InstanceManager& manager, uint32_t cell_index, const View& view) {
+void set_grass_density(uint32_t density, float grass_distance) {
+    const float nearest_end = std::min(25.0f * grass_distance, 30.0f);
+    const float farthest_end = std::min(50.0f * grass_distance, 100.0f);
+    g_grass_copies.density = density;
+    for (uint32_t copy = 1; copy < density; ++copy) {
+        const float left = static_cast<float>(density - copy) / static_cast<float>(density - 1);
+        g_grass_copies.ends[copy] = nearest_end + (farthest_end - nearest_end) * left * std::sqrt(left);
+    }
+}
+
+void BlockRows::open(const InstanceManager& manager, const BlockGroup& group, const View& view) {
+    const uint32_t cell_index = group.cell;
     const RowStyle style = get_row_style(manager, cell_index, true);
     gpu::Kind kind = make_kind(style, view.position);
     kind.first_address = static_cast<uint32_t>(get_map_rows().first_plant);
     const bool bends = style.has_slot_table && !style.is_billboard;
     if (bends) read_pushers(manager.pool, kind);
 
+    const bool has_matrices = !style.is_billboard;   // billboards have no size of their own to shrink
+    const bool has_copies = group.is_grass() && has_matrices && g_grass_copies.density > 1;
+    if (has_copies) add_copies(kind, group, view.position);
+    set_density(has_copies ? g_grass_copies.density : 1);
+
     has_draw_per_slot_ = style.has_draw_per_slot();
     is_billboard_ = style.is_billboard;
-    const uint32_t span_count = get_span_count(has_draw_per_slot_);
+    const uint32_t span_count = get_span_count(has_draw_per_slot_) * step_count_;
     batch_ = &get_batch(span_count);
     kind_ = add_kind(*batch_, kind);
     first_span_ = add_spans(*batch_, span_count);
@@ -553,7 +610,8 @@ void BlockRows::open(const InstanceManager& manager, uint32_t cell_index, const 
     fade_step_ = load<float>(engine + 0x4ab4) * 0.1f;
     view_position_ = view.position;
     skips_fades_ = view.skips_fades != 0;
-    all_ = solid_ = faded_ = {};
+    all_ = {};
+    solid_ = faded_ = {};
     runs_.open(batch_->list.get());
     new_blocks_.clear();
 }
@@ -574,8 +632,31 @@ void BlockRows::learn(InstanceBlock& block) {
     new_blocks_.push_back(&block);
 }
 
+void BlockRows::set_density(uint32_t density) {
+    step_count_ = std::min(density, kStepCapacity);
+    copies_[0] = density;
+    const uint32_t last_step = step_count_ - 1;
+    for (uint32_t step = 1; step <= last_step; ++step) copies_[step] = 1 + (density - 1) * (last_step - step) / last_step;
+}
+
+uint32_t BlockRows::get_first_span(uint32_t step, uint32_t draw_slot) const {
+    return first_span_ + step * get_span_count(has_draw_per_slot_) + draw_slot * 2;
+}
+
+// The last step whose missing copies have all shrunk to nothing, even at the plant of the block nearest to the camera
+uint32_t BlockRows::find_step(const InstanceBlock& block) const {
+    if (step_count_ == 1) return 0;
+    const Vec3 offset = {block.center.x - view_position_.x, block.center.y - view_position_.y, block.center.z - view_position_.z};
+    const float nearest = std::sqrt(dot(offset, offset)) - block.reach;
+    const float (&copy_ends)[gpu::kCopyCapacity] = batch_->kinds[kind_].copy_ends;
+    uint32_t step = 0;
+    while (step + 1 < step_count_ && copy_ends[copies_[step + 1]] <= nearest) ++step;
+    return step;
+}
+
 void BlockRows::add(InstanceBlock& block) {
     if (!is_known(block)) learn(block);
+    step_ = find_step(block);
     const bool is_full = (block.flags & kIsFull) != 0;
     const bool is_settled = is_full && is_out_of_fades(block);
     const bool is_faded = block.fade < 1.0f;
@@ -625,10 +706,10 @@ void BlockRows::move_fades(InstanceBlock& block) {
 
 void BlockRows::add_rows(uint32_t first_instance, uint32_t count, uint32_t slot, bool is_faded, float alpha) {
     const uint32_t draw_slot = has_draw_per_slot_ ? slot : 0;
-    uint32_t& row_count = is_faded ? faded_[draw_slot] : solid_[draw_slot];
+    uint32_t& plant_count = is_faded ? faded_[step_][draw_slot] : solid_[step_][draw_slot];
     const uint8_t alpha_byte = is_faded ? static_cast<uint8_t>(static_cast<int32_t>(alpha)) : 0;
-    runs_.add(first_instance, count, alpha_byte, first_span_ + draw_slot * 2 + (is_faded ? 1 : 0), row_count);
-    row_count += count;
+    runs_.add(first_instance, count, alpha_byte, get_first_span(step_, draw_slot) + (is_faded ? 1 : 0), plant_count);
+    plant_count += count;
 }
 
 void BlockRows::upload_new_blocks() {
@@ -638,34 +719,60 @@ void BlockRows::upload_new_blocks() {
     }
 }
 
-void BlockRows::place(const RowStyle& style, DrawCell& cell, TransientBuffer& buffer, std::span<BlockRows* const> parts) {
-    SlotCounts all = {}, solid = {}, faded = {};
+BlockRows::RowCounts BlockRows::count_rows(std::span<BlockRows* const> parts, uint32_t copy_limit) {
+    RowCounts counts;
     for (const BlockRows* part : parts) {
-        for (uint32_t slot = 0; slot < all.size(); ++slot) {
-            all[slot] += part->all_[slot];
-            solid[slot] += part->solid_[slot];
-            faded[slot] += part->faded_[slot];
+        for (uint32_t slot = 0; slot < part->all_.size(); ++slot) counts.all[slot] += part->all_[slot];
+        for (uint32_t step = 0; step < part->step_count_; ++step) {
+            const uint32_t copies = std::min(part->copies_[step], copy_limit);
+            for (uint32_t slot = 0; slot < part->all_.size(); ++slot) {
+                const uint32_t solid = part->solid_[step][slot], faded = part->faded_[step][slot];
+                counts.solid[slot] += solid * copies;
+                counts.faded[slot] += faded * copies;
+                counts.all[slot] += (solid + faded) * (copies - 1);
+            }
         }
     }
+    return counts;
+}
 
-    CellLayout layout(style, cell, buffer, {}, all);
-    const uint32_t step = style.get_row_size() / 4;
-    const uint32_t faded_step = style.is_billboard ? -step : step;
+// The game counts the rows of a draw in 16 bits and never checks the end of its buffer.
+bool BlockRows::RowCounts::fits(const RowStyle& style, const TransientBuffer& buffer) const {
+    constexpr uint32_t kHeadersAndGaps = 4096;
+    constexpr uint32_t kLaterPlants = 8u << 20;   // for the cells still to come: at the longest distances a picture has 6.5 MB of plants
+    const auto fits_draw = [](uint32_t count) { return count <= 0xffffu; };
+    const bool fits_draws = std::all_of(solid.begin(), solid.end(), fits_draw) && std::all_of(faded.begin(), faded.end(), fits_draw);
+    const uint32_t end = buffer.used + kHeadersAndGaps + sum(all) * style.get_row_size();
+    return fits_draws && end + kLaterPlants <= buffer.half_size;
+}
+
+void BlockRows::place(const RowStyle& style, DrawCell& cell, TransientBuffer& buffer, std::span<BlockRows* const> parts) {
+    uint32_t copy_limit = 1;
+    for (const BlockRows* part : parts) copy_limit = std::max(copy_limit, part->copies_[0]);
+    RowCounts counts = count_rows(parts, copy_limit);
+    while (copy_limit > 1 && !counts.fits(style, buffer)) counts = count_rows(parts, --copy_limit);
+
+    CellLayout layout(style, cell, buffer, {}, counts.all);
+    const uint32_t row_words = style.get_row_size() / 4;
+    const uint32_t faded_words = style.is_billboard ? -row_words : row_words;
     const uint64_t target = get_map_rows().target;
-    for (uint32_t slot = 0; slot < all.size(); ++slot) {
+    for (uint32_t slot = 0; slot < counts.all.size(); ++slot) {
         if (!layout.has_draw(slot)) continue;
-        layout.settle(slot, solid[slot], faded[slot]);
+        layout.settle(slot, counts.solid[slot], counts.faded[slot]);
         uint32_t next_solid = get_word(buffer, target, layout.get_solid_row(slot));
         uint32_t next_faded = get_word(buffer, target, layout.get_faded_row(slot));
         for (const BlockRows* part : parts) {
-            gpu::Span* spans = &part->batch_->spans[part->first_span_ + slot * 2];
-            spans[0] = {next_solid, step, part->kind_, 0};
-            spans[1] = {next_faded, faded_step, part->kind_, 1};
-            next_solid += part->solid_[slot] * step;
-            next_faded += part->faded_[slot] * faded_step;
+            for (uint32_t step = 0; step < part->step_count_; ++step) {
+                const uint32_t copies = std::min(part->copies_[step], copy_limit);
+                gpu::Span* spans = &part->batch_->spans[part->get_first_span(step, slot)];
+                spans[0] = {next_solid, row_words, part->kind_, 0, copies};
+                spans[1] = {next_faded, faded_words, part->kind_, 1, copies};
+                next_solid += part->solid_[step][slot] * copies * row_words;
+                next_faded += part->faded_[step][slot] * copies * faded_words;
+            }
         }
     }
-    if (sum(faded) != 0) cell.flags |= 8;
+    if (sum(counts.faded) != 0) cell.flags |= 8;
     for (const BlockRows* part : parts) {
         if (!part->runs_.get_left_runs().empty()) postpone([part] { part->write_left_runs(); });
     }
@@ -677,9 +784,12 @@ void BlockRows::write_left_runs() const {
         const gpu::Span& span = batch_->spans[run.rows >> gpu::kIndexBits];
         const Plant* plants = guest<const Plant>(get_map_rows().first_plant) + (run.instances & gpu::kIndexMask);
         const uint32_t count = ((run.instances >> gpu::kIndexBits) & (gpu::kRunLength - 1)) + 1;
-        for (uint32_t i = 0; i < count; ++i) {
-            std::byte* const row = get_row(*batch_, span, (run.rows & gpu::kIndexMask) + i);
-            writer.write(plants[i], row);
+        for (uint32_t i = 0; i < count * span.copies; ++i) {
+            std::byte* const row = get_row(*batch_, span, (run.rows & gpu::kIndexMask) * span.copies + i);
+            const Plant& plant = plants[i / span.copies];
+            const uint32_t copy = i % span.copies;
+            if (copy == 0) writer.write(plant, row);
+            else writer.write_copy(plant, copy, row);
             if (span.has_alpha != 0) writer.set_alpha(row, run.instances >> 24);
         }
     }

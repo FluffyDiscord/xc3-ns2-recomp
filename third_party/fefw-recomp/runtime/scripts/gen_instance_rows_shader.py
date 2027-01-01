@@ -7,7 +7,7 @@ root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 glslang = os.environ.get("GLSLANG") or r"C:\VulkanSDK\1.4.363.0\Bin\glslang.exe"
 
 # One invocation writes the rows of one run. The layouts are those of nxrt/instance_rows.h. The rows have to hold the bytes the game's own code
-# writes, so nothing may be contracted or reordered, and the square root and the division of a lift are corrected to the processor's rounding.
+# writes, so nothing may be contracted or reordered, and square roots and divisions are corrected to the processor's rounding.
 COMP = r"""#version 450
 layout(local_size_x = 64) in;
 
@@ -16,9 +16,13 @@ struct Kind {
     uint flags;
     uint first_address;
     uint pusher_count;
-    uint unused[2];
+    uint unused;
+    float copy_share;
     float sizes[16];
     vec4 pushers[6];
+    vec3 viewer;
+    float copy_reach;
+    float copy_ends[12];
 };
 
 struct Span {
@@ -26,6 +30,7 @@ struct Span {
     uint step;
     uint kind;
     uint has_alpha;
+    uint copies;
 };
 
 layout(set = 0, binding = 0, std430) readonly buffer RowList {
@@ -94,8 +99,7 @@ void write_billboard(uint flags, uint index, vec3 position, uint color, uint to)
     if ((flags & kHasNormal) != 0u) target[to + 4u] = pack_normal(uintBitsToFloat(instances[index * 2u + 1u].xyz));
 }
 
-void write_matrix(uint kind, uint turn, uint size_index, vec3 position, uint color, uint to) {
-    float size = kinds[kind].sizes[size_index];
+void write_matrix(uint kind, uint turn, float size, vec3 position, uint color, uint to) {
     precise vec2 turned = turns[turn].xy * size;
     precise vec3 offset = position - kinds[kind].origin;
     uint cosine = pack_half(turned.x);
@@ -110,7 +114,48 @@ void write_matrix(uint kind, uint turn, uint size_index, vec3 position, uint col
     target[to + 6u] = color;
 }
 
-void write_row(Span span, uint index, uint alpha, uint to) {
+uint get_address(uint kind, uint index) { return kinds[kind].first_address + index * kInstanceBytes; }
+
+uint mix_bits(uint value) {
+    value = (value ^ (value >> 16)) * 0x7feb352du;
+    value = (value ^ (value >> 15)) * 0x846ca68bu;
+    return value ^ (value >> 16);
+}
+
+// Copies follow a golden-angle spiral from their plant outwards. All that differs between them comes from the plant's address, so it stays.
+void write_copies(Span span, uint index, uint color, uint to) {
+    const uint kGoldenTurn = 158u;
+    const float kShrinkPart = 0.15, kFlattest = 0.2;
+    vec3 plant = uintBitsToFloat(instances[index * 2u].xyz);
+    vec3 normal = uintBitsToFloat(instances[index * 2u + 1u].xyz);   // the game's x and z point the other way
+    uint seed = mix_bits(get_address(span.kind, index) / kInstanceBytes);
+    precise vec3 away = plant - kinds[span.kind].viewer;
+    precise vec3 squares = away * away;
+    precise float sum = squares.x + squares.y;
+    precise float distance_squared = sum + squares.z;
+    float viewer_distance = get_root(distance_squared);
+
+    for (uint copy = 1u; copy < span.copies; ++copy) {
+        uint hash = mix_bits(seed + copy * 0x9e3779b9u);
+        precise float place = float(copy) - float(hash & 0xffu) / 256.0;
+        precise float share = place * kinds[span.kind].copy_share;
+        precise float reach = kinds[span.kind].copy_reach * get_root(share);
+        precise vec2 offset = turns[(seed + copy * kGoldenTurn) & 0xffu].xy * reach;
+        precise vec2 slopes = normal.xz * offset;
+        precise float slope = slopes.x + slopes.y;
+        precise vec3 position = plant + vec3(offset.x, divide(slope, max(normal.y, kFlattest)), offset.y);
+        precise float height = position.y + get_lift(span.kind, position);
+
+        float end = kinds[span.kind].copy_ends[copy];
+        precise float left = end - viewer_distance;
+        precise float shrink_length = end * kShrinkPart;
+        float scale = clamp(divide(left, shrink_length), 0.0, 1.0);
+        precise float size = kinds[span.kind].sizes[(hash >> 16) & 15u] * scale;
+        write_matrix(span.kind, (hash >> 8) & 0xffu, size, vec3(position.x, height, position.z), color, to + copy * span.step);
+    }
+}
+
+void write_rows(Span span, uint index, uint alpha, uint to) {
     uint flags = kinds[span.kind].flags;
     uvec4 instance = (flags & kIsListed) != 0u ? points[index] : instances[index * 2u];
     uint color = span.has_alpha != 0u ? (instance.w & 0xffffffu) | (alpha << 24) : instance.w;
@@ -125,11 +170,12 @@ void write_row(Span span, uint index, uint alpha, uint to) {
     uint turn = instance.w >> 24;
     uint size_index = turn & 15u;
     if ((flags & kPoseFromAddress) != 0u) {
-        uint address = kinds[span.kind].first_address + index * kInstanceBytes;
+        uint address = get_address(span.kind, index);
         turn = (address + (address >> 1) + (address >> 2)) & 0xffu;
         size_index = ((address >> 8) + (address >> 16) + (address >> 24)) & 15u;
     }
-    write_matrix(span.kind, turn, size_index, position, color, to);
+    write_matrix(span.kind, turn, kinds[span.kind].sizes[size_index], position, color, to);
+    if (span.copies > 1u) write_copies(span, index, color, to);
 }
 
 void main() {
@@ -138,8 +184,9 @@ void main() {
     Span span = spans[run.y >> kIndexBits];
     uint first_instance = run.x & kIndexMask;
     uint count = ((run.x >> kIndexBits) & 7u) + 1u;
-    uint to = span.start + (run.y & kIndexMask) * span.step;
-    for (uint i = 0u; i < count; ++i) write_row(span, first_instance + i, run.x >> 24, to + i * span.step);
+    uint instance_step = span.copies * span.step;
+    uint to = span.start + (run.y & kIndexMask) * instance_step;
+    for (uint i = 0u; i < count; ++i) write_rows(span, first_instance + i, run.x >> 24, to + i * instance_step);
 }
 """
 

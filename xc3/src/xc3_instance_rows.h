@@ -79,7 +79,7 @@ using SlotCounts = std::array<uint32_t, 16>;
 // The visible blocks of a part of a cell
 class BlockRows {
 public:
-    void open(const scene::InstanceManager& manager, uint32_t cell_index, const scene::View& view);
+    void open(const scene::InstanceManager& manager, const scene::BlockGroup& group, const scene::View& view);
 
     // Workers: moves the fades of the plants on and lists the visible ones
     void add(scene::InstanceBlock& block);
@@ -93,6 +93,20 @@ public:
     static void place(const RowStyle& style, scene::DrawCell& cell, TransientBuffer& buffer, std::span<BlockRows* const> parts);
 
 private:
+    // The farther a block, the fewer rows for each of its plants. Each step has its own number of them and its own spans.
+    static constexpr uint32_t kStepCapacity = 5;
+
+    // What the plants of a cell take in its draws
+    struct RowCounts {
+        SlotCounts all{}, solid{}, faded{};
+
+        bool fits(const RowStyle& style, const TransientBuffer& buffer) const;
+    };
+
+    static RowCounts count_rows(std::span<BlockRows* const> parts, uint32_t copy_limit);
+    void set_density(uint32_t density);
+    uint32_t get_first_span(uint32_t step, uint32_t draw_slot) const;
+    uint32_t find_step(const scene::InstanceBlock& block) const;
     bool is_out_of_fades(const scene::InstanceBlock& block) const;
     void move_fades(scene::InstanceBlock& block);
     void add_rows(uint32_t first_instance, uint32_t count, uint32_t slot, bool is_faded, float alpha);
@@ -100,10 +114,13 @@ private:
 
     RowBatch* batch_ = nullptr;
     uint32_t kind_ = 0, first_span_ = 0;
+    uint32_t step_count_ = 1, step_ = 0;
+    std::array<uint32_t, kStepCapacity> copies_{};   // in each step, the plant included: falling to 1
     bool has_draw_per_slot_ = false, is_billboard_ = false, skips_fades_ = false;
     scene::Vec3 view_position_{};
     float near_distance_ = 0.0f, fade_step_ = 0.0f;
-    SlotCounts all_{}, solid_{}, faded_{};
+    SlotCounts all_{};
+    std::array<SlotCounts, kStepCapacity> solid_{}, faded_{};   // plants, without their copies
     RunWriter runs_;
     std::vector<scene::InstanceBlock*> new_blocks_;
 };
