@@ -947,6 +947,7 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
             g_in_use.store(static_cast<int>(u), std::memory_order_relaxed);
             maybe_dump(f, n, *e, c, rm, n.sdk[3].img, out, ro);
             feed_framegen(f, n, prep, in_img, tf.jitter, sdk_reset, tf.depth_inverted, true);
+            gfx::tuning().last_temporal_eval_ns.store(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(), std::memory_order_relaxed);
             gpu::hudless_note_scene_drawn();
             return;
         }
@@ -1010,6 +1011,7 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
     gpu::counters().dispatches.fetch_add(1, std::memory_order_relaxed);
     maybe_dump(f, n, *e, c, rm, dst.img, out, ro);
     feed_framegen(f, n, prep, in_img, tf.jitter, reset, tf.depth_inverted, false);
+    gfx::tuning().last_temporal_eval_ns.store(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(), std::memory_order_relaxed);
     gpu::hudless_note_scene_drawn();
     if (n.evals % 1800 == 0)
         NXLOG_I(kTag, "network %u: %llu evaluations, %llu history resets, %s %ux%u -> %ux%u", net.id, static_cast<unsigned long long>(n.evals),

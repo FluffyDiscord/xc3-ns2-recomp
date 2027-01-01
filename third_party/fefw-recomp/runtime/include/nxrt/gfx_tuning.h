@@ -24,6 +24,7 @@ struct Tuning {
     std::atomic<int> anisotropy{0};        // 0 = what the game's samplers ask for; 2, 4, 8, 16 = at least this much on every filtering sampler
     std::atomic<float> lod_bias{0.0f};     // added to the LOD bias of every sampler (negative = sharper)
     std::atomic<float> upscale_lod_bias{0.0f};   // automatic negative mip bias from temporal upscaler (material samplers only, issue #79)
+    std::atomic<int64_t> last_temporal_eval_ns{0};   // steady_clock time of the last evaluation of a temporal upscaler (DLSS, FSR 3, TAAU): a game module jitters its camera only while pictures are gathered
     std::atomic<bool> upscaler_wants_jitter{true};   // false: the upscaler gathers no pictures, so a game module may hold its camera still
     std::atomic<bool> deband{true};        // SDR: the tone map adds one step of the 8-bit picture as noise (read when its shader module is made)
     std::atomic<int> shadow_map_scale{1};  // the game module's shadow resolution: square DEPTH16 maps of 512 or more are made this many times larger

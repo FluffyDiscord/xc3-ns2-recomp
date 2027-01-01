@@ -340,3 +340,5 @@ entryhook 7100fc2f10  # records the scene: the workers' rows, light grid and pla
 midhook 7101017c9c    # draws the instances of a mesh that blends into the ground (xc3/src/xc3_blended_objects.cpp)
 midhook 7101017f2c    # the same loop for meshes with their own draw order
 midhook 71010f21fc    # joins the light lists of all cells of the view (xc3/src/xc3_native_scene.cpp)
+entryhook 7100fbb4b0  # the DLSS preset input size for a level (XC2 getPresetInputSize)
+inline 7101074f10     # the window step has the window object in x0: a 3D set above 1920x1080 needs level 6 there (arm_large_scene)

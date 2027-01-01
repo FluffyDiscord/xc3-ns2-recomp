@@ -1715,6 +1715,46 @@ static bool xc3_lock_render_size() {
     return on;
 }
 
+// The game works in a 3840x2160 table: its 3D set is 1280x720 times the scene scale at the top level, its upscaler's output is made by
+// f_7100fbb4b0 (main+0xfbb4b0) for a level, and the game then upscales that output to the window itself with a compute pass (the window
+// step, f_7101074e90). At level 7 (the console's 2x preset) the pass is taken only when the output is exactly half of the window object
+// (1920x1080); at any other level when it is smaller. A 3D set bigger than 1920x1080 (quality, balanced at 4K) needs an output bigger
+// than itself, so the output is 0.8 of the table (3072x1728, the game's own 4th display size) and the window step is shown level 6 (the
+// game sets level 7 again every frame). FSR3 then makes 3D -> 3072x1728 and the game's pass 3072x1728 -> window, as on the console.
+static constexpr double kSceneBaseW = 1280.0, kSceneBaseH = 720.0;
+static constexpr double kLargeOutW = 3072.0, kLargeOutH = 1728.0;
+static constexpr int32_t kWindowStepLevel = 6;
+
+static void arm_large_scene(uint64_t main_base, double scene) {
+    static int32_t g_3d_w = 0, g_3d_h = 0;
+    g_3d_w = static_cast<int32_t>((static_cast<unsigned>(std::ceil(kSceneBaseW * scene)) + 3u) & ~3u);
+    g_3d_h = static_cast<int32_t>((static_cast<unsigned>(std::ceil(kSceneBaseH * scene)) + 3u) & ~3u);
+    nxrt::hook_add_entry(main_base + 0xfbb4b0ull, [](::Ctx* c, uint64_t, void*) -> int {   // f_7100fbb4b0: getPresetInputSize(dlss, out, level, base w, base h)
+        const uint64_t out = c->x[1];
+        const int32_t base_w = static_cast<int32_t>(c->x[3]), base_h = static_cast<int32_t>(c->x[4]);
+        if (!out || !nxrt::mem::is_mapped(out, 8) || base_w < g_3d_w || base_h < g_3d_h) return 0;
+        const int32_t ow = static_cast<int32_t>((static_cast<unsigned>(std::ceil(base_w * 0.8)) + 3u) & ~3u);
+        const int32_t oh = static_cast<int32_t>((static_cast<unsigned>(std::ceil(base_h * 0.8)) + 3u) & ~3u);
+        if (ow < g_3d_w || oh < g_3d_h) return 0;
+        std::memcpy(reinterpret_cast<void*>(out), &ow, 4);
+        std::memcpy(reinterpret_cast<void*>(out + 4), &oh, 4);
+        static int n = 0;
+        if (n++ < 4) NXLOG_I("xc3", "large scene: the upscaler's output for level %d is %dx%d (3D set %dx%d)", static_cast<int>(c->x[2]), ow, oh, g_3d_w, g_3d_h);
+        return 1;
+    });
+    // main+0x1074f10, in the window step (f_7101074e90, x20 = the upscaler, x22 = the view): x0 = the window object, right after it is fetched.
+    nxrt::hook_add_inline(main_base + 0x1074f10ull, [](::Ctx* c, uint64_t, void*) {
+        const uint64_t window = c->x[0], upscaler = c->x[20], view = c->x[22];
+        if (!window || !upscaler || !view || !nxrt::mem::is_mapped(window + 172, 8) || !nxrt::mem::is_mapped(upscaler + 40, 8) || !nxrt::mem::is_mapped(view + 6416, 4)) return;
+        const uint64_t target = *reinterpret_cast<const uint64_t*>(upscaler + 40);
+        if (!target || !nxrt::mem::is_mapped(target + 172, 8)) return;
+        const int32_t out_w = *reinterpret_cast<const int32_t*>(target + 172), window_w = *reinterpret_cast<const int32_t*>(window + 172);
+        int32_t& level = *reinterpret_cast<int32_t*>(view + 6416);
+        if (level == 7 && out_w * 2 != window_w) level = kWindowStepLevel;
+    });
+    NXLOG_I("xc3", "large scene: 3D set %dx%d, the upscaler's output is 0.8 of the table, the window step runs as level %d", g_3d_w, g_3d_h, kWindowStepLevel);
+}
+
 // [xc3] engine_scale = 1: the game builds its own 3D targets at the size [upscale] render_quality asks for, instead of the runtime scaling
 // them afterwards. The game derives the 3D size from the output (3840x2160 docked) times 0.5 times a per-level factor of one table of
 // six floats in rodata (0.6667 0.6333 0.5833 0.5333 0.5 0.5 = 1280x720 ... 960x540; main+0x14ed0a4, and twice that at main+0x14ed08c).
@@ -1743,9 +1783,19 @@ static void arm_engine_scale(uint64_t main_base) {
     const bool lock = xc3_lock_render_size();
     if (scene == 1.0 && !lock) return;
     // The game's DLSS output is 1920x1080 whatever the real output (the runtime scales that set up), and a 3D set above its output is not drawn.
+    // Above 1.5 (1920x1080 at the game's 3840x2160 table) the 3D set is bigger than the output the game's own preset makes (f_7100fbb4b0 at
+    // level 7: half of the window object), so the upscaler's output is made bigger instead, as XC2 does with getPresetInputSize: see
+    // arm_large_scene. A set that does not fit below that output (native) is left to the runtime.
+    static bool g_port_large = false;
     if (scene > 1.5 + 1e-3) {
-        NXLOG_W("xc3", "engine_scale: render quality %s asks for a 3D size above the game's own 1920x1080 output set (scene scale %.3f): left to the runtime", m ? m->key : "?", scene);
-        return;
+        // native (the output's own size): the runtime's whole-number scale of the 3D set is already exact, and the bigger intermediate
+        // output would only add a resample, so it stays with the runtime at every output size
+        const bool is_native = m && m->share >= 0.99;
+        if (is_native || kSceneBaseW * scene > kLargeOutW || kSceneBaseH * scene > kLargeOutH) {
+            NXLOG_W("xc3", "engine_scale: render quality %s asks for a 3D size the game's upscaler output should not hold (scene scale %.3f): left to the runtime", m ? m->key : "?", scene);
+            return;
+        }
+        g_port_large = true;
     }
     static const float kLadder[6] = {2.0f / 3.0f, 0.6333333f, 0.5833333f, 0.5333333f, 0.5f, 0.5f};
     struct Table { uint64_t off; float mul; };
@@ -1770,6 +1820,7 @@ static void arm_engine_scale(uint64_t main_base) {
     nxrt::gfx::tuning().engine_3d_pc_lo.store(main_base + 0x1080d00ull, std::memory_order_relaxed);   // f_7101080d00: makes the 3D set
     nxrt::gfx::tuning().engine_3d_pc_hi.store(main_base + 0x1081a00ull, std::memory_order_relaxed);
     nxrt::gfx::tuning().engine_scene_scaled.store(true, std::memory_order_relaxed);
+    if (g_port_large) arm_large_scene(main_base, scene);
     NXLOG_I("xc3", "engine_scale: the game's 3D ladder is scaled by %.3f%s: top level %.0fx%.0f", scene, lock ? " and locked to its top level" : "",
             3840.0 * 0.5 * kLadder[0] * scene, 2160.0 * 0.5 * kLadder[0] * scene);
 }
@@ -3033,8 +3084,12 @@ static void arm_ns2_camera_aspect(uint64_t main_base, float aspect) {
 // main+0xfcd99c, in the update of a render view: s0, s1 = how far it moves the next picture, in parts of a pixel, from the game's DLSS or its own
 // table. Only upscalers that gather pictures need that.
 static void hold_view_still(::Ctx* c, uint64_t, void*) {
-    const bool is_jitter_wanted = nxrt::gfx::tuning().upscaler_wants_jitter.load(std::memory_order_relaxed);
-    if (is_jitter_wanted) return;
+    // Jitter only helps a picture that a temporal upscaler gathers: a frame that no upscaler evaluated (the game's own native path, a
+    // loading screen) shows the same shift as a tremble of the whole picture. The last evaluation is the guide: within 100 ms of it.
+    nxrt::gfx::Tuning& tuning = nxrt::gfx::tuning();
+    const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    const bool is_gathering = now - tuning.last_temporal_eval_ns.load(std::memory_order_relaxed) < 100'000'000;
+    if (tuning.upscaler_wants_jitter.load(std::memory_order_relaxed) && is_gathering) return;
     c->v[0].f[0] = 0.0f;
     c->v[1].f[0] = 0.0f;
 }
