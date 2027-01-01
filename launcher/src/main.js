@@ -8,6 +8,7 @@ import * as play from './pages/play.js';
 import * as settings from './pages/settings.js';
 import * as setup from './pages/setup.js';
 import * as about from './pages/about.js';
+import { upd, notify, checkNow, available } from './update.js';
 
 const PAGES = {
   play: { mod: play, key: 'nav.play', icon: 'play' },
@@ -41,7 +42,12 @@ function drawNav() {
     `<div class="brand"><span class="name">${esc(t('brand.name'))}</span></div>` +
     Object.entries(PAGES)
       .map(([id, p]) => `<button class="nav-item ${id === current ? 'active' : ''}" data-page="${id}">${icon(p.icon)}<span class="label">${esc(t(p.key))}</span></button>`)
-      .join('');
+      .join('') +
+    (available() || upd.status.state === 'done'
+      ? `<button class="nav-item update-pill" data-page="about">${icon('circle-arrow-up')}<span class="label">${esc(
+          upd.status.state === 'done' ? t('nav.restartUpdate') : t('nav.updateTo', { version: upd.check.latest.version }),
+        )}</span></button>`
+      : '');
   nav.querySelectorAll('[data-page]').forEach((b) => b.addEventListener('click', () => go(b.dataset.page)));
   refreshIcons();
 }
@@ -91,6 +97,11 @@ async function boot() {
   await listen('game-status', (ev) => statusHandler && statusHandler(ev.payload));
   await listen('setup-status', (ev) => setupHandler && setupHandler(ev.payload));
   await listen('setup-log', (ev) => logHandler && logHandler(ev.payload));
+  await listen('update-status', (ev) => {
+    upd.status = ev.payload;
+    notify();
+  });
+  upd.listeners.add(drawNav);
   try {
     cfg = await api('get_config');
   } catch (e) {
@@ -100,6 +111,7 @@ async function boot() {
   drawShell();
   // first run: no game files chosen yet
   go('setup', { firstRun: !cfg.dump_dir });
+  if (!cfg.skip_update_check) checkNow(); // quietly: a failure only shows on the About page
 }
 
 boot();
