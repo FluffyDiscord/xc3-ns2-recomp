@@ -191,10 +191,10 @@ same bytes as the lifted code, or records the same bindings. An instruction word
 |---|---|
 | `entryhook 7101027b40` | writes the rows of grass, plants and small objects. The sine and cosine of the one-byte angle come from a table |
 | `entryhook 7101025820`, `71010262c0` | select blocks of instances and single instances: box, distance and fade tests |
-| `entryhook 7101056fc0` | selects the grass, plants and small objects of a map: four workers and the drawing thread run the tests, the drawing thread adds the results in the game's order (`xc3/src/xc3_parallel_scene.cpp`, `[xc3] parallel_scene`). The workers also write the rows of `main+0x1027b40` for it, and those of plants that fade one by one and bend away from the characters, in place of `main+0x1029620` and `main+0x102a260` |
+| `entryhook 7101056fc0` | selects the grass, plants and small objects of a map: four workers and the drawing thread run the tests, the drawing thread adds the results in the game's order (`xc3/src/xc3_parallel_scene.cpp`, `[xc3] parallel_scene`). The rows come from `xc3/src/xc3_instance_rows.cpp`, see [Rows of Grass and Plants](#rows-of-grass-and-plants) |
 | `entryhook 71010f0a80` | sorts the lights into the cells of the view. The game's own function runs on a worker, with its own registers and stack, while the drawing thread goes on |
 | `entryhook 7101061160` | sways the plants and writes their matrices, 176 steps a frame. The game's own function runs on a worker, as for the lights. It starts as soon as the grass of a map has a visible plant, when the wind is the one of the last frame and only the first of the eight views is drawn. The plants and a map share that wind, the flag `+0xb180` and the engine's current view |
-| `entryhook 7100fc2f10` | records the scene. The hook first waits for the rows, lights and plants the workers write |
+| `entryhook 7100fc2f10` | records the scene. The hook first waits for the lights and plants the workers write and hands the list of the rows to the graphics card |
 | `entryhook 71010e58c0` | walks the tree of a map's parts and updates the parts in range and view. A nested walk gets the occluders and blend distances of the outer one; the game leaves two of them unset |
 | `entryhook 71010e5b60` | detail level and visibility of map parts. It holds its own copy of the radius change of `[xc3] max_lod` |
 | `entryhook 710103ed00` | scale and world box of a model, from its bones or from its own box. When a value is not a number, the lifted code runs |
@@ -208,6 +208,29 @@ same bytes as the lifted code, or records the same bindings. An instruction word
 | `entryhook 7100fddce0` | first draw of an effect at half size. The game fills the effect's 160 bytes of constants after it recorded this draw, in `main+0xfdcbb0`. The hook fills them first, because the GPU may already have started on the frame |
 | `midhook 71010f21fc` | the last part of `main+0x10f0c60`: joins the light lists of all 3,840 cells into one (`xc3/src/xc3_native_scene.cpp`). The hook also restores the registers the function saved |
 | `midhook 7101017c9c`, `7101017f2c` | draw the instances of a mesh that blends into the ground (`xc3/src/xc3_blended_objects.cpp`). The second site is the same loop for meshes with their own draw order |
+
+## Rows of Grass and Plants
+
+Each visible plant or small object has a row that its draw reads: a turned and scaled matrix of half floats (28 bytes), or a position,
+color and normal (20 bytes). The game has six functions that write them, picked by the flags at `+0x22` of a cell:
+
+| flags | single instances (`main+0x101f4e0`) | plants in blocks (`main+0x101f470`) |
+|---|---|---|
+| `1` | `main+0x1027b40`: matrices | `main+0x102a260`: matrices, plants fade one by one |
+| `1` and `4` | `main+0x1027480`: matrices, a draw for each size, pressed down by characters | `main+0x1029620`: the same, plants fade one by one |
+| `1` not set | `main+0x1028100`: positions | `main+0x102ac00`: positions and normals, plants fade one by one |
+
+`xc3/src/xc3_instance_rows.cpp` replaces all six while the map is selected on several threads. It keeps the game's layout and lists runs of up
+to eight instances instead of rows. One compute dispatch writes the rows from that list in front of the frame's commands
+(`third_party/fefw-recomp/runtime/include/nxrt/instance_rows.h`). The rows are the same bytes as the game's.
+
+- Plants in blocks stay in a buffer on the graphics card. A block is uploaded when it is first visible. The game rewrites the flags of a block
+  (`+2`) when it makes one (`main+0x1020190`), so a mark in the unused bits 12 to 14 shows which blocks are there already.
+- Bit 15 marks blocks whose plants have all faded in. Such a block is listed without a look at its plants, unless it is close to where they fade.
+- Long lists of blocks are split at blocks noted in the last frame. Bit 11 of the first block in that memory guards this: a new map clears it,
+  and then the notes are not used.
+- The rows share no memory page with other data of the game, because a page that the processor writes is copied over the card's.
+- Worker threads write the same rows when the card cannot: `[xc3] gpu_instance_rows`.
 
 ## Graphics options (PR 151)
 

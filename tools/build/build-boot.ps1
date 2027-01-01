@@ -93,6 +93,7 @@ $objNoop = Join-Path $bd 'xc3_noop_features.obj'
 $objPrompts = Join-Path $bd 'xc3_prompts.obj'
 $objNativeScene = Join-Path $bd 'xc3_native_scene.obj'
 $objParallelScene = Join-Path $bd 'xc3_parallel_scene.obj'
+$objInstanceRows = Join-Path $bd 'xc3_instance_rows.obj'
 $objBlendedObjects = Join-Path $bd 'xc3_blended_objects.obj'
 # The headers of the pinned third-party libraries. CMake's FetchContent extracts them into the build directory
 # (build\runtime-gfx\_deps\<name>-src); an older layout kept them under third_party\deps\src. Look in both, and say
@@ -148,6 +149,9 @@ if ($LASTEXITCODE -ne 0) { throw 'compile failed: xc3_native_scene.cpp' }
 & clang-cl.exe /nologo /std:c++20 /O2 /MT /c (Join-Path $root 'src\xc3_parallel_scene.cpp') "/Fo$objParallelScene" @defArgs `
     "/I$nxinc" "/I$rt\runtime\include"
 if ($LASTEXITCODE -ne 0) { throw 'compile failed: xc3_parallel_scene.cpp' }
+& clang-cl.exe /nologo /std:c++20 /O2 /MT /c (Join-Path $root 'src\xc3_instance_rows.cpp') "/Fo$objInstanceRows" @defArgs `
+    "/I$nxinc" "/I$rt\runtime\include"
+if ($LASTEXITCODE -ne 0) { throw 'compile failed: xc3_instance_rows.cpp' }
 & clang-cl.exe /nologo /std:c++20 /O2 /MT /c (Join-Path $root 'src\xc3_blended_objects.cpp') "/Fo$objBlendedObjects" @defArgs `
     "/I$nxinc" "/I$rt\runtime\include"
 if ($LASTEXITCODE -ne 0) { throw 'compile failed: xc3_blended_objects.cpp' }
@@ -203,7 +207,7 @@ $exe = Join-Path $bd 'xc3_boot.exe'
 # backtrace instead of printing bare offsets. Without it a dump says "xc3_boot+0x8383d" and nothing else - and the PDB of this
 # exe is 492 MB and only exists for the MSVC release build, never for this one (2026-11-22).
 $mapFile = Join-Path $bd 'xc3_boot.map'
-& clang-cl.exe /nologo /MT "/Fe:$exe" $obj $objOpus $objAudio $objNoop $objPrompts $objNativeScene $objParallelScene $objBlendedObjects @iconRes `
+& clang-cl.exe /nologo /MT "/Fe:$exe" $obj $objOpus $objAudio $objNoop $objPrompts $objNativeScene $objParallelScene $objInstanceRows $objBlendedObjects @iconRes `
     "$gfxDir\nxrt_gfx.lib" "$gfxDir\nxrt.lib" "$game\nxrt_game_xc3ns2_core.lib" "$game\nxrt_game_xc3ns2_data.lib" `
     $mainlib (Join-Path $libdir 'sdk.lib') `
     (Join-Path $libdir 'subsdk0.lib') (Join-Path $libdir 'rtld.lib') @extraLibs @vpxLibs @vorbisLibs @ffLibs `

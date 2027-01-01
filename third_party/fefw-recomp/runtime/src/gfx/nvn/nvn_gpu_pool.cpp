@@ -29,6 +29,7 @@
 #include "vk_gauges.h"
 #include "nvn_gpu_internal.h"
 #include "nvn_bind_plan.h"
+#include "nvn_instance_rows.h"
 #include "nvn_mirror_cap.h"
 #include "nvn_pool_policy.h"
 
@@ -1713,6 +1714,23 @@ BufRef mirror_capture_bind(uint64_t gpu_address, uint64_t size, bool write, bool
     return out;
 }
 
+bool mirror_has_one_chunk(uint64_t gpu_address, uint64_t size) {
+    MemoryPool* mp = nullptr;
+    PoolGpu* pg = nullptr;
+    uint64_t poff = 0;
+    const BufRef range = resolve_in_pool(gpu_address, size, &mp, &pg, &poff, /*need_import=*/false);
+    Mirror* m = range.ok && pg ? mirror_for(pg, mp) : nullptr;
+    if (!m) return false;
+    size_t chunk_count = 0;
+    for (size_t ci = 0; ci < m->chunks.size(); ++ci) {
+        uint64_t c_lo = 0, c_hi = 0;
+        mirror_chunk_bounds(*m, ci, &c_lo, &c_hi);
+        const bool is_overlapping = c_lo < poff + size && poff < c_hi;
+        chunk_count += is_overlapping ? 1 : 0;
+    }
+    return chunk_count == 1 && mirror_chunk(*m, poff / kPageBytes) != VK_NULL_HANDLE;
+}
+
 // do_write_memory (UpdateUniformBuffer, counters, events) wrote these bytes into the pool: the same into the copy, in queue order.
 void mirror_capture_update(VkCommandBuffer cb, uint64_t gpu_address, const void* data, uint32_t size) {
     if (!mirror_capture_on() || !size) return;
@@ -1787,6 +1805,7 @@ struct MirrorCapture {
     std::vector<CapArena*> arenas;
     std::vector<CapRun> runs;
     std::vector<LostPage> lost;          // pages that did not fit: no longer current in the copy
+    RowLists row_lists;
     int64_t ns = 0;
     ~MirrorCapture() {
         for (CapArena* a : arenas) arena_put(a);
@@ -1801,6 +1820,7 @@ std::shared_ptr<void> mirror_capture_take() {
     const auto t0 = std::chrono::steady_clock::now();
     auto cap = std::make_shared<MirrorCapture>();
     cap->done = completed_serial();
+    cap->row_lists = take_row_lists();
     static thread_local std::vector<uint64_t> pages;
     std::lock_guard<std::mutex> lk(g_cap_mu);
     CapArena* a = nullptr;
@@ -1970,6 +1990,7 @@ void mirror_capture_begin(Frame& f) {
         }
     }
     if (barrier) memory_barrier(f.cb);
+    record_row_lists(f, cap ? std::move(cap->row_lists) : take_row_lists());
     g_cap_apply_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
 }
 

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // main+0x1056fc0 walks the grass zones of a map one by one: stream the zone, test its instances and blocks, write their rows. Here the
 // drawing thread streams every zone first, worker threads run the tests, and the drawing thread then appends what they found zone by zone.
-// Until the recording starts, workers beside the drawing thread write the rows of the grass and the light grid (main+0x10f0a80) and sway the
-// plants (main+0x1061160).
-// @invariant workers write only those three, with the counts and fades of the plants that fade one by one. All other lists, counters, fades and
+// The rows are listed for the GPU (xc3_instance_rows.h): those of blocks during the tests, the others until the recording starts. Meanwhile
+// workers write the light grid (main+0x10f0a80) and sway the plants (main+0x1061160).
+// @invariant workers write only those, with the fades and flags of blocks and the fades of their plants. All other lists, counters, fades and
 // allocators change on the drawing thread, in the game's order.
 // Structs mirror guest memory (guest pointers are host pointers). Only the fields used here have names.
 #include "xc3_parallel_scene.h"
@@ -27,7 +27,7 @@
 #include "nxrt/hooks.h"
 #include "nxrt/kernel.h"
 #include "nxrt/log.h"
-#include "xc3_native_scene.h"
+#include "xc3_instance_rows.h"
 #include "xc3_scene.h"
 
 namespace xc3 {
@@ -144,26 +144,31 @@ struct FoundInstance {
 };
 static_assert(sizeof(FoundInstance) == 16);
 
-struct FoundBlock {
-    InstanceBlock* block;
-    float fade;
-    float radius;
-    uint16_t count;
-    uint16_t flags;
-    bool is_fading;
-    bool is_visible;
+// A group of blocks is a linked list
+struct BlockList {
+    const BlockSet* set;
+    int32_t group;
+
+    bool operator==(const BlockList&) const = default;
+};
+
+struct BlockListPart {
+    InstanceBlock* first;
+    uint32_t count;
 };
 
 struct alignas(64) SelectionTask {
     const InstanceType* types;
-    const InstanceTile* tile;   // null: the task tests the blocks of one group
+    const InstanceTile* tile;   // null: the task tests blocks
     const TileNode* root;
     uint32_t child;             // the branch of the root this task tests
-    const InstanceBlock* first_block;
+    BlockList list;
+    InstanceBlock* first_block;
+    const InstanceBlock* end_block;   // where the next task starts, or null
     uint32_t cell;
-    uint16_t block_counts[16];
     std::vector<FoundInstance> instances;
-    std::vector<FoundBlock> blocks;
+    std::vector<BlockListPart> parts;
+    BlockRows rows;
     std::atomic<bool> is_done;
 };
 
@@ -233,21 +238,37 @@ public:
     }
 
     void run() {
-        for (const InstanceBlock* block = task_.first_block; block != nullptr; block = block->next) {
-            const bool is_hidden = (block->flags & 0x100) != 0;
-            if (block->count == 0 || is_hidden) continue;
-            const bool is_fading = (block->flags & 0x80) != 0;
-            BlockFade fade = {block->fade, block->flags};
-            if (is_fading) fade = advance_fade(fade, fade_step_, skips_fades_);
-            const float radius = get_block_radius(block->flags);
-            const bool is_visible = !is_outside(view_, block->center, radius);
-            if (is_visible) count_block_instances(task_.block_counts, *block);
-            const bool is_needed = is_visible || is_fading;
-            if (is_needed) task_.blocks.push_back({const_cast<InstanceBlock*>(block), fade.value, radius, block->count, fade.flags, is_fading, is_visible});
+        uint32_t index = 0;
+        for (InstanceBlock* block = task_.first_block; block != task_.end_block; block = block->next, ++index) {
+            const bool starts_part = index % kPartLength == 0;
+            if (starts_part) start_part(*block);
+            ++task_.parts.back().count;
+            test(*block);
         }
+        task_.rows.close();
     }
 
 private:
+    static constexpr uint32_t kPartLength = 2048;
+
+    void start_part(InstanceBlock& block) {
+        if (!is_known(block)) task_.rows.learn(block);
+        task_.parts.push_back({&block, 0});
+    }
+
+    void test(InstanceBlock& block) {
+        const bool is_hidden = (block.flags & 0x100) != 0;
+        if (block.count == 0 || is_hidden) return;
+        const bool is_fading = (block.flags & 0x80) != 0;
+        if (is_fading) {
+            const BlockFade fade = advance_fade({block.fade, block.flags}, fade_step_, skips_fades_);
+            block.fade = fade.value;
+            block.flags = fade.flags;
+        }
+        const bool is_visible = !is_outside(view_, block.center, get_block_radius(block.flags));
+        if (is_visible) task_.rows.add(block);
+    }
+
     const View& view_;
     SelectionTask& task_;
     float fade_step_;
@@ -451,23 +472,6 @@ public:
         }
     }
 
-    void append(const FoundBlock& found, uint32_t cell_index) {
-        if (found.is_fading) {
-            found.block->fade = found.fade;
-            found.block->flags = found.flags;
-        }
-        if (!found.is_visible) return;
-        DrawCell& cell = manager_->cells[cell_index];
-        cell.instance_count = static_cast<uint16_t>(std::min(static_cast<uint32_t>(cell.instance_count) + found.count, 0xffffu));
-        set_float_argument(c_, found.radius);
-        append_instance(c_, manager_, cell.faded->append, cell.faded, found.block, cell_index, 0x10258e4);
-    }
-
-    void add_block_counts(const uint16_t (&counts)[16], uint32_t cell_index) {
-        uint16_t* cell_counts = manager_->cells[cell_index].faded_counts;
-        for (uint32_t slot = 0; slot < 16; ++slot) cell_counts[slot] = static_cast<uint16_t>(cell_counts[slot] + counts[slot]);
-    }
-
 private:
     // Close instances fade one by one; the game keeps the fade of each in the manager's fader.
     void append_near(const FoundInstance& found) {
@@ -527,7 +531,28 @@ private:
     InstanceManager* manager_;
 };
 
+// The counts of the cell before any plant fades. Its list stays empty: only the writers of the rows read it.
+void add_block_counts(DrawCell& cell, const SlotCounts& counts) {
+    uint32_t instance_count = cell.instance_count;
+    for (uint32_t slot = 0; slot < counts.size(); ++slot) {
+        instance_count += counts[slot];
+        cell.faded_counts[slot] = static_cast<uint16_t>(cell.faded_counts[slot] + counts[slot]);
+    }
+    cell.instance_count = static_cast<uint16_t>(std::min(instance_count, 0xffffu));
+}
+
 // ---- main+0x1056fc0: the grass zones of a map -----------------------------------------------------------------------------------------
+
+// Where the tasks for a long list of blocks can start: blocks the last map came by there, in the order of the list
+struct BlockListStart {
+    BlockList list;
+    InstanceBlock* block;
+};
+
+std::vector<BlockListStart>& get_list_starts() {
+    static std::vector<BlockListStart>& starts = *new std::vector<BlockListStart>;
+    return starts;
+}
 
 struct BlockRequest {
     const BlockSet* set;
@@ -558,13 +583,14 @@ public:
     MapSelection(Ctx* c, GrassMap& map) : c_(c), map_(map), tasks_(get_tasks()), workers_(get_workers()) {
         const uint64_t scene = load<uint64_t>(map.engine + 0x88);
         view_ = guest<const View>(load<uint64_t>(load<uint64_t>(map.engine + 0xb08) + 0x10));
-        instance_buffer_ = load<uint64_t>(load<uint64_t>(scene + 0x10) + 0x10);
+        instance_buffer_ = guest<TransientBuffer>(load<uint64_t>(load<uint64_t>(scene + 0x10) + 0x10));
         grass_pool_ = load<uint64_t>(scene + 0x30);
     }
 
     void run() {
         static std::vector<PreparedZone>& zones = *new std::vector<PreparedZone>;
         workers_.finish();
+        hand_over_rows();
         zones.clear();
         for (GrassZone* zone = map_.first_zone; zone != nullptr; zone = zone->next) {
             map_.resource = zone->resource;
@@ -572,11 +598,13 @@ public:
         }
         const uint64_t last_resource = map_.resource;
 
+        open_map_rows(c_, *instance_buffer_, grass_pool_);
+        for (PreparedZone& prepared : zones) add_tasks(prepared);
         g_frame = read_frame_values();
         open_batch(task_count_);
-        t_postpones_rows = true;
         for (const PreparedZone& prepared : zones) draw(prepared);
-        t_postpones_rows = false;
+        close_map_rows(*instance_buffer_);
+        note_list_starts();
         map_.resource = last_resource;
     }
 
@@ -597,7 +625,7 @@ private:
         zone.draw_flags = 0;
         zone.drawn_cells = 0;
         std::fill(std::begin(zone.statistics), std::end(zone.statistics), 0u);
-        PreparedZone prepared = {&zone, {}, task_count_, task_count_, task_count_, false};
+        PreparedZone prepared = {&zone, {}, 0, 0, 0, false};
         const int32_t unload_level = *load<const int32_t*>(g_main_base + 0x1aea308);
         prepared.is_loaded = zone.unload_level < unload_level;
         if (!prepared.is_loaded) return prepared;
@@ -606,11 +634,17 @@ private:
         call_zone(0x10eb1e0, zone, 0x10ea4d8);
         call_zone(0x10eb460, zone, 0x10ea4e8);
         stream_blocks(zone, prepared.blocks);
-        if (prepared.blocks.set != nullptr) add_block_tasks(*prepared.blocks.set);   // first: the longest tasks, and the last ones needed
+        return prepared;
+    }
+
+    void add_tasks(PreparedZone& prepared) {
+        prepared.first_block_task = prepared.first_tile_task = prepared.end_task = task_count_;
+        if (!prepared.is_loaded) return;
+        if (prepared.blocks.set != nullptr) add_block_tasks(prepared.blocks);   // first: the longest tasks, and the last ones needed
         prepared.first_tile_task = task_count_;
+        const GrassZone& zone = *prepared.zone;
         for (int32_t i = 0; i < zone.tile_count; ++i) add_tile_tasks(zone, *zone.tiles[i]);
         prepared.end_task = task_count_;
-        return prepared;
     }
 
     void stream_blocks(GrassZone& zone, BlockRequest& blocks) {
@@ -631,7 +665,7 @@ private:
         task.tile = nullptr;
         task.first_block = nullptr;
         task.instances.clear();
-        task.blocks.clear();
+        task.parts.clear();
         task.is_done.store(false, std::memory_order_relaxed);
         return task;
     }
@@ -650,14 +684,48 @@ private:
         }
     }
 
-    void add_block_tasks(const BlockSet& set) {
-        const int32_t group_count = *set.group_count;
+    void add_block_tasks(const BlockRequest& blocks) {
+        const int32_t group_count = *blocks.set->group_count;
         for (int32_t group = 0; group < group_count; ++group) {
-            if (set.blocks[group] == nullptr) continue;
-            SelectionTask& task = add_task();
-            task.first_block = set.blocks[group];
-            task.cell = set.groups[group].cell;
-            std::fill(std::begin(task.block_counts), std::end(task.block_counts), uint16_t{0});
+            InstanceBlock* const first = blocks.set->blocks[group];
+            if (first == nullptr) continue;
+            const BlockList list = {blocks.set, group};
+            SelectionTask* task = &add_block_task(blocks, list, first);
+            for (const BlockListStart& start : get_list_starts()) {
+                const bool is_usable = has_old_blocks() && start.list == list && is_known(*start.block) && start.block != first;
+                if (!is_usable) continue;
+                task->end_block = start.block;
+                task = &add_block_task(blocks, list, start.block);
+            }
+        }
+    }
+
+    SelectionTask& add_block_task(const BlockRequest& blocks, const BlockList& list, InstanceBlock* first) {
+        SelectionTask& task = add_task();
+        task.list = list;
+        task.first_block = first;
+        task.end_block = nullptr;
+        task.cell = list.set->groups[list.group].cell;
+        task.rows.open(*blocks.manager, task.cell, *view_);
+        return task;
+    }
+
+    void note_list_starts() const {
+        constexpr uint32_t kTaskLength = 8192;
+        std::vector<BlockListStart>& starts = get_list_starts();
+        starts.clear();
+        BlockList list = {};
+        uint32_t length = 0;
+        for (uint32_t i = 0; i < task_count_; ++i) {
+            const SelectionTask& task = tasks_[i];
+            if (task.first_block == nullptr) continue;
+            if (task.list != list) length = 0;
+            list = task.list;
+            for (const BlockListPart& part : task.parts) {
+                const bool is_long = length >= kTaskLength;
+                if (is_long) starts.push_back({list, part.first});
+                length = (is_long ? 0 : length) + part.count;
+            }
         }
     }
 
@@ -668,7 +736,7 @@ private:
             c_->x[0] = to_guest(zone.manager);
             call_guest(c_, g_main_base + 0x101eb80, 0x10ea4e0);   // empties the zone's lists
             append_selection(prepared);
-            write_rows(zone);
+            place_rows(prepared);
         }
         if (zone.draw_flags != 0) {
             map_.draw_flags |= zone.draw_flags;
@@ -689,7 +757,6 @@ private:
         }
         const InstanceType* types = zone.selection->types;
         InstanceAppender tiles(c_, *view_, types, zone.manager);
-        InstanceAppender blocks(c_, *view_, types, prepared.blocks.manager);
         for (uint32_t i = prepared.first_tile_task; i < prepared.end_task; ++i) {
             const SelectionTask& task = tasks_[i];
             wait_for(task);
@@ -697,10 +764,10 @@ private:
         }
         if (has_instances(zone)) start_plants_early(*c_, grass_pool_);   // while the drawing thread waits for the blocks
         for (uint32_t i = prepared.first_block_task; i < prepared.first_tile_task; ++i) {
-            const SelectionTask& task = tasks_[i];
+            SelectionTask& task = tasks_[i];
             wait_for(task);
-            for (const FoundBlock& found : task.blocks) blocks.append(found, task.cell);
-            blocks.add_block_counts(task.block_counts, task.cell);
+            add_block_counts(prepared.blocks.manager->cells[task.cell], task.rows.get_slot_counts());
+            task.rows.upload_new_blocks();
         }
     }
 
@@ -715,19 +782,25 @@ private:
         }
     }
 
-    void write_rows(GrassZone& zone) {
+    // main+0x101f470 and main+0x101f4e0
+    void place_rows(const PreparedZone& prepared) {
+        GrassZone& zone = *prepared.zone;
         for (int32_t i = 0; i < zone.cell_count; ++i) {
-            if (zone.manager->cells[i].instance_count == 0) continue;
+            DrawCell& cell = zone.manager->cells[i];
+            if (cell.instance_count == 0) continue;
             zone.draw_flags |= 1;
             ++zone.drawn_cells;
-            const bool is_bent = (zone.cell_infos[i].kind | 2) == 3;
-            const bool is_written = is_bent && write_fading_plant_rows(c_, *zone.manager, static_cast<uint32_t>(i), *view_, instance_buffer_);
-            if (is_written) continue;
-            c_->x[0] = to_guest(zone.manager);
-            c_->x[1] = static_cast<uint32_t>(i);
-            c_->x[2] = is_bent ? to_guest(view_) : instance_buffer_;
-            c_->x[3] = instance_buffer_;
-            call_guest(c_, g_main_base + (is_bent ? 0x101f470 : 0x101f4e0), is_bent ? 0x10ea5d0 : 0x10ea570);
+            const uint32_t cell_index = static_cast<uint32_t>(i);
+            const bool has_blocks = (zone.cell_infos[i].kind | 2) == 3;
+            if (!has_blocks) {
+                place_single_rows(*zone.manager, cell_index, *view_, *instance_buffer_);
+                continue;
+            }
+            std::vector<BlockRows*> parts;
+            for (uint32_t task = prepared.first_block_task; task < prepared.first_tile_task; ++task) {
+                if (tasks_[task].cell == cell_index) parts.push_back(&tasks_[task].rows);
+            }
+            BlockRows::place(get_row_style(*zone.manager, cell_index, true), cell, *instance_buffer_, parts);
         }
     }
 
@@ -736,7 +809,7 @@ private:
     std::deque<SelectionTask>& tasks_;
     WorkerPool& workers_;
     const View* view_;
-    uint64_t instance_buffer_;
+    TransientBuffer* instance_buffer_;
     uint64_t grass_pool_;
     uint32_t task_count_ = 0;
 };
@@ -763,6 +836,7 @@ int postpone_light_grid(Ctx* c, uint64_t, void*) {
 
 int finish_before_recording(Ctx*, uint64_t, void*) {
     open_batch(0);
+    hand_over_rows();
     g_has_postponed_light_grid = false;
     return 0;
 }

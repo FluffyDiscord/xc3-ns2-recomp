@@ -39,6 +39,7 @@
 #include "vk_gauges.h"
 #include "nvn_gpu_internal.h"
 #include "nvn_impl.h"
+#include "nvn_instance_rows.h"
 #include "extras/framewarp.h"
 #include "nvn_pipeline.h"
 #include "nvn_present_pass.h"
@@ -1935,6 +1936,7 @@ void tear_down() {
         drain_pending_destroy();
         for (auto& d : gp->deferred) { d.fn(); g_gauge_deferred.sub(1); }
         gp->deferred.clear();
+        instance_rows_shutdown();
         gp->present.shutdown();
         gp->output.shutdown();
     });

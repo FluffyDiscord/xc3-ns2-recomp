@@ -18,9 +18,6 @@ namespace xc3::scene {
 
 inline uint64_t g_main_base = 0;
 
-// Set while the parallel grass walk runs: main+0x1027b40 then only reserves its rows and postpones the writing of them.
-inline thread_local bool t_postpones_rows = false;
-
 template <typename T>
 T* guest(uint64_t address) {
     return reinterpret_cast<T*>(address);
@@ -138,47 +135,35 @@ struct InstanceBlock {
     float radius;
     std::byte unused0[12];
     float fade;
-    uint32_t unused1;
+    float reach;   // ours, the game leaves it zero: no plant is farther from the center
     InstanceBlock* next;
-    std::byte unused2[40];
+    std::byte unused1[40];
     std::byte instances[1][32];
 };
 static_assert(offsetof(InstanceBlock, fade) == 32);
 static_assert(offsetof(InstanceBlock, next) == 40);
 static_assert(offsetof(InstanceBlock, instances) == 88);
 
-// A plant of a block whose plants fade one by one.
-struct FadingPlant {
+struct Plant {
     InstancePoint point;
-    std::byte unused0[12];
+    Vec3 normal;
     float fade;
 };
-static_assert(sizeof(FadingPlant) == sizeof(InstanceBlock::instances[0]));
+static_assert(sizeof(Plant) == sizeof(InstanceBlock::instances[0]));
 
-struct SolidBlockList {
-    int32_t count;
-    InstanceBlock** blocks;
-    SolidBlockList* next;
-};
-
-struct FadedBlockList {
-    int32_t count;
-    InstanceBlock** blocks;
-    uint64_t unused0;
-    FadedBlockList* next;
-};
+inline Plant* get_plants(InstanceBlock& block) { return reinterpret_cast<Plant*>(block.instances); }
 
 struct InstanceManager {
     std::byte unused0[16];
-    SolidBlockList** solid_blocks;
-    FadedBlockList** faded_blocks;
+    SolidList** solid;   // the first part of the lists of each cell; the cell has the last one
+    FadedList** faded;
     DrawCell* cells;
     std::byte unused1[24];
     uint64_t fader;
     uint64_t pool;
     InstanceType* types;
 };
-static_assert(offsetof(InstanceManager, solid_blocks) == 16);
+static_assert(offsetof(InstanceManager, solid) == 16);
 static_assert(offsetof(InstanceManager, fader) == 64);
 static_assert(offsetof(InstanceManager, types) == 80);
 
@@ -368,17 +353,23 @@ inline float get_block_radius(uint16_t flags) {
     return kSmallest;
 }
 
+inline uint32_t get_slot(uint32_t address) { return ((address >> 8) + (address >> 16) + (address >> 24)) & 0xfu; }
+
 // The slot of an instance is a hash of its address without the low 8 bits, so all instances of one 256-byte page share it.
-inline void count_block_instances(uint16_t* counts, const InstanceBlock& block) {
+template <typename Visit>
+void visit_slots(const InstanceBlock& block, Visit visit) {
     const uint32_t stride = sizeof block.instances[0];
     uint32_t address = static_cast<uint32_t>(to_guest(block.instances));
-    for (uint32_t left = block.count; left != 0;) {
-        const uint32_t in_page = std::min(left, (256u - (address & 0xffu) + stride - 1u) / stride);
-        const uint32_t slot = ((address >> 8) + (address >> 16) + (address >> 24)) & 0xfu;
-        counts[slot] = static_cast<uint16_t>(counts[slot] + in_page);
+    for (uint32_t first = 0; first < block.count;) {
+        const uint32_t in_page = std::min(block.count - first, (256u - (address & 0xffu) + stride - 1u) / stride);
+        visit(first, in_page, get_slot(address));
         address += in_page * stride;
-        left -= in_page;
+        first += in_page;
     }
+}
+
+inline void count_block_instances(uint16_t* counts, const InstanceBlock& block) {
+    visit_slots(block, [counts](uint32_t, uint32_t count, uint32_t slot) { counts[slot] = static_cast<uint16_t>(counts[slot] + count); });
 }
 
 }  // namespace xc3::scene
