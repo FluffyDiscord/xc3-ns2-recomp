@@ -1962,6 +1962,7 @@ static bool g_uw_edges = true;
 static int g_uw_trace = 0;
 
 static thread_local int t_ui_on_output = 0;
+static thread_local float t_ui_width = 0.0f, t_ui_height = 0.0f;   // of the target the UI is drawn on
 static thread_local int t_ui_in_rect = 0;
 static thread_local uint64_t t_ui_cam = 0;
 static thread_local uint32_t t_ui_frame = 0;
@@ -2325,6 +2326,8 @@ static UwShift uw_item_shift(const ::Ctx* c, float lo, float hi, int edge, float
         }
         return {point->x * (1.0f - k) + point->shift_x * k, point->shift_y};
     }
+    const bool is_fitted = g_uw_w != 0;
+    if (!is_fitted) return {};
     const bool is_menu = depth > 0 && uw_is_menu(objects[0]);
     const UwLayout &layout = uw_add_item(depth > 0 ? objects[0] : uw_node(c), is_menu, lo, hi, edge != 0);
     const std::optional<int> layout_side = g_uw_edges ? layout.side : 0;
@@ -2337,6 +2340,8 @@ static void uw_note_target(int w, int h, bool is_display) {
     const int on = !is_fitted || (w == static_cast<int>(g_uw_w) && h == static_cast<int>(g_uw_h)) ? 1 : 0;
     if (on) t_ui_frame = nxrt::nvn::guest_present_count();
     t_ui_on_output = on;
+    t_ui_width = static_cast<float>(w);
+    t_ui_height = static_cast<float>(h);
     t_ui_in_rect = 0;
     t_ui_cam = 0;
 }
@@ -2369,6 +2374,8 @@ static std::optional<int> uw_find_tilted_side(const UwLayout &layout) {
 
 // A tilted 3D panel beside the centre (the ability wheel of a fight) moves to its screen edge as a whole: its camera moves, so its shape stays.
 static void uw_move_tilted_panel(const ::Ctx *c, const float *item, float *camera) {
+    const bool is_fitted = g_uw_w != 0;
+    if (!is_fitted) return;
     uint64_t objects[16];
     const int depth = uw_object_chain(c, objects, 16);
     const bool is_at_world_point = std::any_of(objects, objects + depth, [](uint64_t object) { return uw_find_marked_slot(object) >= 0; });
@@ -2446,23 +2453,23 @@ static void uw_ubo_bind(uint32_t stage, int index, uint64_t addr, uint64_t size)
 }
 
 static void uw_rect(float r[4], bool viewport) {
-    const bool is_fitted = g_uw_w != 0;
-    if (!is_fitted || !t_ui_on_output) return;
-    if (r[0] <= 0.0f && r[2] >= static_cast<float>(g_uw_w)) {
+    const bool has_target = t_ui_width > 0.0f;
+    if (!has_target || !t_ui_on_output) return;
+    if (r[0] <= 0.0f && r[2] >= t_ui_width) {
         if (viewport) t_ui_in_rect = 0;
         return;
     }
     ::Ctx *c = nxrt::kernel::current_ctx();
     if (!c || uw_frame_lr(c->x[31], c->x[29]) != g_main_base + UW_CLIP_LR) return;
     const float k = g_uw_k;
-    const float mid = static_cast<float>(g_uw_w) * 0.5f;
+    const float mid = t_ui_width * 0.5f;
     const float lo = r[0] / mid - 1.0f, hi = (r[0] + r[2]) / mid - 1.0f;
     const UwShift shift = uw_item_shift(c, lo, hi, 0, k);
     const float x = mid + (r[0] - mid) * k + shift.x * mid;
     const float w = r[2] * k;
     r[0] = std::floor(x + 0.5f);
     r[2] = std::floor(x + w + 0.5f) - r[0];
-    r[1] -= std::floor(shift.y * static_cast<float>(g_uw_h) * 0.5f + 0.5f);
+    r[1] -= std::floor(shift.y * t_ui_height * 0.5f + 0.5f);
     if (viewport) t_ui_in_rect = 1;
 }
 
