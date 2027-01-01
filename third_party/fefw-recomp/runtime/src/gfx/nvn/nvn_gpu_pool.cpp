@@ -119,7 +119,7 @@ bool chunk_unviewed() {
     return on;
 }
 
-// [nvn] pool_mirror_whole_mb (default 0: off; XC3 NS2 turns it on with a longer draw or grass distance, xc3_boot.cpp): under mirror_capture a pool
+// [nvn] pool_mirror_whole_mb (default 0: off; XC3 NS2 turns it on with a longer draw or grass distance or denser grass, xc3_boot.cpp): under mirror_capture a pool
 // up to this size gets its copy in one piece, so every binding of it fits. XC3 NS2's 320 MiB geometry pool starts with the 100 MiB the GPU
 // writes its swayed plants into. Each plant binds all that follows it there, and no piece of pool_import_granule_mb holds that: the GPU then
 // writes and reads the plants in the PC's memory, 280,000 bindings in 10 s at 10x grass_distance.
