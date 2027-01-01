@@ -622,6 +622,16 @@ struct VbRange {
     uint64_t lo = 0, hi = 0;         // byte range [lo, hi) bound as a vertex buffer (kReadVertex)
     uint64_t last_seen = 0;          // submission serial when last bound as a vertex buffer
 };
+// While it reads the same, pages found valid still are, and pages noted as in use still are noted (read_page_stamp)
+struct PageStamp {
+    uint64_t valid_losses = 0;
+    uint64_t touched_resets = 0;
+    bool operator==(const PageStamp&) const = default;
+};
+struct KnownPages {
+    uint64_t first = 0, end = 0;
+    PageStamp stamp;
+};
 struct Mirror {
     std::vector<gfx::Buffer> chunks;    // the copy, chunk_bytes each (plus overlap when mirror_capture is on); empty until a draw wants a page in it
     std::vector<uint8_t> chunk_host;    // 1 when chunks[i] is backed by host upload memory (VRAM budget fallback)
@@ -632,6 +642,8 @@ struct Mirror {
     std::vector<uint32_t> copied_at;    // present count of the last copy (0: never)
     std::vector<uint64_t> used;         // bitmap: a draw read the page from the copy since it was copied
     std::vector<uint64_t> touched;      // clock-sweep bitmap: page was bound while valid since last copy/sweep
+    uint64_t touched_resets = 0;        // clear_touched
+    KnownPages known;                   // pages found valid and noted as in use (cap_ensure)
     std::vector<uint8_t> score;         // copies in a row that the CPU overwrote before any draw read them
     std::vector<uint8_t> backoff;       // how often the page has been hot in a row (the hold doubles each time)
     std::vector<uint32_t> hot_until;    // present count until which the page is not copied
@@ -862,6 +874,10 @@ void bit_put(std::vector<uint64_t>& v, uint64_t i, bool on) {
     if (on) v[static_cast<size_t>(i >> 6)] |= uint64_t{1} << (i & 63);
     else v[static_cast<size_t>(i >> 6)] &= ~(uint64_t{1} << (i & 63));
 }
+void clear_touched(Mirror& m, uint64_t page) {
+    bit_put(m.touched, page, false);
+    ++m.touched_resets;
+}
 inline void bit_set_range(std::vector<uint64_t>& v, uint64_t first, uint64_t last) {
     const uint64_t w0 = first >> 6, w1 = last >> 6;
     if (w0 == w1) {
@@ -1048,11 +1064,11 @@ void sweep_stale_pages(uint32_t now) {
                     ++old;
                     if (!page_valid(m, p)) {
                         m.copied_at[static_cast<size_t>(p)] = 0;
-                        bit_put(m.touched, p, false);
+                        clear_touched(m, p);
                     } else {
                         ++valid;
                         if (bit_get(m.touched, p)) {
-                            bit_put(m.touched, p, false);
+                            clear_touched(m, p);
                             m.copied_at[static_cast<size_t>(p)] = touch_stamp;
                         } else if (bit_get(m.used, p)) {
                             ++used;
@@ -1084,7 +1100,7 @@ void sweep_stale_pages(uint32_t now) {
                 ++released;
             }
             mp->copied_at[static_cast<size_t>(p)] = 0;
-            bit_put(mp->touched, p, false);
+            clear_touched(*mp, p);
             bit_put(mp->used, p, false);
         }
     }
@@ -1421,12 +1437,32 @@ void cap_log() {
     for (int64_t& e : g_cap_esc) e = 0;
 }
 
+PageStamp read_page_stamp(const Mirror& m) { return {mem::ww::count_valid_losses(m.ww), m.touched_resets}; }
+
+// Plants bind from their own place to the end of a 320 MiB pool, a hundred times a picture: the longest stretch found valid is kept.
+void keep_known_pages(KnownPages& known, uint64_t first, uint64_t end) {
+    const bool is_joined = first <= known.end && known.first <= end;
+    const bool is_longer = end - first > known.end - known.first;
+    if (is_joined) {
+        known.first = std::min(known.first, first);
+        known.end = std::max(known.end, end);
+    } else if (is_longer) {
+        known.first = first;
+        known.end = end;
+    }
+}
+
 // Render thread: pages [first, last] of m current in the copy. Pages not tracked yet are armed first (a CPU write from then on is seen by
 // the next poll), then read now and copied in the part's prologue, which runs before every command of the part.
 bool cap_ensure_slow(Mirror& m, uint64_t first, uint64_t last);
 bool cap_ensure(Mirror& m, uint64_t first, uint64_t last) {
+    const PageStamp stamp = read_page_stamp(m);   // before the pages are looked at
+    if (m.known.stamp != stamp) m.known = {0, 0, stamp};
+    const bool is_known = m.known.first <= first && last < m.known.end;
+    if (is_known) return true;
     if (range_valid(m, first, last - first + 1)) {
         bit_set_range(m.touched, first, last);
+        keep_known_pages(m.known, first, last + 1);
         return true;
     }
     const auto t0 = std::chrono::steady_clock::now();
@@ -1501,7 +1537,7 @@ bool cap_ensure_slow(Mirror& m, uint64_t first, uint64_t last) {
         const uint32_t stamp = now_p ? now_p : 1;
         for (uint64_t i = p; i < q; ++i) {   // diag: [nvn] mirror_capture reuses `used` as "was in the copy once", st_* as page counts
             m.copied_at[static_cast<size_t>(i)] = stamp;
-            bit_put(m.touched, i, false);
+            clear_touched(m, i);
             if (bit_get(m.used, i)) { g_cap_again += static_cast<int64_t>(kPageBytes); ++m.st_copied; }
             else { bit_put(m.used, i, true); ++m.st_written; }
         }
@@ -1638,14 +1674,10 @@ void cap_note_gfx_vb_subpage(Mirror* m, uint64_t lo, uint64_t hi) {
     const bool tail_partial = (p_last > p_first) && (hi % kPageBytes != 0);
     if (!head_partial && !tail_partial) return;
 
-    struct SeenKey { uint64_t cap_id, lo, hi; };
-    static uint64_t seen_ser = 0;
-    static std::vector<SeenKey> seen;
+    static SeenRanges seen;
+    const bool is_new = seen.add(*m, lo, hi);
+    if (!is_new) return;
     const uint64_t ser = current_serial();
-    if (ser != seen_ser) { seen_ser = ser; seen.clear(); }
-    for (const SeenKey& k : seen)
-        if (k.cap_id == m->cap_id && k.lo == lo && k.hi == hi) return;
-    seen.push_back({m->cap_id, lo, hi});
 
     // Skip CPU+GPU hybrid buffers whose interior full pages are actively written by the CPU (e.g. particle spawn rings).
     if (p_last >= p_first + 2) {

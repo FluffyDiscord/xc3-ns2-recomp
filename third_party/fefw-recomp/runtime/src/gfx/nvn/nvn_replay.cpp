@@ -2141,7 +2141,7 @@ TexResolved resolve_image(const BindingDesc& d) {
 const TexResolved& resolve_texture_ref(const BindingDesc& d, TexResolved& tmp) {
     ResMemo* m = lean_on() ? memo_for(d) : nullptr;
     if (!m) { tmp = resolve_texture(d); return tmp; }
-    if (m->te != g_memo_epoch) { m->t = resolve_texture_raw(d); m->te = g_memo_epoch; }
+    if (m->te != g_memo_epoch) { ::new (&m->t) TexResolved(resolve_texture_raw(d)); m->te = g_memo_epoch; }
     else {
         ++g_rs.res_memo;
         if (rt_check()) chk(same_resolved(m->t, resolve_texture_raw(d)), "resolve_texture memo");
@@ -2271,9 +2271,9 @@ bool shares_image(Texture* a, const Texture* b) {
 // attachment is read-only (DEPTH_STENCIL_READ_ONLY_OPTIMAL serves as attachment and as sampled layout).
 bool samples_depth_target(const ProgLayout& pl) {
     if (!S.depth_tex || pl.sampler_binding_idx.empty()) return false;
+    TexResolved tmp;
     for (uint32_t bi : pl.sampler_binding_idx) {
         const BindingDesc& d = pl.bindings[bi];
-        TexResolved tmp;
         if (shares_image(resolve_texture_ref(d, tmp).tex, S.depth_tex.get())) return true;
     }
     return false;
@@ -2680,9 +2680,9 @@ void prepare_textures(const ProgLayout& pl) {
     uint64_t uint_samplers = 0;
     static const bool uint_tex_patch = nxrt::config_get_bool("nvn", "uint_tex_patch", true);
     static const bool ui_probe = nxrt::config_get_bool("fs", "tag_textures", false);
+    TexResolved tmp;
     for (uint32_t bi : pl.prep_tex_idx) {
         const BindingDesc& d = pl.bindings[bi];
-        TexResolved tmp;
         if (d.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
             const TexResolved& r = resolve_image_ref(d, tmp);
             if (!r.tex || !tex_gpu(r.tex) || !tex_has_storage(r.tex)) continue;
@@ -3457,6 +3457,8 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
         key ^= key >> 32;
     };
     if (!use_push0) mix(reinterpret_cast<uint64_t>(pl.layout));
+    // @invariant no reference to `bi` or `ii` below (push_back takes their parts): with its address taken, each lives in memory on every
+    // path, and the copy to its slot waits for the parts just stored (2 % of the render thread)
     for (uint32_t bi_idx : sidx) {
         const BindingDesc& d = pl.bindings[bi_idx];
         const DescriptorBinding& b = d.shader->refl.bindings[d.index];
@@ -3523,7 +3525,7 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                         if (br.ok && tsr && ufs == 1.0f) {
                             Texture* dtex = S.depth_tex.get();
                             const VkExtent3D de = (dtex && tex_gpu(dtex)) ? tex_image_extent(dtex, 0) : VkExtent3D{0, 0, 0};
-                            const VkDeviceSize n = std::min<VkDeviceSize>({want, br.avail, 65536});
+                            const VkDeviceSize n = std::min(want, br.avail);
                             if (de.width >= 16 && de.height >= 16 && n >= 272) {
                                 int hit = -1;
                                 for (uint32_t ci = 0; ci < g_tsr_cache_n; ++ci) {
@@ -3571,7 +3573,7 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                             // already bound from the cached jittered upload copy
                         } else if (br.ok && (ufs != 1.0f || tsr)) {
                             // the game's scale on some floats of this block (nxrt/gfx_tuning.h): bound from a patched copy in the upload ring
-                            const VkDeviceSize n = std::min<VkDeviceSize>({want, br.avail, 65536});
+                            const VkDeviceSize n = std::min(want, br.avail);
                             UploadAlloc u = F->upload(n, std::max<VkDeviceSize>(align, 256));
                             if (u) {
                                 const uint32_t mask = ufs != 1.0f ? nxrt::gfx::tuning().ufs_mask.load(std::memory_order_relaxed) : 0u;
@@ -3589,10 +3591,10 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
                                 bi = {u.buffer, u.offset, n};
                             }
                         } else if (br.ok && (br.offset % align) == 0) {
-                            bi = {br.buffer, br.offset, std::min<VkDeviceSize>({want, br.avail, 65536})};
+                            bi = {br.buffer, br.offset, std::min(want, br.avail)};
                         } else if (br.ok) {
                             // unaligned binding: copy into the upload ring (clamped to br.avail like the patched/aligned paths)
-                            const VkDeviceSize n = std::min<VkDeviceSize>({want, br.avail, 65536});
+                            const VkDeviceSize n = std::min(want, br.avail);
                             UploadAlloc u = F->upload(n, std::max<VkDeviceSize>(align, 256));
                             if (u) {
                                 copy_now_and_late([from = bind.addr, to = u.ptr, n] { std::memcpy(to, host_ptr(from), n); });
@@ -3722,7 +3724,7 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
             } else if (use_tpl) {
                 tpl_slots[tpl_idx++].buf = bi;
             } else {
-                p_binfo->push_back(bi);
+                p_binfo->push_back({bi.buffer, bi.offset, bi.range});
                 w.pBufferInfo = &p_binfo->back();
             }
             mix(reinterpret_cast<uint64_t>(bi.buffer)); mix(bi.offset); mix(bi.range);
@@ -3875,7 +3877,7 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set, PushSet0* out_push
             if (use_tpl) {
                 tpl_slots[tpl_idx++].img = ii;
             } else {
-                p_iinfo->push_back(ii);
+                p_iinfo->push_back({ii.sampler, ii.imageView, ii.imageLayout});
                 w.pImageInfo = &p_iinfo->back();
             }
             mix(reinterpret_cast<uint64_t>(ii.imageView));
@@ -5614,9 +5616,9 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
     }
     if (g_dirty & (kPipe | kDesc)) {
         const ShaderInfo* stages[6] = {vs, g_draw_xfb ? nullptr : S.stage[kFragment], S.stage[kGeometry], tcs_now(), S.stage[kTessEval], nullptr};
-        // 1024-entry direct-mapped render-thread cache (layouts live until pipeline_shutdown): avoids mutex + std::map on shader switches
+        // 4096-entry direct-mapped render-thread cache (layouts live until pipeline_shutdown): avoids mutex + std::map on shader switches
         struct PlSlot { const ShaderInfo* s[6] = {}; const ProgLayout* pl = nullptr; uint64_t gen = 0; };
-        constexpr size_t kPlSlots = 1024;
+        constexpr size_t kPlSlots = 4096;
         static PlSlot pl_cache[kPlSlots];
         const uint64_t gen = prog_layout_gen();
         uint64_t h = reinterpret_cast<uintptr_t>(stages[0]) ^ (reinterpret_cast<uintptr_t>(stages[1]) * 0x9e3779b97f4a7c15ull) ^
@@ -5654,7 +5656,8 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
     if (extras::temporal_wanted()) temporal_gbuffer_note();
     if (S.ncolor >= 6 && S.depth_tex) glow_note_material_target(S.color_tex[S.ncolor - 1].get());   // XC3's G-buffer ends with the scene, which gets the glow
     if (S.ncolor >= 4 && S.depth_tex && S.depth_tex->b.width >= 320 && S.ds.depth_test && S.ds.depth_write) {
-        g_scene_depth = S.depth_tex;
+        const bool is_new_depth = g_scene_depth.get() != S.depth_tex.get();
+        if (is_new_depth) g_scene_depth = S.depth_tex;
         const bool neg1 = (S.depth_mode == NVN_DEPTH_MODE_NEAR_IS_MINUS_W);
         const int dfn = effective_depth_func();
         const bool rev = (dfn == NVN_DEPTH_FUNC_GREATER || dfn == NVN_DEPTH_FUNC_GEQUAL);
@@ -6348,7 +6351,8 @@ bool quad_split_candidate(uint32_t mode, uint32_t count, uint32_t instances) {
     else if (vin.size() != 1 || vin[0].location != 0) why = "the vertex shader reads more than a position at location 0";
     else if (!vs->refl.builtins_in.empty()) why = "the vertex shader reads a built-in";
     else if (quads < 4 && !S.ds.depth_test) why = "1-3 quads without depth test";
-    if (first_time_key("quad_split " + vs->hash)) {
+    static std::unordered_set<const ShaderInfo*> told;
+    if (told.insert(vs).second) {
         if (why) NXLOG_I(kTag, "quad_split: vs %s draws %u quads (of %u): not subdivided, %s", vs->hash.c_str(), quads, count, why);
         else NXLOG_I(kTag, "quad_split: vs %s draws %u quads (of %u): qualifies%s", vs->hash.c_str(), quads, count,
                      quad_split_n() ? ", subdivided" : " ([nvn] quad_split = 2..64 turns it on)");
@@ -6364,10 +6368,15 @@ bool quad_split_candidate(uint32_t mode, uint32_t count, uint32_t instances) {
 // dark silhouette ghosts next to railings/objects. For 1..3 quads, we also require varying corner Z so 2D screen-space quads
 // (constant z=0.5) are left untouched. corner holds the 4 * quads vertex numbers, base vertex already added. False: draw as usual.
 struct QuadSplitGrid {
-    std::vector<uint8_t> verts;
-    std::vector<uint32_t> idx;
+    gfx::Buffer buffer;                 // the vertices, then the indices: every draw of the grid reads the same ones
+    VkDeviceSize index_offset = 0;
 };
 std::unordered_map<uint64_t, QuadSplitGrid> g_qs_grids;
+
+void quad_split_clear() {
+    for (const auto& [key, grid] : g_qs_grids) defer_destroy([buffer = grid.buffer]() mutable { device().destroy_buffer(buffer); });
+    g_qs_grids.clear();
+}
 
 bool quad_split_draw(uint32_t quads, const std::vector<uint32_t>& corner, uint32_t base_instance) {
     const int split = quad_split_n();
@@ -6410,9 +6419,8 @@ bool quad_split_draw(uint32_t quads, const std::vector<uint32_t>& corner, uint32
         for (int j = 0; j < 4; ++j) mix(base + uint64_t(corner[4 * k + uint32_t(j)]) * stride + at.relative_offset, 12);
     auto found = g_qs_grids.find(h);
     if (found == g_qs_grids.end()) {
-        if (g_qs_grids.size() >= 32) g_qs_grids.clear();   // a handful of cloud-sea draws; never grow without bound
-        QuadSplitGrid gr;
-        gr.verts.assign(static_cast<size_t>(nv) * stride, 0);
+        if (g_qs_grids.size() >= 32) quad_split_clear();   // a handful of cloud-sea draws; never grow without bound
+        std::vector<uint8_t> verts(static_cast<size_t>(nv) * stride, 0);
         for (uint32_t k = 0; k < quads; ++k) {
             float c[4][3];
             for (int j = 0; j < 4; ++j)
@@ -6423,32 +6431,37 @@ bool quad_split_draw(uint32_t quads, const std::vector<uint32_t>& corner, uint32
                     float q[3];
                     for (int a = 0; a < 3; ++a)
                         q[a] = static_cast<float>((1 - u) * (1 - w) * c[0][a] + u * (1 - w) * c[1][a] + u * w * c[2][a] + (1 - u) * w * c[3][a]);
-                    std::memcpy(gr.verts.data() + (static_cast<size_t>(k) * g * g + static_cast<size_t>(y) * g + x) * stride + at.relative_offset, q, 12);
+                    std::memcpy(verts.data() + (static_cast<size_t>(k) * g * g + static_cast<size_t>(y) * g + x) * stride + at.relative_offset, q, 12);
                 }
             }
         }
-        gr.idx.resize(ni);
+        std::vector<uint32_t> idx(ni);
         uint32_t m = 0;
         for (uint32_t k = 0; k < quads; ++k)
             for (uint32_t y = 0; y < uint32_t(split); ++y)
                 for (uint32_t x = 0; x < uint32_t(split); ++x) {
                     const uint32_t a = k * g * g + y * g + x, b = a + 1, cc = a + g + 1, dd = a + g;
-                    gr.idx[m++] = a; gr.idx[m++] = b; gr.idx[m++] = cc; gr.idx[m++] = a; gr.idx[m++] = cc; gr.idx[m++] = dd;
+                    idx[m++] = a; idx[m++] = b; idx[m++] = cc; idx[m++] = a; idx[m++] = cc; idx[m++] = dd;
                 }
-        found = g_qs_grids.emplace(h, std::move(gr)).first;
+        QuadSplitGrid built;
+        built.index_offset = (verts.size() + 3) / 4 * 4;
+        const VkDeviceSize index_bytes = idx.size() * sizeof(uint32_t);
+        const VkResult made = device().create_buffer(built.index_offset + index_bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+                                                     gfx::MemoryUse::Upload, &built.buffer, "nvn quad grid");
+        if (made != VK_SUCCESS) return false;
+        uint8_t* mapped = static_cast<uint8_t*>(built.buffer.mapped);
+        std::memcpy(mapped, verts.data(), verts.size());
+        std::memcpy(mapped + built.index_offset, idx.data(), index_bytes);
+        device().flush_buffer(built.buffer);
+        found = g_qs_grids.emplace(h, built).first;
         NXLOG_I(kTag, "quad_split: grid built for %u quads (vs %s, n = %d): %u vertices, %u triangles",
                 quads, S.stage[kVertex]->hash.c_str(), split, nv, ni / 3);
     }
     const QuadSplitGrid& grid = found->second;
-    UploadAlloc vbuf = F->upload(uint64_t(grid.verts.size()), 16);
-    UploadAlloc ibuf = F->upload(uint64_t(grid.idx.size()) * 4, 4);
-    if (!vbuf || !ibuf) return false;
-    std::memcpy(vbuf.ptr, grid.verts.data(), grid.verts.size());
-    std::memcpy(ibuf.ptr, grid.idx.data(), grid.idx.size() * 4);
-    const VkDeviceSize off = vbuf.offset;
-    vkCmdBindVertexBuffers(F->cb, static_cast<uint32_t>(at.stream), 1, &vbuf.buffer, &off);
+    const VkDeviceSize off = 0;
+    vkCmdBindVertexBuffers(F->cb, static_cast<uint32_t>(at.stream), 1, &grid.buffer.buffer, &off);
     if (at.stream < 16) { g_bound_vb[at.stream].valid = false; g_vb_dirty_mask |= static_cast<uint16_t>(1u << at.stream); }
-    bind_index_buffer_cached(ibuf.buffer, ibuf.offset, VK_INDEX_TYPE_UINT32);
+    bind_index_buffer_cached(grid.buffer.buffer, grid.index_offset, VK_INDEX_TYPE_UINT32);
     {
         DrawOccScope docc_scope;
         vkCmdDrawIndexed(F->cb, ni, 1, 0, 0, base_instance);
@@ -6462,6 +6475,7 @@ bool quad_split_draw(uint32_t quads, const std::vector<uint32_t>& corner, uint32
 std::vector<uint32_t> convert_prim_indices(PrimConversion conv, const std::vector<uint32_t>& in) {
     std::vector<uint32_t> idx;
     const size_t n = in.size();
+    idx.reserve(n * 3);
     switch (conv) {
         case PrimConversion::Quads:
             for (size_t q = 0; q + 3 < n; q += 4) idx.insert(idx.end(), {in[q], in[q + 1], in[q + 2], in[q], in[q + 2], in[q + 3]});
@@ -6912,7 +6926,8 @@ bool draw_elements(const P_DrawElements& p) {
     if (conv != PrimConversion::None || isz == 1) {
         const uint8_t* src = host_ptr(p.index_address);
         // widen to 32 bit and/or convert the primitive
-        std::vector<uint32_t> in(p.count);
+        static std::vector<uint32_t> in, corner;   // render thread: kept from draw to draw
+        in.resize(p.count);
         for (uint32_t i = 0; i < p.count; ++i) {
             uint32_t v = 0;
             if (isz == 1) v = src[i];
@@ -6921,7 +6936,7 @@ bool draw_elements(const P_DrawElements& p) {
             in[i] = v;
         }
         if (conv == PrimConversion::Quads && quad_split_candidate(p.mode, p.count, std::max<uint32_t>(1, p.instance_count))) {   // [nvn] quad_split: qualifies?
-            std::vector<uint32_t> corner(in.begin(), in.begin() + static_cast<std::ptrdiff_t>(std::min<size_t>(in.size(), 64)));
+            corner.assign(in.begin(), in.begin() + static_cast<std::ptrdiff_t>(std::min<size_t>(in.size(), 64)));
             for (uint32_t& v : corner) v += static_cast<uint32_t>(p.base_vertex);
             if (quad_split_draw(static_cast<uint32_t>(in.size() / 4), corner, p.base_instance)) return true;
         }
@@ -9877,6 +9892,7 @@ void replay_shutdown() {
     g_fb_clone.clear();
     g_vol3d_use.clear();
     g_vol3d.clear();
+    quad_split_clear();
     g_scene_depth = Ref<Texture>{};
     g_fb_clone_n.store(0, std::memory_order_relaxed);
 }

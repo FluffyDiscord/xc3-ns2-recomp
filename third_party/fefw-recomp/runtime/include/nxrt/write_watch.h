@@ -38,6 +38,8 @@ uint64_t region_pages(const Region* r);
 bool arm(Region* r, uint64_t first, uint64_t count);
 // Owner: true when every page of the run is armed and nobody wrote it since.
 bool all_valid(const Region* r, uint64_t first, uint64_t count);
+// Any thread: how often pages stopped being valid. A range that was all valid after this was read still is while it reads the same.
+uint64_t count_valid_losses(const Region* r);
 bool page_valid(const Region* r, uint64_t page);
 // Owner: some page of [first, first + count) is valid (pages past the region are not); word by word (rt agent).
 bool any_valid(const Region* r, uint64_t first, uint64_t count);

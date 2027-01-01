@@ -47,6 +47,7 @@ struct Region {
     uint64_t nwords = 0;
     std::unique_ptr<std::atomic<uint64_t>[]> prot, valid, written, ban;
     std::unique_ptr<std::atomic<uint64_t>[]> guard;     // PAGE_NOACCESS because of guard() (a subset of prot)
+    std::atomic<uint64_t> valid_losses{0};              // drop_valid
     int slot = -1;
     SRWLOCK lock = SRWLOCK_INIT;
     std::unique_ptr<std::atomic<uint16_t>[]> releasing;   // per page: releasers that saw it armed and have not finished its VirtualProtect (release_page)
@@ -156,6 +157,15 @@ bool any_set(const std::atomic<uint64_t>* bm, uint64_t first, uint64_t count) {
     return false;
 }
 
+// @invariant the only way a page stops being valid, and the count rises after the bits are gone: a range found valid stays so while the
+// count read before it is the same
+void drop_valid(Region* r, uint64_t first, uint64_t count) {
+    const bool has_valid = any_set(r->valid.get(), first, count);
+    if (!has_valid) return;
+    set_bits(r->valid.get(), first, count, false);
+    r->valid_losses.fetch_add(1, std::memory_order_release);
+}
+
 DWORD page_protect(uint64_t addr) {
     MEMORY_BASIC_INFORMATION mbi{};
     if (VirtualQuery(reinterpret_cast<void*>(addr), &mbi, sizeof mbi) != sizeof mbi) return 0;
@@ -174,7 +184,7 @@ bool release_page(Region* r, uint64_t page) {
     const bool armed = (r->prot[w].load(std::memory_order_acquire) & b) != 0;
     if (armed) rel.fetch_add(1, std::memory_order_seq_cst);
     const uint64_t old = r->prot[w].fetch_and(~b, std::memory_order_acq_rel);
-    r->valid[w].fetch_and(~b, std::memory_order_acq_rel);
+    drop_valid(r, page, 1);
     r->written[w].fetch_or(b, std::memory_order_acq_rel);
     const uint64_t addr = r->base + page * kPage;
     if (r->vamm) {   // the OS records the writes; what makes a page read-only here is its sleep, and wake_pages ends that
@@ -520,7 +530,7 @@ uint64_t find_watched_end(const Region* r, uint64_t page, uint64_t end) {   // o
 void drop_armed_page(Region* r, uint64_t page) {   // as a write fault would leave it
     const uint64_t b = bit(page);
     r->prot[page >> 6].fetch_and(~b, std::memory_order_acq_rel);
-    r->valid[page >> 6].fetch_and(~b, std::memory_order_acq_rel);
+    drop_valid(r, page, 1);
     r->written[page >> 6].fetch_or(b, std::memory_order_acq_rel);
 }
 
@@ -811,7 +821,7 @@ bool arm(Region* r, uint64_t first, uint64_t count) {
     set_bits(r->valid.get(), first, count, true);
     DWORD was = 0;
     if (!VirtualProtect(reinterpret_cast<void*>(a), static_cast<SIZE_T>(n), PAGE_READONLY, &was)) {
-        set_bits(r->valid.get(), first, count, false);
+        drop_valid(r, first, count);
         set_bits(r->prot.get(), first, count, false);
         return false;
     }
@@ -825,6 +835,8 @@ bool all_valid(const Region* r, uint64_t first, uint64_t count) {
     if (!r || !count || first >= r->npages || count > r->npages - first) return false;
     return all_set(r->valid.get(), first, count);
 }
+
+uint64_t count_valid_losses(const Region* r) { return r->valid_losses.load(std::memory_order_acquire); }
 
 bool page_valid(const Region* r, uint64_t page) { return r && page < r->npages && test(r->valid.get(), page); }
 bool any_valid(const Region* r, uint64_t first, uint64_t count) {
@@ -844,7 +856,7 @@ bool page_banned(const Region* r, uint64_t page) { return !r || page >= r->npage
 void invalidate(Region* r, uint64_t first, uint64_t count) {
     if (!r || first >= r->npages) return;
     count = std::min(count, r->npages - first);
-    if (count) set_bits(r->valid.get(), first, count, false);
+    drop_valid(r, first, count);
 }
 
 void set_guard_handler(GuardHandler fn) { g_guard_fn.store(fn, std::memory_order_release); }
@@ -1035,7 +1047,7 @@ void forget(uint64_t addr, uint64_t size, bool ban) {
             }
         for (uint64_t q = first; q < first + count; ++q)           // armed pages go back to read-write (the caller may then set its own)
             if (test(r->prot.get(), q)) release_page(r, q);
-        set_bits(r->valid.get(), first, count, false);
+        drop_valid(r, first, count);
         set_bits(r->written.get(), first, count, true);
     });
     wake_pages(addr, size);
