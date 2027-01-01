@@ -9,10 +9,10 @@
 
 namespace xc3::prompts {
 
-void set_main_base(uint64_t) {}
+void set_main_base(uint64_t main_base) { detail::g_main_base.store(main_base, std::memory_order_relaxed); }
 void note_pad_kind(int) {}
 bool is_active() { return false; }
-bool swap_confirm_active() { return detail::confirm_swap(nxrt::play::live_pad_config()); }
+bool swap_confirm_active() { return detail::confirm_swap_now(nxrt::play::live_pad_config()); }
 bool keyboard_style_active() { return false; }
 void note_last_device(int) {}
 
