@@ -7,8 +7,6 @@
 svc_am
 svc_common
 svc_settings
-launcher_bindings_edit
-launcher_tweaks
 # gfx_nvn_tex_edit, gfx_nvn_texdata and gfx_nvn_texgpu need the ASTC to BC7 transcoder, which the CI build leaves out
 # (-DNXRT_ASTC2BC7=OFF: its third-party sources are not in the repository). They pass in a full build.
 gfx_nvn_tex_edit
