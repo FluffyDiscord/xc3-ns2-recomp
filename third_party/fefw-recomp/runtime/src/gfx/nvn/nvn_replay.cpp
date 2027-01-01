@@ -7445,7 +7445,7 @@ bool source_fits_output(Texture* src, Texture* dst, VkExtent3D se) {
 // When attachment scaling is active, `src` is already at the target resolution (or output size). Running the translated
 // compute shader would force `dst` back to 1x 3840x2160 via `tex_rescale` and point-subsample `src` at `render_scale`
 // multiples, throwing away 4K detail and causing 4K HUD overhead at 1080p/1440p (#55, #56). The shader also sharpens: it
-// never runs while DLSS does the upscaling, nor where `src` already has the texels of `dst` (ultrawide: 1720x720 at 2x -> 3440x1440).
+// never draws the window while DLSS does the upscaling, nor where `src` already has the texels of `dst` (ultrawide: 1720x720 at 2x -> 3440x1440).
 bool try_bypass_upscaled_output_compute(const ShaderInfo& cs, const ProgLayout& pl, uint64_t indirect) {
     if (indirect) return false;
     Texture* src = nullptr;
@@ -7470,7 +7470,7 @@ bool try_bypass_upscaled_output_compute(const ShaderInfo& cs, const ProgLayout& 
     if (!known_hash && !known_names) return false;
     const VkExtent3D se = tex_image_extent(src, 0);
     if (se.width == 0 || se.height == 0) return false;
-    const bool replaced_by_dlss = dlss_does_the_upscaling();
+    const bool replaced_by_dlss = dst->is_display && dlss_does_the_upscaling();
     if (!replaced_by_dlss && !source_fits_output(src, dst, se)) return false;
     out_texture_read(src);
     end_pass(true);

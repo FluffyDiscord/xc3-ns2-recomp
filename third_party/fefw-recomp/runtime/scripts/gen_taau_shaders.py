@@ -201,13 +201,18 @@ layout(push_constant) uniform Push {
     vec2 mv_ratio;
 } pc;
 """ + COMMON + r"""
+// DLSS keeps what isn't a number in its history, and the picture stays black. Two screens are farther than any motion that is still in view.
+float safe_depth(float d) { return isnan(d) ? 0.0 : clamp(d, 0.0, 1.0); }
+vec2 safe_motion(vec2 m) { return clamp(mix(m, vec2(0.0), isnan(m)), vec2(-2.0), vec2(2.0)); }
+
 void main() {
     ivec2 t = ivec2(gl_GlobalInvocationID.xy);
     if (t.x >= int(pc.in_size.x) || t.y >= int(pc.in_size.y)) return;
     imageStore(o_color, t, vec4(safe_color(texelFetch(u_color, ivec2(pc.in_base) + t, 0).rgb), 1.0));
-    imageStore(o_depth, t, vec4(texelFetch(u_depth, ivec2(pc.depth_base + floor((vec2(t) + 0.5) * pc.depth_ratio)), 0).r, 0.0, 0.0, 0.0));
+    float depth = texelFetch(u_depth, ivec2(pc.depth_base + floor((vec2(t) + 0.5) * pc.depth_ratio)), 0).r;
+    imageStore(o_depth, t, vec4(safe_depth(depth), 0.0, 0.0, 0.0));
     vec2 mv = texelFetch(u_motion, ivec2(pc.mv_base + floor((vec2(t) + 0.5) * pc.mv_ratio)), 0).rg * pc.mv_scale + pc.mv_offset;
-    imageStore(o_motion, t, vec4(mv, 0.0, 0.0));
+    imageStore(o_motion, t, vec4(safe_motion(mv), 0.0, 0.0));
 }
 """
 
