@@ -3194,6 +3194,15 @@ static void pop_register_full(Ctx* c, uint64_t, void*) {
     }
 }
 
+// main+0x7c640 lists the creatures in reach on its stack: 128 places, then the count. The console has 70 at most, so the game never checks
+// for a full list, and the 129th would overwrite the count. It takes the last place instead.
+static void keep_creature_list_in_bounds(Ctx* c, uint64_t, void*) {
+    constexpr uint64_t kPlaces = 128, kCount = 0x1440;
+    const uint64_t count_address = c->x[31] + kCount;
+    const bool is_full = guest_load<uint64_t>(count_address) >= kPlaces;
+    if (is_full) guest_store<uint64_t>(count_address, kPlaces - 1);
+}
+
 // A grass draw count the game just stored as u16: 65535 when the sum it came from no longer fits, instead of the wrapped value.
 static void saturate_u16_count(uint64_t sum, uint64_t address) {
     if (static_cast<uint32_t>(sum) > 0xffffu) guest_store<uint16_t>(address, 0xffffu);
@@ -3283,6 +3292,7 @@ static void arm_distances(uint64_t main_base) {
         nxrt::hook_add_inline(main_base + 0x10305c8, [](Ctx* c, uint64_t, void*) { c->v[2].f[0] *= g_distances.enemy_inv_sq; });
     }
     if (g_distances.enemy_budget != 70u) {
+        nxrt::hook_add_inline(main_base + 0x7ca64, keep_creature_list_in_bounds);
         nxrt::hook_add_inline(main_base + 0xcbb604, [](Ctx* c, uint64_t, void*) {
             c->x[8] = (std::max)(g_distances.enemy_budget, static_cast<uint32_t>(c->x[22]));
         });

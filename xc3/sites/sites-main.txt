@@ -297,6 +297,7 @@ inline 7100cbb6c4
 inline 7100cbb6f0
 inline 7100cbb72c
 inline 7100cbb770
+inline 710007ca64     # list of creatures in reach: 128 places, the last one is replaced when it is full
 inline 7100cbb7c4     # spawner registration with a full table: evict the farthest idle spawner
 inline 710001aa28     # contact tracker: skip an optional contact when the pool is full
 inline 710001aa4c
