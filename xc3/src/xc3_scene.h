@@ -83,10 +83,12 @@ struct InstancePoint {
 static_assert(sizeof(InstancePoint) == 16);
 
 struct InstanceType {
-    uint32_t unused0[2];
+    uint16_t unused0;
+    uint16_t size_percent;
+    uint32_t unused1;
     float radius;
     float far_distance;
-    uint32_t unused1[2];
+    uint32_t unused2[2];
 };
 static_assert(sizeof(InstanceType) == 24);
 
@@ -119,28 +121,22 @@ struct DrawCell {
     uint32_t* faded_offset;
     uint16_t instance_count;
     uint16_t flags;
-    uint16_t unused0;
+    uint16_t type;
     uint16_t draw_count;
-    uint32_t unused1;
-    uint16_t unused2;
+    uint32_t slots_offset;   // the slot of each draw, in the buffer of the rows
+    uint16_t slots_size;
+    uint16_t slot_size;
     SolidList* solid;
     FadedList* faded;
 };
 static_assert(sizeof(DrawCell) == 64);
 
-struct InstanceManager {
-    std::byte unused0[32];
-    DrawCell* cells;
-    std::byte unused1[24];
-    uint64_t fader;
-};
-static_assert(offsetof(InstanceManager, fader) == 64);
-
 struct InstanceBlock {
     uint16_t count;
     uint16_t flags;
     Vec3 center;
-    std::byte unused0[16];
+    float radius;
+    std::byte unused0[12];
     float fade;
     uint32_t unused1;
     InstanceBlock* next;
@@ -150,6 +146,41 @@ struct InstanceBlock {
 static_assert(offsetof(InstanceBlock, fade) == 32);
 static_assert(offsetof(InstanceBlock, next) == 40);
 static_assert(offsetof(InstanceBlock, instances) == 88);
+
+// A plant of a block whose plants fade one by one.
+struct FadingPlant {
+    InstancePoint point;
+    std::byte unused0[12];
+    float fade;
+};
+static_assert(sizeof(FadingPlant) == sizeof(InstanceBlock::instances[0]));
+
+struct SolidBlockList {
+    int32_t count;
+    InstanceBlock** blocks;
+    SolidBlockList* next;
+};
+
+struct FadedBlockList {
+    int32_t count;
+    InstanceBlock** blocks;
+    uint64_t unused0;
+    FadedBlockList* next;
+};
+
+struct InstanceManager {
+    std::byte unused0[16];
+    SolidBlockList** solid_blocks;
+    FadedBlockList** faded_blocks;
+    DrawCell* cells;
+    std::byte unused1[24];
+    uint64_t fader;
+    uint64_t pool;
+    InstanceType* types;
+};
+static_assert(offsetof(InstanceManager, solid_blocks) == 16);
+static_assert(offsetof(InstanceManager, fader) == 64);
+static_assert(offsetof(InstanceManager, types) == 80);
 
 struct BlockGroup {
     uint32_t unused0;

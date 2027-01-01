@@ -3,7 +3,8 @@
 // drawing thread streams every zone first, worker threads run the tests, and the drawing thread then appends what they found zone by zone.
 // Until the recording starts, workers beside the drawing thread write the rows of the grass and the light grid (main+0x10f0a80) and sway the
 // plants (main+0x1061160).
-// @invariant workers write only those three. Lists, counters, fades and allocators change on the drawing thread, in the game's order.
+// @invariant workers write only those three, with the counts and fades of the plants that fade one by one. All other lists, counters, fades and
+// allocators change on the drawing thread, in the game's order.
 // Structs mirror guest memory (guest pointers are host pointers). Only the fields used here have names.
 #include "xc3_parallel_scene.h"
 
@@ -26,6 +27,7 @@
 #include "nxrt/hooks.h"
 #include "nxrt/kernel.h"
 #include "nxrt/log.h"
+#include "xc3_native_scene.h"
 #include "xc3_scene.h"
 
 namespace xc3 {
@@ -719,6 +721,8 @@ private:
             zone.draw_flags |= 1;
             ++zone.drawn_cells;
             const bool is_bent = (zone.cell_infos[i].kind | 2) == 3;
+            const bool is_written = is_bent && write_fading_plant_rows(c_, *zone.manager, static_cast<uint32_t>(i), *view_, instance_buffer_);
+            if (is_written) continue;
             c_->x[0] = to_guest(zone.manager);
             c_->x[1] = static_cast<uint32_t>(i);
             c_->x[2] = is_bent ? to_guest(view_) : instance_buffer_;
