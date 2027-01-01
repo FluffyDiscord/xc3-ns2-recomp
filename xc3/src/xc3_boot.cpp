@@ -1363,6 +1363,10 @@ static void arm_xc3_nvn_defaults() {
     // The effects' particle updates (vertex shaders writing storage) stay in the capture's copy: written back, their whole ranges
     // went over the CPU's next-frame words and the waterfall mist blinked (nvn_replay.cpp, [nvn] mirror_gfx_storage_writeback).
     if (!nxrt::config_has("nvn", "mirror_gfx_storage_writeback")) nxrt::config_set("nvn", "mirror_gfx_storage_writeback", "0");
+    // Longer distances bring thousands of plants, which bind up to 100 MiB of the 320 MiB geometry pool each (nvn_gpu_pool.cpp). The game's own
+    // distances keep the smaller copy, for cards with little video memory.
+    const bool is_drawn_farther = nxrt::config_get_double("xc3", "draw_distance", 1.0) > 1.0 || nxrt::config_get_double("xc3", "grass_distance", 1.0) > 1.0;
+    if (is_drawn_farther && !nxrt::config_has("nvn", "pool_mirror_whole_mb")) nxrt::config_set("nvn", "pool_mirror_whole_mb", "320");
     if (!nxrt::config_has("nvn", "early_fragment_tests")) nxrt::config_set("nvn", "early_fragment_tests", "early");
     NXLOG_I("xc3", "present_ahead = %s (0: the game waits for each present; [nvn] present_ahead overrides this default)",
             nxrt::config_get_str("nvn", "present_ahead", "").c_str());
