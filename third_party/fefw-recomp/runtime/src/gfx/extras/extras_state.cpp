@@ -48,10 +48,7 @@ const char* output_kind_name(OutputKind k) {
 
 Settings settings_from_config() {
     Settings s;
-    // Off by default since 0.1.4: the film overlay does not go through the HDR10 encode yet, so on a display Windows reports as
-// HDR every cutscene's frame came out green (2026-11-21). HDR is one key away - [hdr] mode = auto, or the launcher's video
-// page - and the 3D scene renders in HDR once it is on.
-const std::string hm = lower(config_get_str("hdr", "mode", "off"));
+    const std::string hm = lower(config_get_str("hdr", "mode", "auto"));
     s.hdr.mode = hm == "off" || hm == "0" || hm == "false" ? HdrMode::Off : hm == "on" || hm == "1" || hm == "true" ? HdrMode::On : hm == "native" ? HdrMode::Native : HdrMode::Auto;
     const std::string hf = lower(config_get_str("hdr", "format", "auto"));
     s.hdr.format = hf == "hdr10" ? HdrFormat::Hdr10 : hf == "scrgb" ? HdrFormat::ScRgb : HdrFormat::Auto;
@@ -214,7 +211,7 @@ void hdr_refresh_levels() {
     HdrState hs = hdr_state();
     if (!hs.scene_hdr) return;
     const Settings es = settings();
-    hdr_resolve_levels(es.hdr, hs.display_hdr, hs.display_peak_nits, hs.display_sdr_white_nits, &hs.paper_white_nits, &hs.peak_nits);
+    hdr_resolve_levels(es.hdr, hs.display_peak_nits, &hs.paper_white_nits, &hs.peak_nits);
     if (es.hdr.mode == HdrMode::Native && es.hdr.paper_white_nits <= 0 && hs.game_standard_nits >= 80.0f) {
         // the game's SDR-graded range is what a Switch 2 shows at the TV's paper white; [hdr] paper_white_nits, when set, still wins
         hs.paper_white_nits = std::clamp(hs.game_standard_nits, 80.0f, 500.0f);
@@ -284,9 +281,9 @@ void hdr_note_window_hdr(int color_space, const float* display, const float* con
     after_note();
 }
 
-void hdr_resolve_levels(const HdrSettings& s, bool display_hdr, float display_peak_nits, float display_sdr_white_nits, float* paper, float* peak) {
+void hdr_resolve_levels(const HdrSettings& s, float display_peak_nits, float* paper, float* peak) {
     float pw = static_cast<float>(s.paper_white_nits);
-    if (pw <= 0) pw = display_hdr && display_sdr_white_nits >= 80.0f ? std::clamp(display_sdr_white_nits, 80.0f, 500.0f) : 203.0f;
+    if (pw <= 0) pw = 203.0f;   // ITU-R BT.2408
     float pk = static_cast<float>(s.peak_nits);
     if (pk <= 0) pk = display_peak_nits >= 200.0f ? std::min(display_peak_nits, 10000.0f) : 1000.0f;
     pk = std::max(pk, pw);

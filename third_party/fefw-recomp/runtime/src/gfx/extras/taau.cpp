@@ -27,6 +27,12 @@ struct PrepPush {
 };
 static_assert(sizeof(PrepPush) == 64, "push block of taau_prep.comp");
 
+struct PaniniPush {
+    float half_size[2], strength, enlargement;
+    int32_t origin[2], size[2];
+};
+static_assert(sizeof(PaniniPush) == 32, "push block of taau_panini.comp");
+
 constexpr uint32_t kReset = 1, kDepthInverted = 2, kMotionOut = 4, kMask = 8, kSpatial = 16;
 
 std::mutex g_mu;
@@ -98,7 +104,8 @@ bool Taau::init() {
         li.pBindings = b;
         return vkCreateDescriptorSetLayout(d, &li, nullptr, out) == VK_SUCCESS;
     };
-    if (!make_layout(5, 1, &set_layout_) || !make_layout(3, 3, &prep_set_layout_) || !make_layout(0, 1, &alpha_set_layout_)) return false;
+    if (!make_layout(5, 1, &set_layout_) || !make_layout(3, 3, &prep_set_layout_) || !make_layout(0, 1, &alpha_set_layout_))
+        return false;
 
     auto make_pipe = [&](VkDescriptorSetLayout sl, uint32_t push, const uint32_t* code, size_t code_size, VkPipelineLayout* pl, VkPipeline* pipe) {
         VkPushConstantRange pcr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, push};
@@ -120,9 +127,21 @@ bool Taau::init() {
         vkDestroyShaderModule(d, mod, nullptr);
         return r == VK_SUCCESS;
     };
-    return make_pipe(set_layout_, sizeof(TaauPush), kTaauComp, sizeof(kTaauComp), &layout_, &pipe_) &&
-           make_pipe(prep_set_layout_, sizeof(PrepPush), kTaauPrepComp, sizeof(kTaauPrepComp), &prep_layout_, &prep_pipe_) &&
-           make_pipe(alpha_set_layout_, 8, kTaauOpaqueAlphaComp, sizeof(kTaauOpaqueAlphaComp), &alpha_layout_, &alpha_pipe_);
+    const bool taau_made = make_pipe(set_layout_, sizeof(TaauPush), kTaauComp, sizeof(kTaauComp), &layout_, &pipe_) &&
+                           make_pipe(prep_set_layout_, sizeof(PrepPush), kTaauPrepComp, sizeof(kTaauPrepComp), &prep_layout_, &prep_pipe_) &&
+                           make_pipe(alpha_set_layout_, 8, kTaauOpaqueAlphaComp, sizeof(kTaauOpaqueAlphaComp), &alpha_layout_, &alpha_pipe_);
+    if (!taau_made) return false;
+    // @invariant optional: a pass that can't be made must not fail TAAU (Frame Warp then turns the UI too, a Panini picture stays flat)
+    const auto make_optional_pass = [&](uint32_t samplers, uint32_t push, const uint32_t* code, size_t code_size, VkDescriptorSetLayout* sl,
+                                        VkPipelineLayout* pl, VkPipeline* pipe) {
+        const bool made = make_layout(samplers, 1, sl) && make_pipe(*sl, push, code, code_size, pl, pipe);
+        if (made || !*sl) return;
+        vkDestroyDescriptorSetLayout(d, *sl, nullptr);
+        *sl = VK_NULL_HANDLE;
+    };
+    make_optional_pass(2, 8, kTaauUiMaskComp, sizeof(kTaauUiMaskComp), &mask_set_layout_, &mask_layout_, &mask_pipe_);
+    make_optional_pass(1, sizeof(PaniniPush), kTaauPaniniComp, sizeof(kTaauPaniniComp), &panini_set_layout_, &panini_layout_, &panini_pipe_);
+    return true;
 }
 
 void Taau::destroy() {
@@ -130,17 +149,23 @@ void Taau::destroy() {
     if (pipe_) vkDestroyPipeline(d, pipe_, nullptr);
     if (prep_pipe_) vkDestroyPipeline(d, prep_pipe_, nullptr);
     if (alpha_pipe_) vkDestroyPipeline(d, alpha_pipe_, nullptr);
+    if (mask_pipe_) vkDestroyPipeline(d, mask_pipe_, nullptr);
+    if (panini_pipe_) vkDestroyPipeline(d, panini_pipe_, nullptr);
     if (layout_) vkDestroyPipelineLayout(d, layout_, nullptr);
     if (prep_layout_) vkDestroyPipelineLayout(d, prep_layout_, nullptr);
     if (alpha_layout_) vkDestroyPipelineLayout(d, alpha_layout_, nullptr);
+    if (mask_layout_) vkDestroyPipelineLayout(d, mask_layout_, nullptr);
+    if (panini_layout_) vkDestroyPipelineLayout(d, panini_layout_, nullptr);
     if (set_layout_) vkDestroyDescriptorSetLayout(d, set_layout_, nullptr);
     if (prep_set_layout_) vkDestroyDescriptorSetLayout(d, prep_set_layout_, nullptr);
     if (alpha_set_layout_) vkDestroyDescriptorSetLayout(d, alpha_set_layout_, nullptr);
+    if (mask_set_layout_) vkDestroyDescriptorSetLayout(d, mask_set_layout_, nullptr);
+    if (panini_set_layout_) vkDestroyDescriptorSetLayout(d, panini_set_layout_, nullptr);
     if (nearest_) vkDestroySampler(d, nearest_, nullptr);
     if (linear_) vkDestroySampler(d, linear_, nullptr);
-    pipe_ = prep_pipe_ = alpha_pipe_ = VK_NULL_HANDLE;
-    layout_ = prep_layout_ = alpha_layout_ = VK_NULL_HANDLE;
-    set_layout_ = prep_set_layout_ = alpha_set_layout_ = VK_NULL_HANDLE;
+    pipe_ = prep_pipe_ = alpha_pipe_ = mask_pipe_ = panini_pipe_ = VK_NULL_HANDLE;
+    layout_ = prep_layout_ = alpha_layout_ = mask_layout_ = panini_layout_ = VK_NULL_HANDLE;
+    set_layout_ = prep_set_layout_ = alpha_set_layout_ = mask_set_layout_ = panini_set_layout_ = VK_NULL_HANDLE;
     nearest_ = linear_ = VK_NULL_HANDLE;
 }
 
@@ -233,6 +258,49 @@ void Taau::record_opaque_alpha(VkCommandBuffer cb, VkDescriptorSet set, VkImageV
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, alpha_pipe_);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, alpha_layout_, 0, 1, &set, 0, nullptr);
     vkCmdPushConstants(cb, alpha_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof dims, dims);
+    vkCmdDispatch(cb, (size.width + 7) / 8, (size.height + 7) / 8, 1);
+}
+
+void Taau::record_ui_mask(VkCommandBuffer cb, VkDescriptorSet set, VkImageView final_view, VkImageView hudless_view, VkImageView mask_view,
+                          VkExtent2D size) {
+    const VkDescriptorImageInfo ii[3] = {{nearest_, final_view, VK_IMAGE_LAYOUT_GENERAL},
+                                         {nearest_, hudless_view, VK_IMAGE_LAYOUT_GENERAL},
+                                         {VK_NULL_HANDLE, mask_view, VK_IMAGE_LAYOUT_GENERAL}};
+    VkWriteDescriptorSet w[3];
+    for (uint32_t i = 0; i < 3; ++i) {
+        w[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        w[i].dstSet = set;
+        w[i].dstBinding = i;
+        w[i].descriptorCount = 1;
+        w[i].descriptorType = i < 2 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        w[i].pImageInfo = &ii[i];
+    }
+    vkUpdateDescriptorSets(dev_->device(), 3, w, 0, nullptr);
+    const uint32_t dims[2] = {size.width, size.height};
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, mask_pipe_);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, mask_layout_, 0, 1, &set, 0, nullptr);
+    vkCmdPushConstants(cb, mask_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof dims, dims);
+    vkCmdDispatch(cb, (size.width + 7) / 8, (size.height + 7) / 8, 1);
+}
+
+void Taau::record_panini(VkCommandBuffer cb, VkDescriptorSet set, VkImageView source, VkImageView target, VkOffset2D origin, VkExtent2D size,
+                         const PaniniView& view) {
+    const VkDescriptorImageInfo images[2] = {{nearest_, source, VK_IMAGE_LAYOUT_GENERAL}, {VK_NULL_HANDLE, target, VK_IMAGE_LAYOUT_GENERAL}};
+    VkWriteDescriptorSet writes[2];
+    for (uint32_t i = 0; i < 2; ++i) {
+        writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        writes[i].dstSet = set;
+        writes[i].dstBinding = i;
+        writes[i].descriptorCount = 1;
+        writes[i].descriptorType = i == 0 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        writes[i].pImageInfo = &images[i];
+    }
+    vkUpdateDescriptorSets(dev_->device(), 2, writes, 0, nullptr);
+    const PaniniPush push = {{view.half_width, view.half_height}, view.strength, view.enlargement, {origin.x, origin.y},
+                             {static_cast<int32_t>(size.width), static_cast<int32_t>(size.height)}};
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, panini_pipe_);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, panini_layout_, 0, 1, &set, 0, nullptr);
+    vkCmdPushConstants(cb, panini_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, &push);
     vkCmdDispatch(cb, (size.width + 7) / 8, (size.height + 7) / 8, 1);
 }
 

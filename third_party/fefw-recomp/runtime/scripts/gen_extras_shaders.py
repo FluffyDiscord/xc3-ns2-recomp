@@ -42,9 +42,9 @@ layout(push_constant) uniform PushConstants {
     vec4 scn;    // the picture in u_scene / u_final UV: origin xy, size zw
     vec4 ui;     // x: UI brightness over paper white (1 = paper white), y: 1 = deband the 8-bit source (HDR modes),
                  // z: HDR test pattern (0 none, 1 peak, 2 black, 3 staircase), w: the peak pattern's inner squares in nits
-    vec4 hx;     // x: 1 = u_src (and u_scene / u_final) hold display-encoded floats with highlights above 1, y: the brightest highlight
-                 // over paper white they are fitted to,
-                 // w: 1 = clip the source at 1 instead (the 8-bit look, for the highlight expansion of src.w)
+    vec4 hx;     // x: 1 = u_src (and u_scene / u_final) hold display-encoded floats with highlights above 1,
+                 // y: 1 = the source was made for a display with a 2.2 power curve (HDR modes decode it with that),
+                 // w: extra contrast of the encoded source's highlights (0 none)
 } pc;
 
 // Picture controls on a display-encoded signal (0..1 in SDR; above 1 for HDR highlights): black level, contrast around mid grey, saturation
@@ -82,14 +82,6 @@ vec3 decode_ext(vec3 x) {
     return vec3(x.r > 1.0 ? hi.r : lo.r, x.g > 1.0 ? hi.g : lo.g, x.b > 1.0 ? hi.b : lo.b);
 }
 
-// Highlights above paper white (1.0) brought under r: slope 1 at 1, r the asymptote; one factor for the three channels keeps the hue.
-vec3 fit_highlights(vec3 c, float r) {
-    float m = max(max(c.r, c.g), c.b);
-    if (m <= 1.0) return c;
-    float a = max(r - 1.0, 1e-4);
-    return c * ((1.0 + a * (1.0 - exp(-(m - 1.0) / a))) / m);
-}
-
 // Triangular noise in [-1, 1] for a pixel (the sum of two hashed uniforms), the same every frame.
 float tpdf_noise(uvec2 p) {
     uint h = p.x * 1664525u + p.y * 22695477u + 1013904223u;
@@ -111,6 +103,90 @@ vec3 pq_encode(vec3 nits) {
     return pow((vec3(PQ_C1) + PQ_C2 * ym) / (vec3(1.0) + PQ_C3 * ym), vec3(PQ_M2));
 }
 
+vec3 pq_decode(vec3 signal) {
+    vec3 n = pow(clamp(signal, 0.0, 1.0), vec3(1.0 / PQ_M2));
+    return 10000.0 * pow(max(n - PQ_C1, vec3(0.0)) / (PQ_C2 - PQ_C3 * n), vec3(1.0 / PQ_M1));
+}
+
+// ITU-R BT.2390 EETF on PQ signals: unchanged up to the knee, then a spline that ends at the display's peak for a source of source_top.
+vec3 roll_off(vec3 signal, float source_top, float display_top) {
+    float top = display_top / source_top;
+    float knee = 1.5 * top - 0.5;
+    vec3 x = min(signal / source_top, vec3(1.0));
+    vec3 t = max(x - knee, vec3(0.0)) / max(1.0 - knee, 1e-6);
+    vec3 t2 = t * t, t3 = t2 * t;
+    vec3 spline = (2.0 * t3 - 3.0 * t2 + 1.0) * knee + (t3 - 2.0 * t2 + t) * (1.0 - knee) + (3.0 * t2 - 2.0 * t3) * top;
+    return mix(x, spline, greaterThan(x, vec3(knee))) * source_top;
+}
+
+// The scene's light (BT.709, 1.0 = paper white) fitted to the display, in BT.2020. Half of the result keeps the colour's hue (one factor from
+// the largest channel), half goes toward white like a bright light does (each channel by itself).
+const float SOURCE_PEAK_NITS = 4000.0;
+vec3 fit_highlights(vec3 c) {
+    const mat3 to_2020 = transpose(mat3(0.6274, 0.3293, 0.0433, 0.0691, 0.9195, 0.0114, 0.0164, 0.0880, 0.8956));
+    const mat3 to_709 = transpose(mat3(1.660491, -0.587641, -0.072850, -0.124550, 1.132900, -0.008349, -0.018151, -0.100579, 1.118730));
+    vec3 nits = to_2020 * max(c, vec3(0.0)) * pc.p.y;
+    float largest = max(max(nits.r, nits.g), nits.b);
+    float display_top = pq_encode(vec3(pc.p.z)).x;
+    // on a dimmer display the source's peak is lowered until the knee is at paper white, so that ordinary white is not dimmed
+    float lowest_knee_top = 3.0 * display_top - 2.0 * pq_encode(vec3(pc.p.y)).x;
+    float source_top = max(min(pq_encode(vec3(SOURCE_PEAK_NITS)).x, lowest_knee_top), display_top);
+    float signal = pq_encode(vec3(largest)).x;
+    if (signal <= 1.5 * display_top - 0.5 * source_top) return c;
+    vec3 same_hue = nits * (pq_decode(roll_off(vec3(signal), source_top, display_top)).x / largest);
+    vec3 to_white = pq_decode(roll_off(pq_encode(nits), source_top, display_top));
+    return max(to_709 * mix(same_hue, to_white, 0.5), vec3(0.0)) / pc.p.y;
+}
+
+// More contrast from a quarter of paper white on, one factor for the three channels: it starts with no slope and grows with the light, so mid
+// greys stay, clouds and glows get brighter and brighter lights more so.
+vec3 lift_highlights(vec3 c) {
+    float stops = log2(max(max(max(c.r, c.g), c.b), 1e-6) / 0.25);
+    return stops > 0.0 ? c * exp2(pc.hx.w * stops * stops / (stops + 0.5)) : c;
+}
+vec3 show_scene(vec3 c) { return fit_highlights(lift_highlights(c)); }
+
+// A texel of u_src, u_scene or u_final to linear light, 1.0 = paper white
+bool is_encoded() { return pc.hx.x > 0.5; }
+bool is_power_22() { return pc.hx.y > 0.5 && pc.p.x > 1.5; }
+vec3 to_linear(vec3 x) {
+    x = max(x, vec3(0.0));
+    if (is_power_22()) return pow(is_encoded() ? x : srgb_oetf(x), vec3(2.2));
+    return is_encoded() ? decode_ext(x) : x;
+}
+// One step of an 8-bit code is taken on the curve the picture was made for
+vec3 to_code(vec3 x) { return is_power_22() ? pow(clamp(x, 0.0, 1.0), vec3(1.0 / 2.2)) : srgb_oetf(x); }
+vec3 from_code(vec3 x) { return is_power_22() ? pow(clamp(x, 0.0, 1.0), vec3(2.2)) : srgb_eotf(x); }
+
+vec3 add_noise(vec3 c) {
+    vec3 e = to_code(c);
+    vec3 room = clamp(min(e, 1.0 - e) * 255.0, 0.0, 1.0);
+    vec3 d = from_code(e + room * (tpdf_noise(uvec2(gl_FragCoord.xy)) / 255.0));
+    return mix(c, d, lessThan(c, vec3(1.0)));   // highlights above white as they are
+}
+
+// The game blends its UI in the display's code (2.2), so the UI is taken off the scene there: final = scene * share + ui. The window's alpha
+// keeps the share (nvn_replay.cpp record_scene_share); without one, a changed pixel counts as UI. shown: the pixel on screen, which an upscaler
+// may have sharpened.
+vec3 light_code(vec3 light, bool adjust) {
+    vec3 code = pow(max(light, vec3(0.0)), vec3(1.0 / 2.2));
+    return adjust ? picture(code) : code;
+}
+vec3 show_scene_and_ui(vec3 shown, vec4 final_texel, vec4 scene_texel, bool adjust) {
+    vec3 fin = light_code(to_linear(final_texel.rgb), adjust), scn = light_code(to_linear(scene_texel.rgb), adjust);
+    vec3 difference = abs(fin - scn);
+    float changed = smoothstep(0.008, 0.04, max(difference.r, max(difference.g, difference.b)));
+    float share = scene_texel.a > 0.001 ? clamp(final_texel.a / scene_texel.a, 0.0, 1.0) : 1.0 - changed;
+    vec3 shares = min(vec3(share), fin / max(scn, vec3(1e-4)));
+    // a UI glow adds at most what an 8-bit window had room for up to white
+    vec3 room = 1.0 - min(scn, vec3(1.0)) * shares;
+    vec3 ui = clamp(fin - scn * shares, vec3(0.0), room);
+    vec3 sharpening = pow(max(shown, vec3(0.0)), vec3(1.0 / 2.2)) - fin;
+    vec3 scene_light = show_scene(pow(max(scn + sharpening, vec3(0.0)), vec3(2.2)));
+    vec3 code = pow(scene_light, vec3(1.0 / 2.2)) * shares + (ui + sharpening * (1.0 - shares)) * pow(pc.ui.x, 1.0 / 2.2);
+    return pow(max(code, vec3(0.0)), vec3(2.2));
+}
+
 void main() {
     vec2 local = (v_dst - pc.pic.xy) / pc.pic.zw;
     if (any(lessThan(local, vec2(0.0))) || any(greaterThan(local, vec2(1.0)))) {
@@ -122,8 +198,8 @@ void main() {
     vec2 texel = pc.crop.xy + local * pc.crop.zw;
     texel = clamp(texel, pc.crop.xy + 0.5, pc.crop.xy + pc.crop.zw - 0.5);
     vec3 rgb = textureLod(u_src, texel / pc.src.xy, 0.0).rgb;
-    bool enc = pc.hx.x > 0.5, clip = pc.hx.w > 0.5;   // clip: the old look, as if the source were 8-bit
-    if (enc) rgb = clip ? srgb_eotf(rgb) : decode_ext(rgb);
+    bool enc = is_encoded();
+    if (enc || is_power_22()) rgb = to_linear(rgb);
 
     int mode = int(pc.p.x + 0.5);
     bool adjust = pc.p.w > 0.5;
@@ -148,24 +224,20 @@ void main() {
         // black: 8-bit codes 1 to 16 on black, then the picture controls and the encode like the game's picture
         const float codes[8] = float[8](1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0);
         ivec2 c = ivec2(floor(t));
-        rgb = srgb_eotf(vec3(m < 0.3 ? codes[(c.x + c.y * 3) % 8] / 255.0 : 0.0));
+        rgb = from_code(vec3(m < 0.3 ? codes[(c.x + c.y * 3) % 8] / 255.0 : 0.0));
     }
-    // HDR stretches the 8-bit picture, so its steps can show as bands: one step of noise on the sRGB code, none at black or white
-    if (mode >= 2 && pc.ui.y > 0.5 && pat == 0) {
-        vec3 e = srgb_oetf(rgb);
-        vec3 room = clamp(min(e, 1.0 - e) * 255.0, 0.0, 1.0);
-        vec3 d = srgb_eotf(e + room * (tpdf_noise(uvec2(gl_FragCoord.xy)) / 255.0));
-        rgb = vec3(rgb.r < 1.0 ? d.r : rgb.r, rgb.g < 1.0 ? d.g : rgb.g, rgb.b < 1.0 ? d.b : rgb.b);   // highlights above white as they are
-    }
+    // HDR stretches the 8-bit picture, so its steps can show as bands: one step of noise on the 8-bit code, none at black or white
+    bool deband = mode >= 2 && pc.ui.y > 0.5 && pat == 0;
+    if (deband && !enc) rgb = add_noise(rgb);
     if (adjust && mode >= 2) rgb = pow(picture(pow(max(rgb, vec3(0.0)), vec3(1.0 / 2.2))), vec3(2.2));   // HDR: on a 2.2 power curve
-    vec3 rgb_pre = rgb;
-    if (enc && !clip && mode >= 2 && pat == 0) rgb = fit_highlights(rgb, pc.hx.y);   // the game's own highlights, fitted to the display
     // Display-referred 8-bit game output is clamped to [0,1] (= [0, paper white]). When highlight expansion is requested,
     // keep shadows/midtones at 1:1 paper white and lift upper highlights smoothly toward peak_ratio * paper_white.
-    // On a float16 window with scene highlights (enc && !clip), UI draws into the promoted float16 target are no longer
-    // ROP-clamped to 1.0 (additive/emissive HUD elements can reach 500+ nits); clamp UI-changed pixels back to paper white
-    // (or the underlying scene highlight if brighter) so only true 3D scene highlights exceed paper white.
-    if (pat == 0 && mode >= 2 && ((enc && !clip) || pc.src.w > 1.001 || abs(pc.ui.x - 1.0) > 0.001)) {
+    // A float16 window with scene highlights (enc) has its scene fitted to the display and its UI at the UI's brightness instead.
+    vec2 suv = pc.scn.xy + local * pc.scn.zw;
+    if (enc && mode >= 2 && pat == 0) {
+        rgb = show_scene_and_ui(rgb, textureLod(u_final, suv, 0.0), textureLod(u_scene, suv, 0.0), adjust);
+        if (deband) rgb = add_noise(rgb);
+    } else if (pat == 0 && mode >= 2 && (pc.src.w > 1.001 || abs(pc.ui.x - 1.0) > 0.001)) {
         rgb = max(rgb, vec3(0.0));
         float gain = 1.0;
         if (pc.src.w > 1.001) {
@@ -176,18 +248,10 @@ void main() {
             gain = 1.0 + (pc.src.w - 1.0) * pow(u, 2.2);
         }
         // UI drawn over the scene changed the pixel: no expansion, the UI brightness instead
-        vec2 suv = pc.scn.xy + local * pc.scn.zw;
-        vec3 fin = max(textureLod(u_final, suv, 0.0).rgb, vec3(0.0)), scn = max(textureLod(u_scene, suv, 0.0).rgb, vec3(0.0));
-        if (enc) { fin = clip ? srgb_eotf(fin) : decode_ext(fin); scn = clip ? srgb_eotf(scn) : decode_ext(scn); }
+        vec3 fin = to_linear(textureLod(u_final, suv, 0.0).rgb), scn = to_linear(textureLod(u_scene, suv, 0.0).rgb);
         vec3 d = abs(pow(fin, vec3(1.0 / 2.2)) - pow(scn, vec3(1.0 / 2.2)));
         float ui = smoothstep(0.008, 0.04, max(d.r, max(d.g, d.b)));
-        if (enc && !clip) {
-            vec3 scn_fit = fit_highlights(scn, pc.hx.y);
-            vec3 rgb_ui = min(max(rgb_pre, vec3(0.0)), max(scn_fit, vec3(1.0))) * pc.ui.x;
-            rgb = mix(rgb, rgb_ui, ui);
-        } else {
-            rgb *= mix(gain, pc.ui.x, ui);
-        }
+        rgb *= mix(gain, pc.ui.x, ui);
     }
     vec3 outc;
     if (mode == 1) {
@@ -201,7 +265,9 @@ void main() {
         vec3 nits = clamp(min(r2020 * pc.p.y, vec3(pc.p.z)), 0.0, 10000.0);
         outc = pq_encode(nits);
     } else if (mode == 3) {
-        outc = min(rgb * pc.p.y, vec3(pc.p.z)) / 80.0;   // scRGB: 1.0 = 80 nits, limited to the peak like HDR10
+        // scRGB: 1.0 = 80 nits. The fitted light is within the peak in BT.2020, where a saturated BT.709 channel is above it
+        vec3 nits = rgb * pc.p.y;
+        outc = (enc ? nits : min(nits, vec3(pc.p.z))) / 80.0;
     } else {
         outc = rgb;                  // mode 0 (and any other value): the texel unchanged
         if (adjust) outc = clamp(picture(outc), 0.0, 1.0);
@@ -390,11 +456,29 @@ void main() {
 }
 """
 
+GLOW_LIMIT_FRAG = """#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+// Multiplied onto the scene: 1 where the materials' own glow is at or under white, less above, so that it ends below twice white.
+layout(set = 0, binding = 0) uniform texture2D u_glow;    // the glow alone, the size of the scene
+layout(set = 0, binding = 1) uniform texture2D u_white;   // 1x1: the scene value the tone map shows as white
+layout(location = 0) in vec2 v_dst;
+layout(location = 0) out vec4 o_scale;
+
+void main() {
+    vec3 glow = texelFetch(u_glow, ivec2(gl_FragCoord.xy), 0).rgb / max(texelFetch(u_white, ivec2(0), 0).r, 1e-6);
+    float brightest = min(max(max(glow.r, glow.g), glow.b), 65504.0);
+    if (!(brightest > 1.0)) discard;
+    float over = brightest - 1.0;
+    o_scale = vec4(vec3((1.0 + over / (1.0 + over)) / brightest), 1.0);
+}
+"""
+
 # (C name, source file name, GLSL text, stage note for the header comment)
 SHADERS = [
     ("kOutVert", "out_encode.vert", OUT_VERT),
     ("kOutEncodeFrag", "out_encode.frag", OUT_ENCODE_FRAG),
     ("kOverlayCompositeFrag", "overlay_composite.frag", OVERLAY_COMPOSITE_FRAG),
+    ("kGlowLimitFrag", "glow_limit.frag", GLOW_LIMIT_FRAG),
     ("kFsrEasuComp", "fsr_easu.comp", FSR_EASU_COMP),
     ("kFsrRcasComp", "fsr_rcas.comp", FSR_RCAS_COMP),
 ]
@@ -422,7 +506,7 @@ HEADER = """// GENERATED by scripts/gen_extras_shaders.py: do not edit
 //                             1 = scene-linear to sRGB (IEC 61966-2-1 OETF of clamp(rgb, 0, 1)), for an 8-bit UNORM swapchain
 //                             2 = scene-linear to HDR10: 1.0 = paper white, BT.709 to BT.2020, nits = min(rgb * y, z) per
 //                                 channel (negatives to 0), ST 2084 PQ signal, for an A2B10G10R10 swapchain
-//                             3 = scene-linear to scRGB: min(rgb * y, z) / 80 (z = peak nits), for a float16 swapchain with
+//                             3 = scene-linear to scRGB: min(rgb * y, z) / 80 (z = peak nits; no limit after the fit of hx.x), for a float16 swapchain with
 //                                 VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT
 //                             any other value = copy
 //                           y: paper white in nits (used by modes 2 and 3); z: peak luminance in nits (mode 2 limit);
@@ -433,15 +517,19 @@ HEADER = """// GENERATED by scripts/gen_extras_shaders.py: do not edit
 //                           c = l + (c - l) y with l the Rec. 709 luma of c; c = max(c, 0)^(1/g)
 //     offset 80  vec4 scn   the picture in u_scene / u_final UV: origin xy, size zw
 //     offset 96  vec4 ui    x: the UI's brightness over paper white in modes 2 and 3 (1 = paper white), where u_scene and u_final differ
-//                           y: 1 = deband in modes 2 and 3: triangular noise of one step on the sRGB code of the source, none at 0 or 1
+//                           y: 1 = deband in modes 2 and 3: triangular noise of one step on the 8-bit code of the source, none at 0 or 1
 //                           z: test pattern in modes 2 and 3 (extras/hdr_pattern.h): 0 none, 1 peak (small tiles of 10000 nits around w nits, on black,
 //                              PQ or scRGB with no peak limit), 2 black (tiles of 8-bit codes 1..16 on black, then the picture controls and the encode),
 //                              3 staircase (8 bars of 300..1000 nits along the top 7%, on black, no peak limit)
-//     offset 112 vec4 hx    x: 1 = the source (and u_scene / u_final) are float with display-encoded values, highlights above 1: decoded by sRGB up
-//                           to 1 and a 2.2 power above; in modes 2 and 3 the largest channel m above 1 is then fitted under y, one factor per
-//                           pixel, before the UI brightness: 1 + (y - 1)(1 - exp(-(m - 1) / (y - 1))); w: 1 = the source is clipped at 1 and decoded by sRGB instead
-//                           (the 8-bit picture), no reshape (src.w's expansion applies as for an 8-bit source)
+//     offset 112 vec4 hx    x: 1 = the source (and u_scene / u_final) are float with display-encoded values, highlights above 1; in modes 2 and 3 the
+//                           light is then fitted to the peak with the ITU-R BT.2390 roll-off (source 4000 nits, less when its knee would be under paper white, in BT.2020)
+//                           y: 1 = the source was made for a 2.2 power display: modes 2 and 3 decode it with that curve. Else sRGB up to 1, 2.2 above
+//                           w: extra contrast of its highlights before the fit: rgb * 2^(w s^2 / (s + 0.5)), s = log2(largest channel / 0.25) above 0
 //   Output: location 0, vec4, alpha always 1. Letterbox bars are (0, 0, 0, 1) in every mode.
+//
+// kGlowLimitFrag: fragment shader of the pass that limits materials that glow far above white (nvn/nvn_glow_limit.cpp). Used with kOutVert,
+//   blended as destination * source.
+//   Descriptors: set 0, binding 0 and 1, SAMPLED_IMAGE, fragment stage: the glow (scene size) and the 1x1 white level.
 //
 // kOverlayCompositeFrag: fragment shader that draws the ImGui overlay on an HDR swapchain image. Used with kOutVert.
 //   The overlay was rendered into an RGBA8 UNORM image (cleared to 0), so its texels are premultiplied: (rgb * a, a).

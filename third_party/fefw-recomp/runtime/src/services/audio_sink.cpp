@@ -74,30 +74,34 @@ void set_sink(std::shared_ptr<AudioSink> s) {
     if (old) old->close();
 }
 
+std::shared_ptr<AudioSink> make_configured_sink(bool needs_device) {
+    std::shared_ptr<AudioSink> chosen;
+    const std::string want = config_get_str("audio", "sink", "auto");
+    if (want == "paced") {
+        chosen = make_paced_sink(config_get_double("audio", "paced_ppm", 0.0));
+    } else if (want == "xaudio2" || want == "auto") {
+        chosen = make_xaudio2_sink();
+        if (!chosen) {
+            NXLOG_W("audio", "XAudio2 is not available: using the null sink (no sound)");
+        } else if (needs_device && !chosen->open(48000, 2)) {   // the real open comes with the first frames; this only finds out whether a device is there
+            NXLOG_W("audio", "XAudio2 cannot open an output device: using the null sink (no sound)");
+            chosen.reset();
+        } else {
+            chosen->close();
+        }
+    } else if (want != "null") {
+        NXLOG_W("audio", "[audio] sink = %s is not a sink name (auto, xaudio2, paced, null): using the null sink", want.c_str());
+    }
+    if (!chosen) chosen = std::make_shared<NullSink>();
+    const std::string wav = config_get_str("audio", "wav_dump", "");
+    if (!wav.empty()) chosen = make_wav_tee(chosen, wav);
+    return chosen;
+}
+
 std::shared_ptr<AudioSink> sink() {
     std::unique_lock<std::mutex> lk(g_mu);
     if (!g_sink) {
-        std::shared_ptr<AudioSink> chosen;
-        const std::string want = config_get_str("audio", "sink", "auto");
-        if (want == "paced") {
-            chosen = make_paced_sink(config_get_double("audio", "paced_ppm", 0.0));
-        } else if (want == "xaudio2" || want == "auto") {
-            chosen = make_xaudio2_sink();
-            if (!chosen) {
-                NXLOG_W("audio", "XAudio2 is not available: using the null sink (no sound)");
-            } else if (!chosen->open(48000, 2)) {   // the real open comes with the first frames; this only finds out whether a device is there
-                NXLOG_W("audio", "XAudio2 cannot open an output device: using the null sink (no sound)");
-                chosen.reset();
-            } else {
-                chosen->close();
-            }
-        } else if (want != "null") {
-            NXLOG_W("audio", "[audio] sink = %s is not a sink name (auto, xaudio2, paced, null): using the null sink", want.c_str());
-        }
-        if (!chosen) chosen = std::make_shared<NullSink>();
-        const std::string wav = config_get_str("audio", "wav_dump", "");
-        if (!wav.empty()) chosen = make_wav_tee(chosen, wav);
-        g_sink = chosen;
+        g_sink = make_configured_sink(true);
         NXLOG_I("audio", "host audio sink: %s", g_sink->name());
     }
     std::shared_ptr<AudioSink> out = g_sink;

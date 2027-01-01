@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Frame limiter for the low-latency design: begin_frame() waits for the frame's scheduled start BEFORE the caller samples input,
 // so input is read as late as possible and the display queue stays short. The wait is a high-resolution waitable timer for
-// the bulk and a spin on the performance counter for the last stretch. Schedules are absolute (next = previous + period), so
+// the bulk and kernel::pause_for() for the last stretch. Schedules are absolute (next = previous + period), so
 // the average rate does not drift for small hiccups; a frame that starts late is made up for by at most 10 % of a period (so
 // the next interval is never shorter than 0.9 period: no catch-up bursts) and after a stall of more than 4 periods the
 // schedule restarts from now.
@@ -26,6 +26,9 @@ public:
     // the two rates whatever the target, the display's refresh rate and vsync. Safe to call from any thread.
     void set_game_fps(double fps);
     double game_fps() const;
+    // The rate at which a display that pictures wait for takes the game's frames (0 = none): no frame starts sooner than that after the one
+    // before. A late frame would otherwise be made up for by a short one, which only queues behind the display. Safe to call from any thread.
+    void set_display_hz(double hz);
     double effective_fps() const;       // the rate begin_frame paces to: the lower of target_fps and game_fps that is set (0 = none)
 
     // A function that runs at the very start of every begin_frame(), on the thread that calls it (the presenting thread). Play mode uses it to

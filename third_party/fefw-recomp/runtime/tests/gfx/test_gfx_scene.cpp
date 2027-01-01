@@ -4,6 +4,7 @@
 #include <SDL3/SDL.h>
 
 #include "gfx_test_util.h"
+#include "nxrt/extras.h"
 NXTEST_GROUP(gfx_scene)
 
 using namespace gfxtest;
@@ -25,6 +26,8 @@ NXTEST(validation_clean_over_300_frames_offscreen) {
 
 NXTEST(environment_switches_force_headless_and_capture) {
     // The switches this test needs: no visible window for automated runs, a screenshot on request, both without touching code.
+    const char* environment_value = std::getenv("NXRT_GFX_HEADLESS");
+    const std::string headless_before = environment_value ? environment_value : "";
     _putenv_s("NXRT_GFX_HEADLESS", "1");
     _putenv_s("NXRT_GFX_SCREENSHOT", "env_shot.png");
     _putenv_s("NXRT_GFX_SCREENSHOT_FRAME", "12");
@@ -32,7 +35,7 @@ NXTEST(environment_switches_force_headless_and_capture) {
     d.headless = false;          // the caller asked for a window ...
     d.frames = 30;
     const SceneRunResult r = run_scene(d);
-    _putenv_s("NXRT_GFX_HEADLESS", "");
+    _putenv_s("NXRT_GFX_HEADLESS", headless_before.c_str());
     _putenv_s("NXRT_GFX_SCREENSHOT", "");
     _putenv_s("NXRT_GFX_SCREENSHOT_FRAME", "");
     REQUIRE(r.ok);
@@ -51,7 +54,7 @@ NXTEST(validation_clean_over_300_frames_with_a_window) {
     d.frames = 300;
     d.width = 800;
     d.height = 450;
-    const SceneRunResult r = run_scene(d);
+    const SceneRunResult r = run_scene_in_window(d);
     print_result("window", r);
     REQUIRE(r.ok);
     CHECK_EQ(r.frames, 300ull);
@@ -101,7 +104,14 @@ NXTEST(windowed_screenshot_matches_the_same_reference) {
     d.height = 360;
     std::vector<uint8_t> px;
     uint32_t w = 0, h = 0;
-    REQUIRE(capture_scene(d, &px, &w, &h));
+    // The reference is an SDR picture; with Windows HDR on, [hdr] mode = auto would make an HDR10 swapchain.
+    const extras::Settings settings_before = extras::settings();
+    extras::Settings sdr_settings = settings_before;
+    sdr_settings.hdr.mode = extras::HdrMode::Off;
+    extras::set_settings(sdr_settings);
+    const bool is_captured = capture_scene(d, &px, &w, &h);
+    extras::set_settings(settings_before);
+    REQUIRE(is_captured);
     std::vector<uint8_t> ref;
     uint32_t rw = 0, rh = 0;
     REQUIRE(load_png_rgba(kRefPath, &ref, &rw, &rh));

@@ -361,6 +361,8 @@ NVNboolean nvnTextureInitialize(NVNtexture* texture, const NVNtextureBuilder* bu
     t->is_display = (info.flags & NVN_TEXTURE_FLAGS_DISPLAY) != 0;
     if (nxrt::gfx::tuning().engine_scene_scaled.load(std::memory_order_relaxed))
         t->engine_3d = created_from(nxrt::kernel::current_ctx(), nxrt::gfx::tuning().engine_3d_pc_lo.load(), nxrt::gfx::tuning().engine_3d_pc_hi.load());
+    if (const uint64_t pc = nxrt::gfx::tuning().supersample_pc.load(std::memory_order_relaxed); pc && created_from(nxrt::kernel::current_ctx(), pc, pc + 4))
+        t->supersample = nxrt::gfx::tuning().supersample.load(std::memory_order_relaxed);
     t->cpu_coherent = t->mem && (pool->flags & NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED) && !(pool->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS);
     t->pool_flags = t->mem ? static_cast<uint32_t>(pool->flags) : 0u;
     t->levels = L.levels;

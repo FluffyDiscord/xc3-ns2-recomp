@@ -121,22 +121,14 @@ HostSink& host() {
     return h;
 }
 
-// Caller holds host().mu. True when the sink is open for this format.
 // audout plays through a device handle of its own. The game's nn::audio OutputStream owns the process-wide sink
 // (xc3/src/audio301.cpp) and reports its free space as its buffer size minus that queue; while both shared one voice, a
 // film that kept the queue deep left the game 0 free frames and its audio stopped, and the other way round the film's writes
 // pushed the game's frames out and the film skipped ahead (measured 2026-11-21). Two voices never contend.
-std::shared_ptr<nxrt::audio::AudioSink> own_sink() {
-    std::shared_ptr<nxrt::audio::AudioSink> s = nxrt::audio::make_xaudio2_sink();
-    if (!s) s = std::make_shared<nxrt::audio::NullSink>();
-    const std::string wav = nxrt::config_get_str("audio", "wav_dump", "");
-    if (!wav.empty()) s = nxrt::audio::make_wav_tee(s, wav);
-    return s;
-}
-
+// Caller holds host().mu. True when the sink is open for this format.
 bool open_host_locked(uint32_t rate, uint32_t channels) {
     HostSink& h = host();
-    if (!h.sink) h.sink = own_sink();
+    if (!h.sink) h.sink = nxrt::audio::make_configured_sink(false);   // opened with the first frames, and tried again while there is no device
     auto cur = h.sink;
     if (rate == h.rate && channels == h.channels && h.open_ok) return true;
     h.rate = rate;

@@ -103,6 +103,7 @@ float fov_with_offset(float base_radians, double offset_degrees) {
 void display_tuning(const DisplaySettings& d) {
     gfx::tuning().anisotropy.store(d.anisotropy);
     gfx::tuning().lod_bias.store(static_cast<float>(std::clamp(d.lod_bias, -2.0, 2.0)));
+    gfx::tuning().deband.store(d.deband);
 }
 
 }  // namespace nxrt::play

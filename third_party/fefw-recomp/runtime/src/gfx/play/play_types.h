@@ -185,6 +185,7 @@ struct DisplaySettings {
     bool dynamic_resolution = false;   // the game's own dynamic resolution (it lowers the render size when the GPU is late)
     int anisotropy = 0;            // 0 = what the game's samplers ask for; 2, 4, 8 or 16 = at least that on every filtering sampler
     double lod_bias = 0;           // texture LOD bias added to every sampler (-2.0 .. 2.0; negative is sharper)
+    bool deband = true;            // SDR: the game's tone map adds one 8-bit step of noise, so dark skies and fog show no bands (at the next start)
     bool bloom = true;
     bool chromatic_aberration = true;
     // Games with quality hooks (play_game.h kDisplayOptQuality, live): the view distance multiplies the camera's far clip (1.0 .. 4.0, 1 = the
@@ -231,13 +232,12 @@ struct PromptSettings {
 enum class Corner : uint8_t { TopLeft = 0, TopRight, BottomLeft, BottomRight };
 const char* corner_name(Corner c);                       // "top_left" "top_right" "bottom_left" "bottom_right"
 bool parse_corner(const std::string& s, Corner* out);    // case-insensitive, '-' and ' ' equal '_'
-constexpr int32_t kScancodeF2 = 59;                      // SDL_SCANCODE_F2
 constexpr int32_t kScancodeF10 = 67;                     // SDL_SCANCODE_F10
 struct FpsSettings {
     bool show = false;                                   // [fps] show
     InputId key = {InKind::Key, kScancodeF10};           // [fps] key: the hotkey that flips `show` (a keyboard key; never reaches the game)
     Corner corner = Corner::TopLeft;                     // [fps] corner
-    int detail = 1;                                      // [fps] detail: 0 frame rate only, 1 frame rate and frame time, 2 also the 1% low and the worst frame
+    int detail = 1;                                      // [fps] detail: 0 frame rate only, 1 frame rate and frame time, 2 also the 1% low and the worst frame, 3 the detailed performance panel
     bool in_screenshots = false;                         // [fps] in_screenshots: the counter is drawn into screenshots too (test tooling asks for this)
     std::string menu_lang = "zh";                        // [fps] menu_lang: "zh" (Simplified Chinese) or "en" (English)
 };
@@ -397,10 +397,10 @@ const char* key_alt_sens();
 //   [pad]      label_abxy deadzone stick_max trigger_threshold gyro gyro_scale rumble rumble_scale alt_orbit
 //   [timing]   tap_ms hold_ms double_ms pulse_ms
 //   [display]  window_mode vsync fps_limit (number, 0 = unlimited, auto = refresh rate; fps_cap is read too) width height keep_aspect render_scale render_width render_height aspect fov_offset
-//              dynamic_resolution anisotropy lod_bias bloom chromatic_aberration fast_gpu_memory fewer_gpu_waits shader_prewarm astc_quality (fast high uncompressed)
+//              dynamic_resolution anisotropy lod_bias deband bloom chromatic_aberration fast_gpu_memory fewer_gpu_waits shader_prewarm astc_quality (fast high uncompressed)
 //              monitor (auto or the display's number, 1 = the first)
 //   [hdr]      mode (off auto on) format (auto hdr10 scrgb) peak_nits (0 = auto, else 200..10000) paper_white_nits (0 = auto, else
-//              80..500) highlight_boost (0..2) ui_white_nits (0 = paper white, else 80..500) deband (1/0) style (accurate vivid)
+//              80..500) highlight_boost (0..2) ui_white_nits (0 = Windows' SDR brightness, else 80..500) deband (1/0) style (accurate vivid)
 //   [upscale]  mode (off fsr1 nis, and fsr3 dlss xess kept but not used; spatial = fsr1) sharpness (0..1) fsr_dll dlss_dll xess_dll (paths, kept verbatim)
 //              frame_generation (1/0)
 //   [latency]  mode (off auto on boost) log_timings (1/0)
@@ -409,7 +409,7 @@ const char* key_alt_sens();
 //   [prompts]  style = switch|xbox|playstation|keyboard|auto   (which button icons the game's prompts show; auto, the default, follows the last used input device)
 //   [tweaks]   skip_intro skip_boot_logos fast_menus (1/0) menu_speed (1..4)   (play_fastboot.h)
 //              glow_color (off | R,G,B) suit_glow ball_glow gun_glow (auto | off | R,G,B)   (play_tweaks.h)
-//   [fps]      show (1/0) key (a keyboard key, F2) corner (top_left top_right bottom_left bottom_right) detail (0..2) in_screenshots (1/0)
+//   [fps]      show (1/0) key (a keyboard key, F10) corner (top_left top_right bottom_left bottom_right) detail (0..3) in_screenshots (1/0)
 //   [padmap]   <south east west north left_shoulder right_shoulder left_trigger right_trigger start back left_stick right_stick dpad_up dpad_down
 //              dpad_left dpad_right> = default | none | <Switch buttons joined by '+', e.g. A or ZL+L>   (the pad button presses those Switch buttons)
 //   [switch]   <action> = <output>      e.g.  fire = ZR    beam_1 = X+UP    (missing actions keep the default)

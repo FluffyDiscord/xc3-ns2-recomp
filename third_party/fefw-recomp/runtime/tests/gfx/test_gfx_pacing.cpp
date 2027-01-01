@@ -33,7 +33,7 @@ Attempt run_attempt(bool windowed, double fps, uint32_t frames, int n) {
     d.width = 320;
     d.height = 180;
     Attempt a;
-    a.r = run_scene(d);
+    a.r = windowed ? run_scene_in_window(d) : run_scene(d);
     a.period = 1000.0 / fps;
     if (!a.r.ok) return a;
     const auto& p = a.r.pacing;

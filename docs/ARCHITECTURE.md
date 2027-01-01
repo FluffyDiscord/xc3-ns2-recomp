@@ -36,6 +36,52 @@ It provides what the console would:
 The game module is `third_party/fefw-recomp/runtime/games/xc3ns2`. The game mounts its add-on content as `aoc`
 index 9 (and the DLC as 1 to 4), so the runtime serves them from `[aoc] dir`.
 
+## Render Threads
+
+```mermaid
+flowchart LR
+    G[game threads] -->|command lists| T["nvn-render<br/>translates state, resources, barriers, descriptor sets; presents"]
+    T -->|command stream| R["nvn-record<br/>records and submits"]
+```
+
+`nvn-render` calls Vulkan's `vkCmd*` functions as usual. `src/gfx/command_recorder.cpp` stands behind volk's pointers and
+copies each call for the open command buffers into a 2 MiB ring. `nvn-record` runs them in order and hands the
+submissions to the queue. All other command buffers go straight to the driver.
+
+`nvn-render` waits for `nvn-record` (`recorder::drain()`) before DLSS or FSR 3 record into the command buffer, before
+sparse binds, before the present and at shutdown. `[nvn] render_threads = false` runs everything on `nvn-render`.
+
+The game's threads leave out the core of processor 0. When at least seven equal cores remain, each of these threads uses
+one hardware thread per core, `nvn-render` prefers the core that no console core prefers, and `nvn-record` prefers the
+core of processor 0 (`[sched] render_place`). Without this, Windows puts busy threads on both hardware threads of one core
+while other cores are free.
+
+### Starting the GPU Early
+
+The game, the replay and the GPU work on one frame at the same time:
+
+- `[nvn] replay_ahead` splits a command list that the game is still recording into parts. `nvn-render` replays each part
+  as soon as the game hands it over.
+- `[nvn] send_ahead` submits a part before the game's own submit. A worker first copies the memory the game changed.
+- Each submission starts with a full barrier, so a later part sees everything an earlier one wrote.
+
+> [!WARNING]
+> A part that starts early reads the game's memory as it was at the handover. The game must not change that memory
+> afterwards. XC3 fills some bones, object data and effect constants late, so hooks fill them first.
+
+In the main scene the GPU is faster than the replay and waits for it. Smaller parts don't help. Only a faster replay or
+less GPU work after the scene shortens the frame.
+
+### Measuring a Frame
+
+Record a trace with `[prof] trace` and `[prof] gpu_passes`:
+
+- Set a frame limit. Without one, frames queue up and the time to the finished picture says nothing.
+- `send.ahead` marks when a part is queued for `nvn-record`. The GPU gets it later.
+- The trace times every call from the game into the runtime, which adds up to 1 ms to a frame of XC3.
+- Synchronization validation ignores what shaders read and write unless `syncval_shader_accesses_heuristic` is on. It
+  reports false hazards, so compare two builds.
+
 ## Textures
 
 The game's textures are ASTC, which desktop GPUs do not support. The runtime transcodes them to BC7 (astc-encoder and bc7enc_rdo, fetched by `fetch_third_party.ps1`).

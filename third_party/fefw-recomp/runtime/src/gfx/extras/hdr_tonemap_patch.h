@@ -30,15 +30,20 @@ bool spirv_hdr_tonemap(const std::vector<uint32_t>& in, std::vector<uint32_t>& o
 // Returns false (out untouched) when the shader is not one, or peak_ratio <= 1.001.
 bool spirv_hdr_tonemap_lut(const std::vector<uint32_t>& in, float peak_ratio, std::vector<uint32_t>& out);
 
-// HDR patch of a clipping LUT tone map (XC3) (Xenoblade Chronicles: Definitive Edition): the scene colour times the exposure is clamped to [0, 1] per channel, shaped
-// (Log2, scale, Exp2) and looked up in one 3D grading volume whose output is display-encoded [0, 1]. The volume's curve flattens from about mid
-// grey (scene 0.25) to white. The patch keeps the grade and scales the written colour by F^(1/2.2): F = hdr(m) / sdr(m) with m the largest scene
-// channel before the clamp, sdr(v) the game's own display-linear response to a grey of v (its shaper and volume, sampled live) and hdr the curve
-// that follows the game's slope at the knee instead of flattening, hdr(v) = sdr(k) + slope (v - k); F = 1 below the knee. The highlights leave
-// the shader above 1 (linear, times paper white), for the output pass to fit to the display.
-// Below the knee the shader writes exactly what the original writes. Matched by structure: a fragment shader with one or two 3D samples (two
-// volumes blended by depth in the field) at one coordinate whose three components lead back to Exp2(Log2(FClamp(a * b, 0, 1)) * exponent), and a
-// Location 0 vec4 output written per component with alpha 1.0 (the title screen's and the field's passes, with and without a depth write).
-bool spirv_hdr_tonemap_scene(const std::vector<uint32_t>& in, std::vector<uint32_t>& out);
+// HDR version of a tone map that clips at white (XC3): the scene colour times the exposure is clamped to [0, 1] per channel, shaped (Log2, scale,
+// Exp2) and graded by one 3D volume, or two mixed by depth, whose output is display-encoded [0, 1]. XC3's volumes end at 1 for a scene value of 1
+// and run close to 1:1 below it, so the clamp is the whole tone map. The HDR version has none: with m the largest channel, at least 1, the volumes
+// grade the colour / m and the result is scaled by m again (display-encoded). Up to white the shader writes what the original writes; above it
+// the scene's own brightness and hue go on, for the output pass to fit to the display. The clamp after a fade gets the same limit.
+// Matched by structure: a fragment shader with one or two 3D samples at one coordinate whose three components lead back to
+// Exp2(Log2(FClamp(a * b, 0, 1)) * exponent), and a Location 0 vec4 output written per component with alpha 1.0 (the title screen's and the
+// field's passes, with and without a depth write or a fade).
+// With deband, the written colour also gets triangular noise of one 8-bit step (interleaved gradient noise at the pixel, none at 0 or 1), so the
+// 8-bit target shows no bands in dark skies and fog; for SDR, without the highlights.
+struct SceneToneMapPatch {
+    bool highlights = true;
+    bool deband = false;
+};
+bool spirv_hdr_tonemap_scene(const std::vector<uint32_t>& in, std::vector<uint32_t>& out, SceneToneMapPatch patch = {});
 
 }  // namespace nxrt::extras

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Play mode settings page (src/gfx/play/play_ui.cpp) drawn headless: ImGui without a renderer or platform backend, a few frames
-// at a time, against a fake host. No input is simulated: tabs are opened through ImGui's tab bar (TabBarQueueFocus).
+// at a time, against a fake host. Tabs are opened with the pad's R1, as a player does.
 #include "test_framework.h"
 
 #include <windows.h>
@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -15,6 +16,7 @@
 #include "imgui_internal.h"
 #include "nxrt/input_source.h"
 #include "play/play_ui.h"
+#include "play_test_game.h"
 
 NXTEST_GROUP(play_ui)
 
@@ -59,8 +61,11 @@ public:
     }
 };
 
-// One ImGui context without a backend. ImGui 1.92 without RendererHasTextures builds the font atlas on request, so it is built here.
+// One ImGui context without a backend, for the page of Xenoblade 3. ImGui 1.92 without RendererHasTextures builds the font atlas on
+// request, so it is built here.
 struct Headless {
+    const nxtest::RegisteredGame registered{nxtest::xenoblade_info()};
+
     Headless() {
         IMGUI_CHECKVERSION();
         ImGui::CreateContext();
@@ -69,6 +74,7 @@ struct Headless {
         io.DeltaTime = 1.0f / 60.0f;
         io.IniFilename = nullptr;   // no imgui.ini in the working directory
         io.LogFilename = nullptr;
+        io.BackendFlags |= ImGuiBackendFlags_HasGamepad;
         unsigned char* px = nullptr;
         int w = 0, h = 0;
         io.Fonts->GetTexDataAsRGBA32(&px, &w, &h);
@@ -87,45 +93,61 @@ void run_frames(play::UiHost& host, int n) {
     }
 }
 
-// The tab bar of the settings page inside the Controls window, or nullptr before the first frame.
-ImGuiTabBar* settings_tab_bar() {
-    ImGuiWindow* win = ImGui::FindWindowByName("Controls");
-    return win ? ImGui::TabBarFindByID(win->GetID("settings_tabs")) : nullptr;
-}
-
-// Asks the tab bar to open the named tab at the next frame. A tab's id is its label hashed with the tab bar's id as the seed (the tab
-// bar is on the ID stack while its tabs are drawn). TabBarQueueFocus by name needs a current window, which there is not between frames.
-void open_tab(const char* name) {
-    ImGuiWindow* win = ImGui::FindWindowByName("Controls");
-    ImGuiTabBar* bar = settings_tab_bar();
-    if (win && bar) bar->NextSelectedTabId = ImHashStr(name, 0, win->GetID("settings_tabs"));
-}
-
-// Returns true when the open tab has this name. Checked through the tab bar's selected id.
-bool tab_open(const char* name) {
-    ImGuiTabBar* bar = settings_tab_bar();
-    if (!bar) return false;
-    for (int i = 0; i < bar->Tabs.Size; ++i) {
-        if (bar->Tabs[i].ID == bar->SelectedTabId) return std::strcmp(ImGui::TabBarGetTabName(bar, &bar->Tabs[i]), name) == 0;
+// Draws one frame and returns the text the page wrote into it.
+std::string draw_frame_text(play::UiHost& host) {
+    std::string text;
+    ImGui::NewFrame();
+    if (ImGui::Begin("Controls")) {
+        ImGui::LogToBuffer();
+        play::draw_settings_page(host);
+        text = ImGui::GetCurrentContext()->LogBuffer.c_str();
+        ImGui::LogFinish();
     }
-    return false;
+    ImGui::End();
+    ImGui::Render();
+    return text;
 }
 
-// Draws every tab: one frame so the tabs exist, then each tab is opened in turn with two frames, and checked to be the open one.
-// Returns false when a tab did not open.
+constexpr int kTabCount = 6;
+
+// Returns true when the last frame drew this tab: its rows are a child window whose id has the tab's id on the stack.
+bool is_tab_open(const char* tab) {
+    const ImGuiWindow* page = ImGui::FindWindowByName("Controls");
+    if (!page) return false;
+    const char* const rows = "##rows_pane";
+    const ImGuiID rows_id = ImHashStr(rows, 0, ImHashStr(tab, 0, page->ID));
+    char name[128];
+    std::snprintf(name, sizeof name, "%s/%s_%08X", page->Name, rows, rows_id);
+    const ImGuiWindow* pane = ImGui::FindWindowByName(name);
+    return pane && pane->LastFrameActive == ImGui::GetFrameCount();
+}
+
+// Presses R1 until the tab is the open one. Returns false when a whole round did not reach it.
+bool open_tab(play::UiHost& host, const char* tab) {
+    for (int press = 0; press < kTabCount && !is_tab_open(tab); ++press) {
+        ImGui::GetIO().AddKeyEvent(ImGuiKey_GamepadR1, true);
+        run_frames(host, 1);
+        ImGui::GetIO().AddKeyEvent(ImGuiKey_GamepadR1, false);
+        run_frames(host, 1);
+    }
+    return is_tab_open(tab);
+}
+
+// Draws every tab: one frame so the page exists, then each tab is opened in turn with two more frames, and checked to be the open one.
+// The page goes back to its first tab, which it keeps for the life of the process. Returns false when a tab did not open.
 bool draw_all_tabs(play::UiHost& host) {
-    static const char* const kTabs[] = {"Mouse", "Controller", "Display", "Bindings", "Switch layout", "Status"};
+    static const char* const kTabs[kTabCount] = {"tab_display", "tab_graphics", "tab_audio", "tab_controls", "tab_gameplay", "tab_overlay"};
     bool ok = true;
     run_frames(host, 1);
     for (const char* t : kTabs) {
-        open_tab(t);
+        const bool opened = open_tab(host, t);
         run_frames(host, 2);
-        if (!tab_open(t)) {
+        if (!opened || !is_tab_open(t)) {
             std::printf("    tab did not open: %s\n", t);
             ok = false;
         }
     }
-    return ok;
+    return open_tab(host, kTabs[0]) && ok;
 }
 
 }  // namespace
@@ -162,9 +184,9 @@ NXTEST_CHILD(play_ui_300_bindings) {
         play::Binding b;
         b.in.kind = play::InKind::Key;
         b.in.code = 4 + i % 26;   // SDL scancodes of the letters
-        b.ctx = (i % 2) ? play::Ctx::Play : play::Ctx::Menu;
-        b.act = play::Act::Primary;
-        b.trig = play::Trig::Tap;   // a timed trigger: the ms column is enabled
+        b.ctx = (i % 2) ? play::Ctx::All : play::Ctx::Menu;   // the layers and an action the Controls tab lists
+        b.act = play::Act::BtnA;
+        b.trig = play::Trig::Tap;
         b.ms = 200;
         host.settings_.bindings.push_back(b);
     }
@@ -230,6 +252,32 @@ NXTEST(fps_flip_after_load_draws_without_apply) {
     CHECK(draw_all_tabs(host));
     CHECK_EQ(host.applies, 0);
     CHECK_EQ(host.begins, 0);
+}
+
+// Graphics options that only apply at the next start (debanding, texture quality, shader prewarm, GPU memory, GPU waits) say so in the
+// explanation next to them.
+NXTEST(restart_only_graphics_options_say_so) {
+    Headless ui;
+    ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
+    FakeHost host;
+    run_frames(host, 1);
+    REQUIRE(open_tab(host, "tab_graphics"));
+
+    std::set<ImGuiID> restart_options;
+    for (int step = 0; step < 40; ++step) {
+        const ImGuiContext* ctx = ImGui::GetCurrentContext();
+        const std::string text = draw_frame_text(host);
+        const bool says_restart = text.find("需重启游戏后生效") != std::string::npos || text.find("Applies after restart") != std::string::npos;
+        const bool on_an_option = ctx->NavWindow && std::strstr(ctx->NavWindow->Name, "##rows_pane");
+        if (says_restart && on_an_option) restart_options.insert(ctx->NavId);
+        ImGui::GetIO().AddKeyEvent(ImGuiKey_GamepadDpadDown, true);
+        run_frames(host, 1);
+        ImGui::GetIO().AddKeyEvent(ImGuiKey_GamepadDpadDown, false);
+        run_frames(host, 2);
+    }
+    CHECK_MSG(restart_options.size() >= 5u, std::to_string(restart_options.size()) + " options say so");
+    CHECK_EQ(host.applies, 0);
+    CHECK(open_tab(host, "tab_display"));
 }
 
 NXTEST(gamepad_dpad_nav_stays_in_rows_pane) {

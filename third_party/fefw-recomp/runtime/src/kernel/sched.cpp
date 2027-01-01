@@ -9,7 +9,7 @@
 // [sched] pick = auto (the three fastest free physical cores, one hardware thread each) | top (the old rule: every second processor from the top of the mask).
 // [sched] affinity = soft (default) | strict. strict pins each thread to its core's processor (the model above). soft makes that processor the
 // thread's ideal processor and lets it run on any processor of a wide pool (every usable processor except the physical core of processor 0, where
-// most DPC and interrupt work lands): the p2 soak's 100+ ms stalls were ready threads pinned to one busy processor while the machine sat idle
+// most DPC and interrupt work lands; one hardware thread per core when the host has more cores than the console): the p2 soak's 100+ ms stalls were ready threads pinned to one busy processor while the machine sat idle
 // (debug note 422: idle 2000+ ms of CPU in the 100 ms window, one thread of ours holding the processor the whole window). Under soft, threads
 // of one console core may run at the same time and GetCurrentProcessorNumber answers the thread's ideal core.
 #include <windows.h>
@@ -19,7 +19,9 @@
 #include <cstdlib>
 #include <algorithm>
 #include <bit>
+#include <functional>
 #include <mutex>
+#include <numeric>
 #include <string>
 #include <vector>
 
@@ -217,6 +219,15 @@ void init_locked() {
         }
     }
     g_info.pool = usable;                       // soft: every guest thread's affinity; strict: the widened affinity of a starvation boost
+    if (g_info.soft) {
+        // Windows moves threads to the second hardware thread of a busy core while whole cores are free, which costs both threads about a third of
+        // their speed. With more physical cores than console cores the guest threads use one hardware thread per core.
+        const std::vector<uint64_t> cores = cores_fastest_first(usable);
+        size_t performance_cores = 0;
+        const bool is_uniform = perf_cores_mask(usable, &performance_cores) == 0;
+        g_info.has_spare_core = is_uniform && cores.size() > static_cast<size_t>(nc);
+        if (g_info.has_spare_core && cpus.empty()) g_info.pool = std::accumulate(cores.begin(), cores.end(), uint64_t{0}, std::bit_or<>());
+    }
     if (cpus.empty()) {
         bool top = config_get_str("sched", "pick", "auto") == "top";
         uint64_t chosen = 0;

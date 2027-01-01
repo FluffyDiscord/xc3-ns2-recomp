@@ -36,8 +36,8 @@ struct OutputParams {
     float paper_white_nits = 203, peak_nits = 1000;
     float expand_ratio = 1.0f;               // > 1.0: expand display-referred [0,1] highlights toward peak_nits in HDR modes
     bool src_encoded = false;                // float source holding display-encoded values, highlights above 1 (the game's kept highlights)
-    float highlight_ratio = 1.0f;            // with src_encoded: the brightest highlight over paper white (HDR modes)
-    bool clip_encoded = false;               // with src_encoded: clip at 1 as the 8-bit picture was (for the stretched look)
+    bool src_power_22 = false;               // display-referred source made for a 2.2 power display (a TV): HDR modes decode it with that curve
+    float highlight_contrast = 0.0f;         // with src_encoded: extra contrast from a quarter of paper white on (HDR modes, 0 = none)
     VkImageView scene = VK_NULL_HANDLE;      // src before the UI was drawn (same size, SHADER_READ_ONLY_OPTIMAL): the UI is not expanded
     float ui_scale = 1.0f;                   // HDR: the UI's brightness over paper white (needs scene)
     bool deband = false;                     // HDR: noise of one step on an 8-bit source, so the stretched picture shows no bands

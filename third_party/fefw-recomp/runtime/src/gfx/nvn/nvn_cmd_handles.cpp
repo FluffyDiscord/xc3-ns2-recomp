@@ -105,14 +105,14 @@ uint64_t handle_register(Ref<CmdList> list) {
     return h;
 }
 
-Ref<CmdList> handle_lookup(uint64_t handle) {
+Ref<CmdList> handle_lookup(uint64_t handle, bool counted) {
     std::shared_lock<std::shared_mutex> lk(g_mu);
     auto it = g_handles.find(handle);
     if (it == g_handles.end()) {
-        g_missing.fetch_add(1, std::memory_order_relaxed);
+        if (counted) g_missing.fetch_add(1, std::memory_order_relaxed);
         return {};
     }
-    it->second.list->calls.fetch_add(1, std::memory_order_relaxed);
+    if (counted) it->second.list->calls.fetch_add(1, std::memory_order_relaxed);
     return it->second.list;
 }
 

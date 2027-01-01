@@ -83,6 +83,8 @@ struct TexGpu {
     VkImageView last_req_view = VK_NULL_HANDLE;
     bool last_req_valid = false;
     int refs = 1;                                      // texture objects over the same storage share one image (render thread)
+    int owners = 1;                                    // the live (not yet released) texture objects among them (tex_release)
+    std::vector<Ref<Texture>> borrowers;               // released texture objects drawn through this image, let go with the last owner
     struct SparseState* sparse = nullptr;               // a sparse-residency image (a big texture of a virtual pool), else null
     // CPU-streamed textures (tex_ensure_current): uploads for CPU writes that came at most kStreamGap presents apart, in a row
     uint32_t cpu_streak = 0, cpu_upload_at = 0;
@@ -726,11 +728,25 @@ TexGpu* tex_or_null(Texture* t, float want_scale = 1.0f) {
             // object); what the image holds is as current for this object as for the one it was made for
             t->gpu = ag;
             ++ag->refs;
+            if (t->released) {   // a finalized texture still in a pool: borrow, so the last owner's release gives this reference back too
+                std::vector<Ref<Texture>>& borrowers = ag->borrowers;
+                borrowers.erase(std::remove_if(borrowers.begin(), borrowers.end(),
+                                               [](const Ref<Texture>& b) { return b->refs.load(std::memory_order_relaxed) == 1; }),
+                                borrowers.end());   // borrowers nothing else holds any more
+                borrowers.push_back(Ref<Texture>::share(t));
+            } else {
+                ++ag->owners;
+            }
             if (ag->uploaded || ag->gpu_written) t->cpu_dirty.store(false);
             static int logged = 0;
             if (logged++ < 20) NXLOG_I(kTag, "texture %u shares the image of texture %u (the same storage)", t->id, alias->id);
             return ag;
         }
+    }
+    if (t->released) {   // finalized, and no live texture shares its storage: an image of its own would have no owner to release it
+        static int logged = 0;
+        if (logged++ < 5) NXLOG_I(kTag, "texture %u: finalized and still in a pool, drawn as missing", t->id);
+        return nullptr;
     }
     NXFT_MIN("tex.create", 30000);
     TexGpu* g = create_texture_gpu(t, want_scale);
@@ -741,7 +757,27 @@ TexGpu* tex_or_null(Texture* t, float want_scale = 1.0f) {
 // gfx::tuning) or, for tests, [gfx] render_scale (a number, NXRT_GFX_RENDER_SCALE), which wins. Fixed once known: images keep their size.
 // Stays 1 (not fixed) until one of them is there.
 // [upscale] render_quality, when set, decides both scales from [am] resolution's height.
-struct QualityScales { bool set = false; float scene = 1.0f, out = 1.0f; const char* key = ""; int out_h = 0; };
+struct QualityScales {
+    bool set = false;
+    float scene = 1.0f, out = 1.0f;
+    const char* key = "";
+    int out_h = 0;
+    int base_out_w = 1920, base_out_h = 1080;
+    int base_scene_w = 1280, base_scene_h = 720;
+};
+// The game module holds the game's 3D scene at a fixed share of the output base (XC3 native: 1.0, its scale apply pinned): every target of
+// that set, down to the quarter-size effect masks, then takes the output scale over that share, so the upscaler's input is the
+// output size exactly.
+static void hold_scene_at_output(QualityScales& r) {
+    const float share = nxrt::gfx::tuning().engine_scene_share.load(std::memory_order_relaxed);
+    if (!(share > 0.0f)) return;
+    r.base_scene_w = static_cast<int>(std::lround(r.base_out_w * share));
+    r.base_scene_h = static_cast<int>(std::lround(r.base_out_h * share));
+    r.scene = r.out / share;
+    NXLOG_I(kTag, "render quality %s: the game holds its 3D scene at %dx%d (%.2f of the output base %dx%d), scene scale %.4f", r.key,
+            r.base_scene_w, r.base_scene_h, static_cast<double>(share), r.base_out_w, r.base_out_h, static_cast<double>(r.scene));
+}
+
 const QualityScales& quality_scales() {
     static const QualityScales q = [] {
         QualityScales r;
@@ -754,6 +790,30 @@ const QualityScales& quality_scales() {
         if (!m) return r;
         r.set = true;
         r.key = m->key;
+        const int uw_w = nxrt::gfx::tuning().uw_base_w.load(std::memory_order_relaxed);
+        const int uw_h = nxrt::gfx::tuning().uw_base_h.load(std::memory_order_relaxed);
+        if (uw_w >= 640 && uw_h >= 360) {
+            auto r4 = [](double v) -> int {
+                int u = static_cast<int>(v + 2.0) & ~3;
+                return u < 4 ? 4 : u;
+            };
+            r.out_h = uw_h;
+            r.base_out_w = r4(uw_w * 0.5);
+            r.base_out_h = r4(uw_h * 0.5);
+            r.base_scene_w = r4(uw_w / 3.0);
+            r.base_scene_h = r4(uw_h / 3.0);
+            if (m->share > 0.0) {
+                const double sh = static_cast<double>(r.out_h) * m->share / static_cast<double>(r.base_scene_h);
+                const double sw = static_cast<double>(uw_w) * m->share / static_cast<double>(r.base_scene_w);
+                r.scene = static_cast<float>(std::max(sh, sw));   // a line below the share, and DLSS refuses the picture
+                r.out = static_cast<float>(static_cast<double>(r.out_h) / static_cast<double>(r.base_out_h));
+            }
+            hold_scene_at_output(r);
+            NXLOG_I(kTag, "render quality %s at ultrawide %dx%d (dlss base %dx%d, scene base %dx%d): scene scale %.3f, output scale %.3f ([upscale] render_quality)",
+                    r.key, uw_w, uw_h, r.base_out_w, r.base_out_h, r.base_scene_w, r.base_scene_h,
+                    static_cast<double>(r.scene), static_cast<double>(r.out));
+            return r;
+        }
         const std::string am = nxrt::config_get_str("am", "resolution", "");
         const size_t x = am.find_first_of("xX");
         const int h = x == std::string::npos ? 0 : std::atoi(am.c_str() + x + 1);
@@ -767,6 +827,7 @@ const QualityScales& quality_scales() {
                 NXLOG_I(kTag, "render quality %s: the game builds its 3D targets at scene scale %.3f itself, NVN keeps them at 1.000", r.key, scene);
                 r.scene = 1.0f;
             }
+            hold_scene_at_output(r);
         }
         NXLOG_I(kTag, "render quality %s at a %dp output: scene scale %.3f, output scale %.3f ([upscale] render_quality)", r.key, r.out_h,
                 static_cast<double>(r.scene), static_cast<double>(r.out));
@@ -824,35 +885,45 @@ float output_scale_now() {
 // maps, LUTs). Everything else, and every texture first used another way, keeps the NVN size.
 }  // namespace
 
-// The width of the top rung a dynamic-resolution rung belongs to: 1280 for a 3D set, 640 for its half-size companions; 0 for any other
-// size. 960x540 is both the lowest rung and the 1080p half-resolution path, so it is left to the rules below. Same rungs as XC1 DE's.
-static int ladder_rung_top_width(int w, int h) {
-    static const int kRungs[][2] = {{1216, 684}, {1120, 632}, {1024, 576}};
-    for (const auto& r : kRungs) {
-        if (w == r[0] && h == r[1]) return 1280;
-        if (w == r[0] / 2 && h == r[1] / 2) return 640;
+// The size of the top rung a dynamic-resolution rung belongs to: the game makes its rungs 0.95, 0.875 and 0.8 of the top one, rounded to
+// 4 pixels (1216x684, 1120x632, 1024x576 under 1280x720; the per-level factors of arm_engine_scale in xc3_boot.cpp), plus half-size
+// companions, which belong to the top rung's half. {0, 0} for any other size. 960x540 is both the lowest rung and the 1080p
+// half-resolution path, so it is left to the rules below. Same rungs as XC1 DE's.
+struct RungTop {
+    int w = 0;
+    int h = 0;
+};
+static RungTop ladder_rung_top(int w, int h, int top_w, int top_h) {
+    for (const float factor : {0.95f, 0.875f, 0.8f}) {
+        for (const int divisor : {1, 2}) {
+            const float rung_w = static_cast<float>(top_w) * factor / static_cast<float>(divisor);
+            const float rung_h = static_cast<float>(top_h) * factor / static_cast<float>(divisor);
+            const bool width_matches = std::fabs(static_cast<float>(w) - rung_w) <= 4.0f;
+            const bool height_matches = std::fabs(static_cast<float>(h) - rung_h) <= 4.0f;
+            if (width_matches && height_matches) return {top_w / divisor, top_h / divisor};
+        }
     }
-    return 0;
+    return {};
 }
 
 float compute_attachment_scale(int w, int h, int target, int flags, bool compressed, int block_w, int block_h,
                                float scene, float out, int out_min, int min_w, bool quality_set, int quality_out_h,
-                               bool lock_ladder) {
-    const int rung_top = lock_ladder ? ladder_rung_top_width(w, h) : 0;
-    if (scene == 1.0f && out == 1.0f && !quality_set && !rung_top) return 1.0f;
+                               bool lock_ladder, int base_out_h, int base_scene_w, int base_scene_h) {
+    const RungTop rung_top = lock_ladder ? ladder_rung_top(w, h, base_scene_w, base_scene_h) : RungTop{};
+    if (scene == 1.0f && out == 1.0f && !quality_set && !rung_top.w) return 1.0f;
     float sc = w >= out_min ? out : scene;
     // A lower rung is drawn at the size of the top one, so DLSS / FSR see the same input whatever the game's dynamic resolution does.
-    // Neither side may pass the top rung's (16:9): 1120x632 is not 16:9, and scaled by its width alone it is 7 lines taller than a
+    // Neither side may pass the top rung's: 1120x632 is not 16:9, and scaled by its width alone it is 7 lines taller than a
     // 2160p output (3840x2167), which is in no DLSS mode's input range, so every change to or from that rung re-created the feature.
-    if (rung_top)
-        sc = scene * std::min(static_cast<float>(rung_top) / static_cast<float>(w), static_cast<float>(rung_top) * 9.0f / 16.0f / static_cast<float>(h));
+    if (rung_top.w)
+        sc = scene * std::min(static_cast<float>(rung_top.w) / static_cast<float>(w), static_cast<float>(rung_top.h) / static_cast<float>(h));
     // Output-side derivative targets (e.g. XC3's 1536x864 = 0.8 * 1080p) must not inherit `scene` (which assumes 720p base),
     // otherwise 4K native scales 1536x864 -> 4608x2592 and 1440p native scales it -> 3072x1728.
-    if (w > 1280 && w < out_min && h > 720) sc = std::min(sc, out);
-    // When [upscale] render_quality locks the 3D ladder at 1280x720, 960x540 belongs to the 1080p half-res path; cap it at `out`.
-    if (quality_set && w == 960 && h == 540) sc = std::min(sc, out);
-    // Output-side targets taller than 1080 lines (XC3's own 4K set) are drawn at the output height, not scaled past it.
-    if (w >= out_min && h > 1080) {
+    if (w > base_scene_w && w < out_min && h > base_scene_h) sc = std::min(sc, out);
+    // Half-res of the output-side tier (960x540 on 16:9, 860x360 on 3440x1440) belongs to the post/output chain; cap it at `out`.
+    if (quality_set && w == out_min / 2 && h == base_out_h / 2) sc = std::min(sc, out);
+    // Output-side targets taller than base_out_h (XC3's window/UI set: 3840x2160 on 16:9, 3440x1440 on 21:9) stay at output height.
+    if (w >= out_min && h > base_out_h) {
         const float hf = static_cast<float>(h);
         if (quality_set && quality_out_h > 0) {
             sc = static_cast<float>(quality_out_h) / hf;
@@ -863,7 +934,7 @@ float compute_attachment_scale(int w, int h, int target, int flags, bool compres
             if (sc < 1.0f && out > 1.0f) sc = 1.0f;
         }
         else if (sc > 1.0f)
-            sc = std::max(1.0f, std::min(sc, std::round(out * 1080.0f) / hf));
+            sc = std::max(1.0f, std::min(sc, std::round(out * static_cast<float>(base_out_h)) / hf));
         if (std::fabs(sc - 1.0f) < 0.01f) sc = 1.0f;
     }
     if (sc == 1.0f) return 1.0f;
@@ -894,17 +965,27 @@ namespace {
 float attachment_scale(const Texture& t) {
     static const bool readable_rt = nxrt::config_get_bool("nvn", "cpu_readable_rt", true);
     if (readable_rt && texture_is_cpu_readable_rt(t)) return 1.0f;   // the game reads its texels: they stay the NVN size
+    if (t.supersample > 1.0f) return t.supersample;
     if (t.engine_3d) return 1.0f;   // [xc3] engine_scale: the game made it at its size already (not a 1920-wide output-side target)
+    // the game module's shadow resolution ([xc3] shadow_resolution): its cascade, tile and character shadow maps are square single-level DEPTH16
+    const TextureBuilderInfo& tb = t.b;
+    const int shadow_scale = gfx::tuning().shadow_map_scale.load(std::memory_order_relaxed);
+    const bool shadow_map = tb.format == NVN_FORMAT_DEPTH16 && tb.target == NVN_TEXTURE_TARGET_2D && tb.samples <= 1 && tb.levels == 1 &&
+                            tb.depth <= 1 && tb.width == tb.height && tb.width >= 512;
+    if (shadow_scale > 1 && shadow_map) return static_cast<float>(shadow_scale);
     const float scene = render_scale_now(), out = output_scale_now();
-    static const int out_min = static_cast<int>(nxrt::config_get_int("gfx", "output_min_width", 1920));
+    static const int cfg_out_min = static_cast<int>(nxrt::config_get_int("gfx", "output_min_width", 1920));
+    static const bool has_cfg_out_min = nxrt::config_has("gfx", "output_min_width");
     static const int min_w = static_cast<int>(nxrt::config_get_int("gfx", "render_scale_min_width", 0));
     const QualityScales& qs = quality_scales();
+    const int out_min = (!has_cfg_out_min && qs.set) ? qs.base_out_w : cfg_out_min;
     const TextureBuilderInfo& b = t.b;
     const bool compressed = !t.fmt || t.fmt->compressed;
     const int blk_w = t.fmt ? t.fmt->block_w : 1;
     const int blk_h = t.fmt ? t.fmt->block_h : 1;
     return compute_attachment_scale(b.width, b.height, b.target, b.flags, compressed, blk_w, blk_h,
-                                    scene, out, out_min, min_w, qs.set, qs.out_h, ladder_lock_active());
+                                    scene, out, out_min, min_w, qs.set, qs.out_h, ladder_lock_active(),
+                                    qs.base_out_h, qs.base_scene_w, qs.base_scene_h);
 }
 
 // ---- barriers and copies ----------------------------------------------------------------------------------------------------
@@ -1730,7 +1811,8 @@ bool tex_rescale(Texture* t, Frame& f, float to, const char* why) {
 
 bool tex_promote_float(Texture* t, Frame& f, const char* why) {
     TexGpu* g = tex_or_null(t);
-    if (!g || g->promoted || g->float_tried || g->format != VK_FORMAT_R8G8B8A8_UNORM || g->type != VK_IMAGE_TYPE_2D || g->levels != 1 || g->layers != 1 || g->sparse) return false;
+    const bool is_narrow = g && (g->format == VK_FORMAT_R8G8B8A8_UNORM || g->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32);
+    if (!is_narrow || g->promoted || g->float_tried || g->type != VK_IMAGE_TYPE_2D || g->levels != 1 || g->layers != 1 || g->sparse) return false;
     constexpr VkFormat kFloat = VK_FORMAT_R16G16B16A16_SFLOAT;
     Shape s = shape_of(*t);
     if (s.samples > 1) return false;
@@ -1740,7 +1822,7 @@ bool tex_promote_float(Texture* t, Frame& f, const char* why) {
     std::string err;
     if (!device().image_supported(make_desc(s, kFloat, g->usage, flags)) ||
         device().create_image(make_desc(s, kFloat, g->usage, flags), &ni, &err) != VK_SUCCESS) {
-        NXLOG_W(kTag, "texture %u: cannot keep it as float16 (%s): it stays 8-bit", t->id, err.empty() ? "usage not supported" : err.c_str());
+        NXLOG_W(kTag, "texture %u: cannot keep it as float16 (%s): it keeps its format", t->id, err.empty() ? "usage not supported" : err.c_str());
         g->float_tried = true;   // not tried again
         return false;
     }
@@ -2499,7 +2581,8 @@ SamplerInfo tuned_sampler(const SamplerInfo& in) {
     const bool game_aniso = (in.max_anisotropy > 1.0f);
     if (aniso > 1 && linear_mip)
         s.max_anisotropy = std::max(s.max_anisotropy, static_cast<float>(aniso));
-    if (up_bias != 0.0f && game_aniso && linear_mip) s.lod_bias += up_bias;
+    // In place of the game's own bias, not on top: XC3's materials carry -2, which is this formula at the console's 2x upscale.
+    if (up_bias != 0.0f && game_aniso && linear_mip) s.lod_bias = up_bias;
     if (bias != 0.0f && mips) s.lod_bias += bias;
     return s;
 }
@@ -2542,6 +2625,28 @@ VkSampler sampler_for(const SamplerInfo& game_sampler) {
     return v;
 }
 
+// A texture the game finalized gives its image reference back. Texture objects over the same storage share one image; the image stays for
+// them, and the last owner's release also lets go of every borrower (a finalized texture whose pool entry stays registered and is drawn
+// through the live image), or the image outlives its owners as long as that stale entry does (sets of 8192x8192 shadow maps piling up
+// until video memory runs out). Ported from oakosb/xc3-ns2-recomp d7f069e (from metrist38/fefw-recomp 83538ad, GPL-3.0-or-later).
+void tex_release(Texture* t) {
+    t->released = true;
+    TexGpu* img = t->gpu;
+    if (!img) return;
+    t->gpu = nullptr;
+    pool_texture_remade(t);
+    // bookkeeping first: destroy_texture_gpu runs tex_destroy at once when the back end is down, and img is gone after that
+    const bool last_owner = --img->owners <= 0;
+    std::vector<Ref<Texture>> borrowers;
+    if (last_owner) borrowers.swap(img->borrowers);
+    destroy_texture_gpu(img);   // t's reference
+    for (const Ref<Texture>& borrower : borrowers) {
+        borrower->gpu = nullptr;
+        pool_texture_remade(borrower.get());
+        destroy_texture_gpu(img);   // the borrower's reference
+    }
+}
+
 void tex_destroy(TexGpu* g) {
     if (!g) return;
     if (--g->refs > 0) return;   // another texture object over the same storage still uses the image
@@ -2550,6 +2655,7 @@ void tex_destroy(TexGpu* g) {
         if (!g_live_set.erase(g)) return;   // already destroyed by tex_shutdown
     }
     g_gauge_textures_live.sub(1);
+    for (const Ref<Texture>& borrower : g->borrowers) borrower->gpu = nullptr;   // still listed only at shutdown
     for (auto& kv : g->views) { vkDestroyImageView(vkdev(), kv.second, nullptr); vk_gauge_image_views().sub(1); }
     g->views.clear();
     if (g->img) g_live_images.fetch_sub(1);

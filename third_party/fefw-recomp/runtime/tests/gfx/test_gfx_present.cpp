@@ -31,7 +31,7 @@ NXTEST(present_mode_switching_and_resizing_with_a_window) {
             if (platform::set_window_size(w, h)) ++resizes;
         }
     };
-    const SceneRunResult r = run_scene(d);
+    const SceneRunResult r = run_scene_in_window(d);
     print_result("modes+resize", r);
     std::printf("    %llu present-mode switches, %llu window resizes, %llu swapchains created, %llu out-of-date\n", static_cast<unsigned long long>(switches),
                 static_cast<unsigned long long>(resizes), static_cast<unsigned long long>(r.renderer.swapchain_creates), static_cast<unsigned long long>(r.renderer.out_of_date));
@@ -76,7 +76,7 @@ NXTEST(no_handle_or_memory_growth_over_hundreds_of_swapchain_recreations) {
             platform::set_window_size(w, h);
         }
     };
-    const SceneRunResult r = run_scene(d);
+    const SceneRunResult r = run_scene_in_window(d);
     print_result("recreation soak", r);
     REQUIRE(r.ok);
     std::printf("    %llu swapchains created; handles %lu -> %lu, private bytes %.2f -> %.2f MiB between frame 100 and 699\n",
@@ -118,7 +118,7 @@ NXTEST(minimise_and_restore) {
         if (calls == 40) SDL_RestoreWindow(w);
         if (calls > 20 && calls < 40 && platform::minimized()) minimised_seen = true;
     };
-    const SceneRunResult r = run_scene(d);
+    const SceneRunResult r = run_scene_in_window(d);
     print_result("minimise", r);
     REQUIRE(r.ok);
     CHECK_EQ(r.validation.errors, 0ull);
@@ -150,7 +150,7 @@ NXTEST(fullscreen_toggle_recreates_the_swapchain) {
         if (frame == 70) platform::set_fullscreen(platform::FullscreenMode::Windowed);
         if (frame == 100) windowed_again = platform::fullscreen_mode() == platform::FullscreenMode::Windowed;
     };
-    const SceneRunResult r = run_scene(d);
+    const SceneRunResult r = run_scene_in_window(d);
     print_result("fullscreen", r);
     REQUIRE(r.ok);
     CHECK_EQ(r.validation.errors, 0ull);

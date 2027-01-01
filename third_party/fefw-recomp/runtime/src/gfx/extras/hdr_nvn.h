@@ -6,6 +6,7 @@
 #include <volk.h>
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -15,11 +16,17 @@ namespace nxrt::extras {
 // created compressible or for display, single 2D level) while the HDR scene is active; VK_FORMAT_UNDEFINED otherwise.
 VkFormat hdr_promote_target(VkFormat chosen, int nvn_texture_flags, bool is_2d, uint32_t levels, uint32_t layers, uint32_t samples, bool nvn_format_is_srgb);
 
-// SPIR-V of the HDR variant of the fragment shader `words` (hash for the log), or false when it is not the tone-map shader / the HDR scene is off.
-bool hdr_tonemap_variant(const std::vector<uint32_t>& words, const std::string& hash, std::vector<uint32_t>& out);
+// SPIR-V of the variant of the fragment shader `words` (hash for the log), or false when it is not the tone-map shader: the HDR variant while the
+// HDR scene is active and the picture is not shown as SDR, else the SDR deband variant of XC3's tone map ([display] deband, read when the
+// module is made).
+bool hdr_tonemap_variant(const std::vector<uint32_t>& words, const std::string& hash, std::vector<uint32_t>& out, bool shown_as_sdr = false);
+// True when hdr_tonemap_variant can make a variant at all (the HDR scene is active, or the SDR deband is on).
+bool tonemap_variant_wanted();
+// [display] deband as it was when the first shader module was made.
+bool sdr_deband_on();
 
 // True when `words` is the game's tone-map fragment shader (the structural match of hdr_tonemap_patch.h); cached by hash. Independent of the HDR scene.
-bool hdr_is_tonemap(const std::vector<uint32_t>& words, const std::string& hash);
+bool hdr_is_tonemap(const std::string& hash, const std::function<std::vector<uint32_t>()>& read_words);   // read_words: only for a hash asked the first time
 
 // True once a clipping LUT tone map (XC3) was given its HDR variant ([hdr] keep_highlights): the game's 8-bit post targets after it (the upscaler's
 // output, the window) are then made float16 so the highlights above 1 reach the output pass.

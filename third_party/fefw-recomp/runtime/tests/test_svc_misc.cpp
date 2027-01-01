@@ -126,7 +126,7 @@ NXTEST(misc_aoc_base_id_and_empty_list) {
     services::profile_reload();
 }
 
-NXTEST(misc_aoc_skips_incompatible_v300_upgrade_pack_98) {
+NXTEST(misc_aoc_lists_every_pack_on_disk) {
     nxsvc::Env env;
     config_clear();
     char tmp[MAX_PATH];
@@ -146,14 +146,15 @@ NXTEST(misc_aoc_skips_incompatible_v300_upgrade_pack_98) {
     REQUIRE(s.valid());
     nxsvc::Reply cnt = s.call(2, nxsvc::Args().with_pid());
     REQUIRE(cnt.ok());
-    CHECK_EQ(cnt.get<int32_t>(0), 2);
+    CHECK_EQ(cnt.get<int32_t>(0), 3);
 
     uint32_t listed[8]{};
     nxsvc::Reply lst = s.call(3, nxsvc::Args().u32(0).buf_b(listed, sizeof listed));
     REQUIRE(lst.ok());
-    CHECK_EQ(lst.get<int32_t>(0), 2);
+    CHECK_EQ(lst.get<int32_t>(0), 3);
     CHECK_EQ(listed[0], 1u);
-    CHECK_EQ(listed[1], 99u);
+    CHECK_EQ(listed[1], 98u);
+    CHECK_EQ(listed[2], 99u);
 
     std::filesystem::remove_all(dir, ec);
     config_clear();

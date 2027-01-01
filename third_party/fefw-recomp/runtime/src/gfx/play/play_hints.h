@@ -16,6 +16,6 @@ SliderHint hint_gamma(double v);
 SliderHint hint_peak(double nits);          // 0 = Auto
 SliderHint hint_paper_white(double nits);   // 0 = Auto
 SliderHint hint_boost(double v);
-SliderHint hint_ui_white(double nits, double paper_nits);   // 0 = Auto (paper white); paper_nits 0 = Auto
+SliderHint hint_ui_white(double nits, double paper_nits);   // 0 = Auto (Windows' SDR brightness); paper_nits 0 = Auto
 
 }  // namespace nxrt::play

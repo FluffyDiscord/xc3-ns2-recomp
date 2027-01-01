@@ -31,9 +31,9 @@ laptop-class NVIDIA GPU). This is a milestone, not a finished port. Only the fir
 - Play through more of the game (field, battles, menus, saves) and fix what shows up, with a log and screenshot for each.
 - Shrink the set of shaders that exist in no file, or make their collection part of normal play.
 - Record results per GPU vendor and driver.
-- Re-find the game-specific hooks in `main` (frame boundary, frame rate, native resolution): `xc3/sites/sites-main.txt`
-  is empty on purpose, and the `main`-relative hooks in `xc3_boot.cpp` stay disarmed (they target a different binary;
-  `XC3_ARM_XC3_MAIN_SITES` forces them and is only useful for A/B tests).
+- Handle the hook sites that have no code yet (frame step, scene targets, tutorial queue, spinlock); see
+  "Sites without a handler" in `docs/XC3-MAIN-SITES.md`. The `main`-relative hooks behind `XC3_ARM_XC3_MAIN_SITES` in
+  `xc3_boot.cpp` belong to other game builds.
 - Finish renaming internal identifiers that still carry a `301` suffix (`opus301.cpp`, `audio301.cpp`,
   `XC3_301_*` switches) in one mechanical pass, so the launcher, scripts and `launch.env` stay consistent.
 - Host the pinned nxrecomp tarball referenced by `tools/setup/deps.lock.json` under this project's own releases

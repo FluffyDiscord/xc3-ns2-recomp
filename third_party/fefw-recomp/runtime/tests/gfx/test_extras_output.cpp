@@ -1004,8 +1004,20 @@ NXTEST(hdr10_ui_brightness) {
     }
 }
 
-// The game's kept highlights (src_encoded): a float source with display-encoded values above 1 is decoded (sRGB up to 1, a 2.2 power above),
-// the part above paper white is fitted under highlight_ratio; below 1 nothing changes.
+// ITU-R BT.2390 EETF for a neutral light: PQ in, PQ out, from a 4000 nits source (less when its knee would be under paper white) to peak_nits.
+double rolled_off_nits(double nits, double paper_nits, double peak_nits) {
+    const double display_top = hdr::pq_oetf(static_cast<float>(peak_nits));
+    const double white_kept = 3.0 * display_top - 2.0 * hdr::pq_oetf(static_cast<float>(paper_nits));   // the knee is not under paper white
+    const double source_top = std::max(std::min<double>(hdr::pq_oetf(4000.0f), white_kept), display_top), top = display_top / source_top, knee = 1.5 * top - 0.5;
+    const double x = std::min(hdr::pq_oetf(static_cast<float>(nits)) / source_top, 1.0);
+    if (x <= knee) return nits;
+    const double t = (x - knee) / (1.0 - knee), t2 = t * t, t3 = t2 * t;
+    const double y = (2 * t3 - 3 * t2 + 1) * knee + (t3 - 2 * t2 + t) * (1 - knee) + (3 * t2 - 2 * t3) * top;
+    return hdr::pq_eotf(static_cast<float>(y * source_top));
+}
+
+// The game's kept highlights (src_encoded): a float source with display-encoded values above 1, decoded with the curve it was made for and
+// fitted to the peak with the BT.2390 roll-off.
 NXTEST(hdr10_kept_highlights) {
     Rig r;
     Teardown td{r};
@@ -1023,30 +1035,29 @@ NXTEST(hdr10_kept_highlights) {
                           })));
     REQUIRE(make_dst(r, VK_FORMAT_A2B10G10R10_UNORM_PACK32, 8, 8, 4));
     auto srgb = [](double e) { return e <= 0.04045 ? e / 12.92 : std::pow((e + 0.055) / 1.055, 2.4); };
-    struct Case { float ratio; bool clip, deband; };
-    for (const Case c : {Case{3.0f, false, false}, Case{1.0f, false, false}, Case{5.0f, false, false}, Case{5.0f, true, false}, Case{5.0f, false, true}}) {
-        const float ratio = c.ratio;
+    struct Case { float peak; bool deband, power_22; float contrast; };
+    for (const Case c : {Case{600.0f, false, true, 0.0f}, Case{400.0f, false, true, 0.0f}, Case{1000.0f, false, true, 0.0f}, Case{1000.0f, false, false, 0.0f},
+                         Case{1000.0f, false, true, 0.6f}, Case{1000.0f, true, true, 0.0f}, Case{5000.0f, false, true, 0.0f}}) {
         hdr::OutputParams p = base_params(r, 8, 8);
         p.out = hdr::OutputKind::Hdr10;
         p.src_linear = true;
         p.src_encoded = true;
-        p.highlight_ratio = ratio;
-        p.clip_encoded = c.clip;
+        p.src_power_22 = c.power_22;
+        p.highlight_contrast = c.contrast;
         p.deband = c.deband;   // its noise must leave the highlights above white alone
         p.paper_white_nits = 200.0f;
-        p.peak_nits = 1000.0f;
+        p.peak_nits = c.peak;
         std::vector<uint8_t> got;
         CHECK_EQ(run_pass(r, p, &got), 2);
         std::vector<float> lin;
         REQUIRE(hdr::decode_hdr_capture(hdr::CaptureFormat::A2B10G10R10, got.data(), 8, 8, 200.0f, &lin, nullptr, nullptr, nullptr));
         for (uint32_t x = 0; x < 8; ++x) {
-            double want = c.clip ? srgb(std::min(enc[x], 1.0f)) : enc[x] <= 1.0f ? srgb(enc[x]) : std::pow(enc[x], 2.2);
-            if (want > 1.0) {
-                const double a = std::max(ratio - 1.0, 1e-4);
-                want = 1.0 + a * (1.0 - std::exp(-(want - 1.0) / a));
-            }
+            const double light = !c.power_22 && enc[x] <= 1.0f ? srgb(enc[x]) : std::pow(enc[x], 2.2);
+            const double stops = light > 0.25 ? std::log2(light / 0.25) : 0.0;
+            const double lifted = light * std::exp2(c.contrast * stops * stops / (stops + 0.5));
+            const double want = rolled_off_nits(lifted * 200.0, 200.0, c.peak) / 200.0;
             const double g = lin[(3 * 8 + x) * 3 + 1];
-            std::printf("    ratio %.1f, clip %d, deband %d, encoded %.2f: %.4f (want %.4f)\n", ratio, c.clip ? 1 : 0, c.deband ? 1 : 0, enc[x], g, want);
+            std::printf("    peak %.0f, deband %d, power %d, contrast %.1f, encoded %.2f: %.4f (want %.4f)\n", c.peak, c.deband ? 1 : 0, c.power_22 ? 1 : 0, c.contrast, enc[x], g, want);
             CHECK(close_to(g, want, 0.02, c.deband ? 0.01 : 0.003));
         }
     }

@@ -5,6 +5,7 @@
 #   pwsh tools\build\build-release.ps1                       # everything, into xc3\build\release
 #   pwsh tools\build\build-release.ps1 -SkipDll              # only compile the lift and link the exe
 #   pwsh tools\build\build-release.ps1 -Zig D:\zig\zig.exe -Jobs 6
+#   pwsh tools\build\build-release.ps1 -Cpu native           # DLL and exe for this PC's processor only
 #
 # The lift has to exist first (tools\build\build.ps1). Nothing from the game is in the DLL; nothing from the
 # runtime is in the exe. Upstream ships the same arrangement as fefw_rt.dll + fefw.exe.
@@ -18,7 +19,7 @@ param(
     [switch]$SkipExe,
     [switch]$SkipHarness,
     [switch]$SkipPython,
-    [ValidateSet('auto', 'fma', 'compat')][string]$Cpu = 'auto'
+    [ValidateSet('auto', 'fma', 'compat', 'native')][string]$Cpu = 'auto'
 )
 $ErrorActionPreference = 'Stop'
 $root = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'xc3'   # tools\build -> the checkout's xc3
@@ -111,6 +112,7 @@ if (-not $SkipDll) {
     # beside the exe so the tree can actually start.
     if ($ffmpeg) { $cfg += '-DNXRT_FFMPEG_DIR=' + $ffmpeg.Replace('\', '/') }
     else { Write-Warning 'FFmpeg not found: this build has no hardware film decoder' }
+    $cfg += '-DNXRT_CPU=' + $(if ($Cpu -eq 'native') { 'native' } else { 'x86-64-v2' })
     & cmake @cfg 2>&1 | ForEach-Object { if ($_ -match 'error|Error') { Write-Host "  $_" } }
     if ($LASTEXITCODE -ne 0) { throw 'the release project could not be configured' }
     & cmake --build $DllBuildDir --target xc3_rt 2>&1 | ForEach-Object { if ($_ -match 'error|Linking|undefined') { Write-Host "  $_" } }
@@ -194,6 +196,7 @@ $objRoot = Join-Path $root 'build\release\obj-zig'
 $variants = @{
     fma    = @{ mcpu = 'x86_64+cx16+fma';          needs = @('cx16', 'sse4_2', 'avx', 'fma') }
     compat = @{ mcpu = 'x86_64+cx16+sse4_2+popcnt'; needs = @('cx16', 'sse4_2', 'popcnt') }
+    native = @{ mcpu = 'native';                    needs = @() }
 }
 function Get-HostCpuFeatures {
     try {
@@ -214,6 +217,7 @@ if ($Cpu -eq 'auto') {
     elseif (@($variants.fma.needs | Where-Object { $feats -notcontains $_ }).Count -eq 0) { $Cpu = 'fma' }
     else { $Cpu = 'compat' }
 }
+if ($Cpu -ne 'fma') { $objRoot += "-$Cpu" }      # objects of one variant are never linked into another
 $missing = @($variants[$Cpu].needs | Where-Object { $feats -and $feats -notcontains $_ })
 Write-Host ("cpu: {0} (-mcpu={1}){2}" -f $Cpu, $variants[$Cpu].mcpu,
     $(if ($missing.Count) { ': this processor lacks ' + ($missing -join ', ') } else { '' }))
@@ -221,6 +225,7 @@ Write-Host ("cpu: {0} (-mcpu={1}){2}" -f $Cpu, $variants[$Cpu].mcpu,
 $flags = @('-target', 'x86_64-windows-gnu', "-mcpu=$($variants[$Cpu].mcpu)", '-std=c++20', '-O1', '-w',
            '-fno-exceptions', '-fno-rtti', '-fno-strict-aliasing', '-ffp-contract=off', '-fno-math-errno',
            '-fno-threadsafe-statics', '-DNX_INLINE_INDIRECT')
+$headersTime = (Get-ChildItem $inc -Recurse -File | Measure-Object LastWriteTime -Maximum).Maximum
 $todo = @()
 foreach ($m in $modules) {
     $dir = Join-Path $LiftDir $m
@@ -229,7 +234,8 @@ foreach ($m in $modules) {
     New-Item -ItemType Directory -Force -Path $od | Out-Null
     foreach ($s in Get-ChildItem $dir -Filter '*.cpp') {
         $o = Join-Path $od ($s.BaseName + '.o')
-        if ((Test-Path $o) -and ((Get-Item $o).LastWriteTime -gt $s.LastWriteTime)) { continue }
+        $newestInput = ($s.LastWriteTime, $headersTime | Measure-Object -Maximum).Maximum
+        if ((Test-Path $o) -and ((Get-Item $o).LastWriteTime -gt $newestInput)) { continue }
         $todo += [pscustomobject]@{ Src = $s.FullName; Obj = $o; Dir = $dir }
     }
 }

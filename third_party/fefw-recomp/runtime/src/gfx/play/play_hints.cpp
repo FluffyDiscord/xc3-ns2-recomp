@@ -50,21 +50,21 @@ SliderHint hint_peak(double nits) {
 }
 
 SliderHint hint_paper_white(double nits) {
-    if (nits <= 0) return tag("from Windows", "取自 Windows");
+    if (nits <= 0) return tag("203 nits", "203 尼特");
     if (nits < 120) return tag("dark room", "暗室");
     if (nits <= 260) return tag("typical", "常用");
     return tag("bright room", "明亮房间");
 }
 
 SliderHint hint_boost(double v) {
-    if (v < 0.05) return tag("SDR look", "SDR 观感");
+    if (v < 0.05) return tag("like Accurate", "与「准确」相同");
     if (v < 0.5) return tag("gentle", "柔和");
     if (v <= 1.05) return tag("strong", "强烈");
     return tag("very strong", "非常强烈");
 }
 
 SliderHint hint_ui_white(double nits, double paper_nits) {
-    if (nits <= 0) return tag("same as paper white", "与纸白相同");
+    if (nits <= 0) return tag("from Windows", "取自 Windows");
     if (paper_nits > 0 && nits < paper_nits * 0.9) return tag("dimmer than the game", "比画面暗");
     if (paper_nits > 0 && nits > paper_nits * 1.1) return tag("brighter than the game", "比画面亮");
     return tag("about paper white", "约等于纸白");

@@ -17,6 +17,9 @@
 
 namespace nxrt::nvn::be {
 
+// Which destination pixels a pass draws. The two by alpha keep what the destination holds and leave its alpha as it is.
+enum class PresentWhere { Everywhere, AlphaSet, AlphaClear };
+
 class PresentPass {
 public:
     PresentPass() = default;
@@ -25,7 +28,7 @@ public:
     PresentPass& operator=(const PresentPass&) = delete;
 
     // color_format: the format of the destination images (the renderer's format()). Returns false on a Vulkan error (logged).
-    bool init(gfx::Device& dev, VkFormat color_format);
+    bool init(gfx::Device& dev, VkFormat color_format, PresentWhere where = PresentWhere::Everywhere);
     // Destroys the pipeline, samplers and descriptor pool. Call before the device is destroyed (the destructor calls it too).
     void shutdown();
     bool initialised() const { return dev_ != nullptr; }
@@ -51,6 +54,7 @@ private:
     VkPipelineLayout layout_ = VK_NULL_HANDLE;
     VkPipeline pipeline_ = VK_NULL_HANDLE;
     bool flip_y_ = false;
+    PresentWhere where_ = PresentWhere::Everywhere;
 };
 
 }  // namespace nxrt::nvn::be

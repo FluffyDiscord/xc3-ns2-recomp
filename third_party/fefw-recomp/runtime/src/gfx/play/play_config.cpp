@@ -486,6 +486,7 @@ bool apply_fixed(Sec sec, const std::string& k, const std::string& v, Settings* 
                 return true;
             }
             if (k == "lod_bias") return set_real(-2.0, 2.0, &s->display.lod_bias);
+            if (k == "deband") return set_bool(&s->display.deband);
             if (k == "bloom") return set_bool(&s->display.bloom);
             if (k == "chromatic_aberration") return set_bool(&s->display.chromatic_aberration);
             if (k == "view_distance") return set_real(1.0, 4.0, &s->display.view_distance);
@@ -997,6 +998,7 @@ std::string format_settings(const Settings& s) {
     kv("dynamic_resolution", flag(s.display.dynamic_resolution));
     kv("anisotropy", std::to_string(s.display.anisotropy));
     kv("lod_bias", num_exact(s.display.lod_bias));
+    kv("deband", flag(s.display.deband));
     kv("bloom", flag(s.display.bloom));
     kv("chromatic_aberration", flag(s.display.chromatic_aberration));
     kv("quality_preset", s.display.quality_preset);

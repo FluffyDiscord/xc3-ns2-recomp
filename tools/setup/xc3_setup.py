@@ -404,7 +404,7 @@ def prepare_patched_exefs(r, repo, install):
     patch_mod = repo / "tools" / "mods" / "exefs_patch.py"
     patched_dir = install / "build" / "exefs-patched"
     applied_file = install / "build" / "m3_applied.json"
-    if not vanilla.is_dir() or not mods_dir.is_dir() or not patch_mod.is_file():
+    if not vanilla.is_dir() or not patch_mod.is_file():
         return vanilla
 
     import importlib.util
@@ -414,8 +414,24 @@ def prepare_patched_exefs(r, repo, install):
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
 
+    # The game's own patches (the ultrawide UI fit, issue #7): under every mod, and with or without a mods folder.
+    builtin = []
+    builtin_mod = repo / "tools" / "mods" / "xc3_builtin_patches.py"
+    main_nso = vanilla / "main"
+    bspec = importlib.util.spec_from_file_location("xc3_builtin_patches", builtin_mod) if builtin_mod.is_file() else None
+    if bspec is not None and bspec.loader is not None and main_nso.is_file():
+        bmod = importlib.util.module_from_spec(bspec)
+        bspec.loader.exec_module(bmod)
+        try:
+            image = mod.nso_image(main_nso.read_bytes())
+        except (OSError, ValueError):
+            image = None
+        builtin, note = bmod.builtin_patches(mod.read_nso_build_id(main_nso), image)
+        r.log("  m3: " + note)
+
     ini_path = install / "nxrt.ini"
-    state = mod.apply_exefs_patches(vanilla, patched_dir, mods_dir, ini_path=ini_path if ini_path.is_file() else None, dry_run=r.dry)
+    state = mod.apply_exefs_patches(vanilla, patched_dir, mods_dir, ini_path=ini_path if ini_path.is_file() else None, dry_run=r.dry,
+                                    builtin=builtin)
     prev = {}
     if applied_file.is_file():
         try:
@@ -1232,6 +1248,12 @@ def lift_inputs_hash(repo, exefs_dir):
     return {"tool": tool_hash, "modules": mods}
 
 
+def lift_headers_hash(repo):
+    """Content hash of the headers the lifted code includes."""
+    inc = Path(repo) / "third_party" / "nxrecomp" / "recomp" / "include"
+    return _hash_named_files([(f.relative_to(inc).as_posix(), f) for f in sorted(inc.rglob("*.h"))])
+
+
 def link_inputs_hash(repo, install, rtlib, lift_state, cpu_var):
     """Content hash governing whether xc3_boot.exe must be relinked."""
     repo = Path(repo)
@@ -1247,6 +1269,7 @@ def link_inputs_hash(repo, install, rtlib, lift_state, cpu_var):
         "cpu": cpu_var,
         "stub": _hash_named_files(pairs),
         "lift": lift_state,
+        "headers": lift_headers_hash(repo),
     }
     return _sha256_bytes(json.dumps(payload, sort_keys=True).encode("utf-8"))
 
@@ -1821,13 +1844,16 @@ def step_link_package(r, repo, install, zig, rtlib, jobs):
     srcs = sorted(lift.glob("*/*.cpp"))
     if not srcs:
         return r.end_step("link", started, False, "nothing was lifted")
+    headers_stamp = obj / "headers.sha256"
+    headers_hash = lift_headers_hash(repo)
+    has_current_headers = headers_stamp.is_file() and headers_stamp.read_text(encoding="ascii") == headers_hash
     objs = []
     todo = []
     for s in srcs:
         o = obj / s.parent.name / (s.stem + ".o")
         o.parent.mkdir(parents=True, exist_ok=True)
         objs.append(o)
-        if not o.is_file() or o.stat().st_mtime < s.stat().st_mtime:
+        if not has_current_headers or not o.is_file() or o.stat().st_mtime < s.stat().st_mtime:
             todo.append((s, o))
     if todo:
         n = jobs if jobs > 0 else max(2, (os.cpu_count() or 4) - 1)
@@ -1854,7 +1880,7 @@ def step_link_package(r, repo, install, zig, rtlib, jobs):
             if not pch_hdr.is_file() or pch_hdr.read_text(encoding="utf-8") != want_hdr:
                 pch_hdr.write_text(want_hdr, encoding="utf-8", newline="\n")
             deps_mtime = max(funcs_h.stat().st_mtime, cxx_mtime)
-            if pch_out.is_file() and pch_out.stat().st_mtime >= deps_mtime:
+            if has_current_headers and pch_out.is_file() and pch_out.stat().st_mtime >= deps_mtime:
                 pch_map[mod_name] = pch_out
             else:
                 pch_jobs.append((mod_name, mod_dir, pch_hdr, pch_out))
@@ -1892,6 +1918,8 @@ def step_link_package(r, repo, install, zig, rtlib, jobs):
                     r.log("  %s failed: %s" % (s.name, err.strip()[:300]))
                     return r.end_step("link", started, False, "compiling %s failed" % s.name)
         r.log("  compiled %d file(s)" % len(todo))
+        if not r.dry:
+            headers_stamp.write_text(headers_hash, encoding="ascii")
     rsp = obj / "objects.rsp"
     if not r.dry:
         obj.mkdir(parents=True, exist_ok=True)
@@ -2143,8 +2171,6 @@ GAME_ENV = {
     # its own (PREFILL_LANGUAGE) so the run stays the same on every machine.
     "NXRT_IPC_STUB_RESULT": "0",
     "NXRT_MEMORY_LIMIT_GB": "24",
-    "NXRT_XC3_FPS": "60",
-    "NXRT_NVN_PRESENT_INTERVAL_HZ": "60",
     "NXRT_NVN_QUAD_SPLIT": "16",
     # The light list's registration mask is derived after every list draw ([nvn] earlyz_mask, on by default) but only
     # for the shaders in [nvn] earlyz_fs, whose default is the eleven of the old list. The game's list now has more,

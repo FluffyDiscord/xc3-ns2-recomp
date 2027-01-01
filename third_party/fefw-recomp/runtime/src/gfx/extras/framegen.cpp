@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Frame generation (framegen.h, notes/framegen.md): DLSS-G through Streamline, or FSR 3 (framegen_ffx.cpp).
+// Frame generation (framegen.h, notes/framegen.md): DLSS (framegen_dlss.cpp) or FSR 3 (framegen_ffx.cpp).
 #include "extras/framegen.h"
+#include "extras/framegen_dlss.h"
 #include "extras/framegen_ffx.h"
+#include "extras/framewarp.h"
 #include "extras/temporal.h"
 
 #include <windows.h>
@@ -21,43 +23,30 @@
 
 #include "../../../third_party/nvidia_streamline/include/sl.h"
 #include "../../../third_party/nvidia_streamline/include/sl_consts.h"
-#include "../../../third_party/nvidia_streamline/include/sl_dlss_g.h"
 #include "../../../third_party/nvidia_streamline/include/sl_pcl.h"
-#include "../../../third_party/nvidia_streamline/include/sl_reflex.h"
 
 namespace nxrt::extras {
 namespace {
 
 constexpr const char* kTag = "framegen";
 
-// DLSS-G reads viewport 0 at present (ProgrammingGuideDLSS_G, tagging checklist).
-// SR uses a separate viewport so its unflipped inputs/constants cannot replace ours.
-
 int fg_setting() {
     static const int v = [] {
         std::string m = config_get_str("dlss", "frame_gen", "0");
         for (char& c : m) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         if (m == "1" || m == "dlss" || m == "dlssg" || m == "on") return 1;
-        if (m == "2") return 2;
         if (m == "3" || m == "fsr3" || m == "fsr") return 3;
+        if (m == "framewarp" || m == "warp") return 4;   // NVIDIA Frame Warp instead of frame generation (framewarp.cpp)
         if (m != "0" && m != "off" && !m.empty()) NXLOG_W(kTag, "[dlss] frame_gen = %s is not known: off", m.c_str());
         return 0;
     }();
     return v;
 }
-bool dlss_fg() { return fg_setting() == 1 || fg_setting() == 2; }
+bool dlss_fg() { return fg_setting() == 1; }
 
 struct Fns {
     PFun_slGetNewFrameToken* token = nullptr;
-    PFun_slSetConstants* constants = nullptr;
-    PFun_slSetTagForFrame* tag = nullptr;
     PFun_slGetFeatureFunction* feature_fn = nullptr;
-    PFun_slIsFeatureSupported* supported = nullptr;
-    PFun_slDLSSGSetOptions* fg_set = nullptr;
-    PFun_slDLSSGGetState* fg_get = nullptr;
-    PFun_slReflexSetOptions* reflex_set = nullptr;
-    PFun_slReflexSleep* reflex_sleep = nullptr;
-    PFun_slReflexGetState* reflex_get = nullptr;
     PFun_slPCLSetMarker* marker = nullptr;
 };
 
@@ -68,19 +57,14 @@ struct Pair {
 
 struct State {
     bool tried = false, base = false;   // base: the core functions (frame tokens)
-    bool markers = false;               // Reflex and PCL loaded
-    bool fg_tried = false;
-    bool fg = false;                    // DLSS-G usable
+    bool markers = false;               // PCL loaded
     Fns f;
     gfx::Device* dev = nullptr;
     uint32_t index = 1;
-    uint32_t sr_index = 0;              // the index DLSS SR last set constants for
     bool open = false;
-    bool inputs = false;                // this frame's depth and motion were tagged
+    bool inputs = false;                // this frame's depth and motion were copied
     int streak = 0;
     bool on = false;
-    int32_t rect[4] = {};
-    VkExtent2D bb = {};
     // One slot per frame that can be in flight, plus the one being recorded: with two slots a frame whose depth and motion the GPU
     // had not finished reading could have them overwritten by the next one. [gfx] frames_in_flight is 1..3, so the count is 3 by
     // default and 4 when it is 3 (the extra pair of images is only allocated if that slot is actually used).
@@ -89,14 +73,13 @@ struct State {
     uint32_t cur = 0;
     std::vector<std::pair<uint32_t, gfx::Image>> retired;
     uint64_t t0 = 0;
-    uint32_t n_game = 0, n_shown = 0, n_on = 0, n_extra_inputs = 0, n_extra_sr = 0;
-    uint32_t status = 0;
-    uint32_t min_dimension = 0;
+    uint32_t n_game = 0, n_on = 0, n_extra_inputs = 0;
+    DlssFgInputs dlss;                  // DLSS: this frame's inputs, used when its picture is finished
     FfxFgFrame ffx;                     // FSR 3: this frame's inputs, used at the present
     VkImage ffx_hudless = VK_NULL_HANDLE;
     uint64_t last_present_ns = 0, ffx_count0 = 0;
     uint64_t hud_t0 = 0, hud_ffx0 = 0;
-    uint32_t hud_n_game = 0, hud_n_shown = 0;
+    uint32_t hud_n_game = 0;
 };
 State& st() {
     static State s;
@@ -120,14 +103,11 @@ void publish_hud_state(bool available, bool active) {
 void reset_fg_windows(State& s) {
     s.t0 = 0;
     s.ffx_count0 = 0;
-    s.n_game = s.n_shown = s.n_on = s.n_extra_inputs = s.n_extra_sr = 0;
+    s.n_game = s.n_on = s.n_extra_inputs = 0;
     s.hud_t0 = 0;
     s.hud_ffx0 = 0;
-    s.hud_n_game = s.hud_n_shown = 0;
+    s.hud_n_game = 0;
 }
-std::atomic<int> g_api_error{0};
-
-void on_api_error(const sl::APIError& e) { g_api_error.store(static_cast<int>(e.vkRes), std::memory_order_relaxed); }
 
 template <class T>
 bool feature_fn(State& s, sl::Feature feat, const char* name, T*& out) {
@@ -145,37 +125,21 @@ bool base_init() {
     if (s.tried) return s.base;
     s.tried = true;
     s.f.token = reinterpret_cast<PFun_slGetNewFrameToken*>(streamline_proc("slGetNewFrameToken"));
-    s.f.constants = reinterpret_cast<PFun_slSetConstants*>(streamline_proc("slSetConstants"));
-    s.f.tag = reinterpret_cast<PFun_slSetTagForFrame*>(streamline_proc("slSetTagForFrame"));
     s.f.feature_fn = reinterpret_cast<PFun_slGetFeatureFunction*>(streamline_proc("slGetFeatureFunction"));
-    s.f.supported = reinterpret_cast<PFun_slIsFeatureSupported*>(streamline_proc("slIsFeatureSupported"));
-    s.base = s.f.token && s.f.constants && s.f.tag && s.f.feature_fn && s.f.supported;
+    s.base = s.f.token && s.f.feature_fn;
     if (!s.base) return s.base;
     // The PCL markers tell Streamline that a present happened. They are NOT a frame-generation feature: without them
     // slEvaluateFeature refuses with "presentCommon() was not observed" and the upscaler silently falls back to TAAU,
-    // which is why DLSS never turned on with frame generation off (issue #121). They used to load only on the
-    // frame-generation path below.
+    // which is why DLSS never turned on with frame generation off (issue #121).
     s.markers = feature_fn(s, sl::kFeaturePCL, "slPCLSetMarker", s.f.marker);
     if (!s.markers) NXLOG_W(kTag, "slPCLSetMarker not available: DLSS will refuse with 'presentCommon was not observed'");
-    if (!dlss_fg() || !streamline_framegen_available()) return s.base;
-    if (feature_fn(s, sl::kFeatureReflex, "slReflexSetOptions", s.f.reflex_set) && feature_fn(s, sl::kFeatureReflex, "slReflexSleep", s.f.reflex_sleep) &&
-        feature_fn(s, sl::kFeatureReflex, "slReflexGetState", s.f.reflex_get)) {
-        sl::ReflexOptions ro;
-        ro.mode = sl::ReflexMode::eLowLatency;
-        ro.frameLimitUs = 0;   // the runtime's limiter paces the game
-        const sl::Result r = s.f.reflex_set(ro);
-        if (r != sl::Result::eOk) NXLOG_W(kTag, "slReflexSetOptions failed (%d): frame generation off", static_cast<int>(r));
-        else NXLOG_I(kTag, "Reflex on (low latency), PCL markers from the render thread");
-    }
     return s.base;
 }
 
-// The frame token for this frame. With frame generation on the runtime owns the frame index; with DLSS alone the
-// token is the one Streamline hands out for the current frame - the same call temporal_dlss.cpp makes, so the markers
-// and the evaluation describe the same frame.
+// The frame token for this frame: the same call temporal_dlss.cpp makes, so the markers and the evaluation describe the same frame.
 bool current_token(State& s, sl::FrameToken*& t) {
     t = nullptr;
-    const sl::Result r = dlss_fg() ? s.f.token(t, &s.index) : s.f.token(t, nullptr);
+    const sl::Result r = s.f.token(t, nullptr);
     return r == sl::Result::eOk && t != nullptr;
 }
 
@@ -190,40 +154,12 @@ void open_frame(State& s) {
     if (!s.markers) return;
     sl::FrameToken* t = nullptr;
     if (!current_token(s, t)) return;
-    if (s.f.reflex_sleep) s.f.reflex_sleep(*t);   // Reflex is optional; the markers are not
     s.f.marker(sl::PCLMarker::eSimulationStart, *t);
     s.f.marker(sl::PCLMarker::eSimulationEnd, *t);
     s.f.marker(sl::PCLMarker::eRenderSubmitStart, *t);
 }
 
-bool fg_init(State& s, gfx::Device* dev) {
-    if (s.fg_tried) return s.fg;
-    s.fg_tried = true;
-    s.dev = dev;
-    if (!s.markers || !dev || !streamline_framegen_available()) return false;
-    sl::AdapterInfo ai;
-    ai.vkPhysicalDevice = reinterpret_cast<void*>(dev->physical());
-    const sl::Result sup = s.f.supported(sl::kFeatureDLSS_G, ai);
-    if (sup != sl::Result::eOk) {
-        NXLOG_W(kTag, "DLSS Frame Generation is not supported here (slIsFeatureSupported %d): off", static_cast<int>(sup));
-        return false;
-    }
-    if (!feature_fn(s, sl::kFeatureDLSS_G, "slDLSSGSetOptions", s.f.fg_set) || !feature_fn(s, sl::kFeatureDLSS_G, "slDLSSGGetState", s.f.fg_get)) return false;
-    sl::DLSSGState gs;
-    if (s.f.fg_get(sl::ViewportHandle(0u), gs, nullptr) != sl::Result::eOk) {
-        NXLOG_W(kTag, "DLSS-G state unavailable: frame generation off");
-        return false;
-    }
-    NXLOG_I(kTag, "DLSS Frame Generation available (status %u, at most %u generated frames, minimum size %u)%s", static_cast<unsigned>(gs.status),
-            gs.numFramesToGenerateMax, gs.minWidthOrHeight, fg_setting() == 2 ? ": kept off ([dlss] frame_gen = 2)" : "");
-    if (!gs.numFramesToGenerateMax) {
-        NXLOG_W(kTag, "DLSS-G reports no supported generated frames: using ordinary presentation");
-        return false;
-    }
-    s.min_dimension = gs.minWidthOrHeight;
-    s.fg = true;
-    return true;
-}
+NgxImage ngx_image(const gfx::Image& i) { return {i.image, i.view, i.format, i.extent.width, i.extent.height}; }
 
 bool ensure(State& s, gfx::Image& img, VkExtent2D e, VkFormat fmt, const char* name) {
     if (img.image && img.extent.width == e.width && img.extent.height == e.height) return true;
@@ -256,18 +192,6 @@ void barrier(VkCommandBuffer cb, const VkImageMemoryBarrier2* imgs, uint32_t n) 
     di.imageMemoryBarrierCount = n;
     di.pImageMemoryBarriers = imgs;
     vkCmdPipelineBarrier2(cb, &di);
-}
-
-sl::Resource resource(const gfx::Image& i) {
-    sl::Resource r(sl::ResourceType::eTex2d, reinterpret_cast<void*>(i.image), nullptr, reinterpret_cast<void*>(i.view),
-                   static_cast<uint32_t>(VK_IMAGE_LAYOUT_GENERAL));
-    r.width = i.extent.width;
-    r.height = i.extent.height;
-    r.nativeFormat = static_cast<uint32_t>(i.format);
-    r.mipLevels = 1;
-    r.arrayLayers = 1;
-    r.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    return r;
 }
 
 // 3 slots, or 4 when [gfx] frames_in_flight asks for the deepest queue (a slot per in-flight frame plus the one being recorded).
@@ -310,63 +234,36 @@ Pair* copy_inputs(State& s, VkCommandBuffer cb, const FramegenInputs& in) {
     return &p;
 }
 
-void set_mode(State& s, bool on) {
-    sl::DLSSGOptions o;
-    o.mode = on ? sl::DLSSGMode::eOn : sl::DLSSGMode::eOff;
-    o.numFramesToGenerate = 1;
-    o.flags = sl::DLSSGFlags::eRetainResourcesWhenOff;
-    o.queueParallelismMode = sl::DLSSGQueueParallelismMode::eBlockPresentingClientQueue;
-    o.onErrorCallback = &on_api_error;
-    const sl::Result r = s.f.fg_set(sl::ViewportHandle(0u), o);
-    if (r != sl::Result::eOk) {
-        NXLOG_E(kTag, "slDLSSGSetOptions failed (%d): frame generation off", static_cast<int>(r));
-        s.fg = false;
-        s.on = false;
-        return;
-    }
-    if (on != s.on) NXLOG_I(kTag, "frame generation %s at frame %u", on ? "on" : "off", s.index);
-    s.on = on;
-    publish_hud_state(s.fg, s.on);
-}
-
-void report(State& s) {
-    const uint64_t now = FrameLimiter::now_ns();
-    if (!s.t0) s.t0 = now;
-    if (now - s.t0 < 2000000000ull) return;
-    const double sec = static_cast<double>(now - s.t0) * 1e-9;
-    double lat = 0, gpu = 0;
-    int n = 0;
-    if (s.f.reflex_get) {
-        sl::ReflexState rs;
-        if (s.f.reflex_get(rs) == sl::Result::eOk) {
-            for (const sl::ReflexReport& r : rs.frameReport) {
-                if (!r.simStartTime || r.gpuRenderEndTime <= r.simStartTime || r.gpuRenderEndTime - r.simStartTime > 1000000) continue;
-                lat += static_cast<double>(r.gpuRenderEndTime - r.simStartTime);
-                gpu += r.gpuFrameTimeUs;
-                ++n;
-            }
+// The frame is over: its inputs are used up, images retired eight frames ago are free.
+void end_frame(State& s) {
+    for (size_t i = 0; i < s.retired.size();) {
+        if (s.index - s.retired[i].first > 8) {
+            s.dev->destroy_image(s.retired[i].second);
+            s.retired.erase(s.retired.begin() + static_cast<ptrdiff_t>(i));
+        } else {
+            ++i;
         }
     }
-    NXLOG_I(kTag, "%.1f game fps, %.1f shown fps, generation on %u of %u frames, status %u, last API error %d, Reflex sim start -> GPU end %.2f ms, GPU frame %.2f ms (%d frames)",
-            s.n_game / sec, s.n_shown / sec, s.n_on, s.n_game, s.status, g_api_error.load(), n ? lat / n * 1e-3 : 0.0, n ? gpu / n * 1e-3 : 0.0, n);
-    if (s.n_extra_inputs || s.n_extra_sr)
-        NXLOG_W(kTag, "%u frames had more than one DLSS evaluation (frame generation used the first one's inputs; DLSS SR moved to a new frame index %u times)",
-                s.n_extra_inputs, s.n_extra_sr);
-    s.t0 = now;
-    s.n_game = s.n_shown = s.n_on = s.n_extra_inputs = s.n_extra_sr = 0;
+    ++s.index;
+    s.open = false;
+    s.inputs = false;
+    s.dlss = DlssFgInputs();
+    s.ffx = FfxFgFrame();
+    s.ffx_hudless = VK_NULL_HANDLE;
 }
 
 }  // namespace
 
 int framegen_mode() { return fg_setting(); }
-bool framegen_requested() { return fg_setting() != 0; }
+bool framegen_requested() { return fg_setting() != 0 && fg_setting() != 4; }
+bool framewarp_requested() { return fg_setting() == 4; }
 bool framegen_dlss() { return dlss_fg(); }
-bool framegen_running() { return fg_setting() == 3 ? ffx_fg_present_count() > 0 || st().fg : st().fg; }
+bool framegen_running() { return fg_setting() == 3 ? ffx_fg_present_count() > 0 : dlss_fg_ready(); }
 FramegenTelemetry framegen_telemetry() {
     const TelemetryAtomic& a = tel();
     FramegenTelemetry r;
     r.mode = fg_setting();
-    r.requested = r.mode != 0;
+    r.requested = framegen_requested();
     r.available = a.available.load(std::memory_order_relaxed);
     r.active = a.active.load(std::memory_order_relaxed);
     r.game_fps = a.game_fps.load(std::memory_order_relaxed);
@@ -376,18 +273,8 @@ FramegenTelemetry framegen_telemetry() {
 
 void* sl_frame_token() {
     if (!temporal_dlss_started() || !base_init()) return nullptr;
-    State& s = st();
     sl::FrameToken* t = nullptr;
-    if (!dlss_fg()) return s.f.token(t, nullptr) == sl::Result::eOk ? t : nullptr;
-    if (s.sr_index == s.index) {
-        ++s.n_extra_sr;
-        ++s.index;
-        s.open = false;
-        s.inputs = false;
-        open_frame(s);
-    }
-    s.sr_index = s.index;
-    return s.f.token(t, &s.index) == sl::Result::eOk ? t : nullptr;
+    return current_token(st(), t) ? t : nullptr;
 }
 
 void framegen_inputs(void* gfx_device, VkCommandBuffer cb, const FramegenInputs& in) {
@@ -416,84 +303,56 @@ void framegen_inputs(void* gfx_device, VkCommandBuffer cb, const FramegenInputs&
         }
         return;
     }
-    if (!dlss_fg() || !temporal_dlss_started() || !base_init()) return;
-    if (!fg_init(s, static_cast<gfx::Device*>(gfx_device)) || !in.depth || !in.motion || !in.size.width || !in.size.height) return;
-    open_frame(s);
+    if (!dlss_fg_ready() || !in.depth || !in.motion || !in.size.width || !in.size.height) return;
+    s.dev = static_cast<gfx::Device*>(gfx_device);
     if (s.inputs) {
         ++s.n_extra_inputs;
         return;
     }
     Pair* p = copy_inputs(s, cb, in);
     if (!p) return;
-    const int32_t w = static_cast<int32_t>(in.size.width), h = static_cast<int32_t>(in.size.height);
-
-
-
-    sl::FrameToken* t = nullptr;
-    if (s.f.token(t, &s.index) != sl::Result::eOk || !t) return;
     const float fy = in.flip_y ? -1.0f : 1.0f;
-    sl::Constants c;
-    sl::float4x4 id;
-    for (int i = 0; i < 4; ++i) id.row[i] = sl::float4(i == 0, i == 1, i == 2, i == 3);
-    c.cameraViewToClip = c.clipToCameraView = c.clipToLensClip = c.clipToPrevClip = c.prevClipToClip = id;
-    c.jitterOffset = sl::float2(in.jitter_px[0], in.jitter_px[1] * fy);
-    c.mvecScale = sl::float2(1.0f, fy);
-    c.cameraPinholeOffset = sl::float2(0.0f, 0.0f);
-    c.cameraPos = sl::float3(0.0f, 0.0f, 0.0f);
-    c.cameraUp = sl::float3(0.0f, 1.0f, 0.0f);
-    c.cameraRight = sl::float3(1.0f, 0.0f, 0.0f);
-    c.cameraFwd = sl::float3(0.0f, 0.0f, 1.0f);
-    c.cameraNear = 0.1f;
-    c.cameraFar = 1000.0f;
-    c.cameraFOV = 1.0f;
-    c.cameraAspectRatio = static_cast<float>(w) / static_cast<float>(h);
-    c.depthInverted = in.depth_inverted ? sl::Boolean::eTrue : sl::Boolean::eFalse;
-    c.cameraMotionIncluded = sl::Boolean::eTrue;
-    c.motionVectors3D = sl::Boolean::eFalse;
-    c.reset = in.reset ? sl::Boolean::eTrue : sl::Boolean::eFalse;
-    c.motionVectorsJittered = sl::Boolean::eFalse;
-    const sl::ViewportHandle vp(0u);
-    sl::Result r = s.f.constants(c, *t, vp);
-    if (r != sl::Result::eOk) {
-        NXLOG_E(kTag, "slSetConstants failed (%d)", static_cast<int>(r));
-        return;
-    }
-    sl::Resource dep = resource(p->depth), mv = resource(p->motion);
-    const sl::Extent ext{0, 0, in.size.width, in.size.height};
-    sl::ResourceTag tags[2] = {sl::ResourceTag(&dep, sl::kBufferTypeDepth, sl::ResourceLifecycle::eValidUntilPresent, &ext),
-                               sl::ResourceTag(&mv, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eValidUntilPresent, &ext)};
-    r = s.f.tag(*t, vp, tags, 2, reinterpret_cast<sl::CommandBuffer*>(cb));
-    if (r != sl::Result::eOk) {
-        NXLOG_E(kTag, "slSetTagForFrame failed (%d)", static_cast<int>(r));
-        return;
-    }
+    s.dlss.depth = ngx_image(p->depth);
+    s.dlss.motion = ngx_image(p->motion);
+    s.dlss.jitter_px[0] = in.jitter_px[0];
+    s.dlss.jitter_px[1] = in.jitter_px[1] * fy;
+    s.dlss.motion_to_px[0] = static_cast<float>(in.size.width);
+    s.dlss.motion_to_px[1] = static_cast<float>(in.size.height) * fy;
+    s.dlss.depth_inverted = in.depth_inverted;
+    s.dlss.reset = in.reset;
     s.inputs = true;
 }
 
-void framegen_hudless(VkCommandBuffer cb, VkImage image, VkImageView view, VkFormat format, VkExtent2D size) {
+void framegen_hudless(VkImage image, VkImageView view, VkFormat format, VkExtent2D size) {
     State& s = st();
-    if (fg_setting() == 3) {
-        if (s.inputs) s.ffx_hudless = image;
-        return;
+    if (!s.inputs) return;
+    if (fg_setting() == 3) s.ffx_hudless = image;
+    else s.dlss.hudless = NgxImage{image, view, format, size.width, size.height};
+}
+
+bool framegen_dlss_generate(VkCommandBuffer cb, const NgxImage& picture, const NgxImage& output, bool hdr) {
+    State& s = st();
+    const bool have_inputs = s.inputs;
+    DlssFgInputs in = s.dlss;
+    end_frame(s);
+    if (!have_inputs) {
+        s.streak = 0;
+        return false;
     }
-    if (!s.fg || !s.inputs || !image) return;
-    sl::FrameToken* t = nullptr;
-    if (s.f.token(t, &s.index) != sl::Result::eOk || !t) return;
-    sl::Resource r(sl::ResourceType::eTex2d, reinterpret_cast<void*>(image), nullptr, reinterpret_cast<void*>(view), static_cast<uint32_t>(VK_IMAGE_LAYOUT_GENERAL));
-    r.width = size.width;
-    r.height = size.height;
-    r.nativeFormat = static_cast<uint32_t>(format);
-    r.mipLevels = 1;
-    r.arrayLayers = 1;
-    r.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-    const sl::Extent ext{0, 0, size.width, size.height};
-    sl::ResourceTag tag(&r, sl::kBufferTypeHUDLessColor, sl::ResourceLifecycle::eValidUntilPresent, &ext);
-    const sl::Result res = s.f.tag(*t, sl::ViewportHandle(0u), &tag, 1, reinterpret_cast<sl::CommandBuffer*>(cb));
-    static bool told = false;
-    if (res != sl::Result::eOk && !told) {
-        told = true;
-        NXLOG_E(kTag, "HUD-less tag failed (%d)", static_cast<int>(res));
-    }
+    const bool follows = s.streak > 0 && !in.reset;
+    in.picture = picture;
+    in.output = output;
+    in.hdr = hdr;
+    in.reset = !follows;
+    const bool made = dlss_fg_evaluate(*s.dev, cb, in);
+    s.streak = made ? s.streak + 1 : 0;
+    return made && follows;   // after a reset NVIDIA's output is a copy of the picture
+}
+
+void framegen_dlss_shown(double game_fps, double shown_fps, bool generated) {
+    publish_hud_state(true, generated);
+    tel().game_fps.store(game_fps, std::memory_order_relaxed);
+    tel().shown_fps.store(shown_fps, std::memory_order_relaxed);
 }
 
 namespace {
@@ -548,26 +407,6 @@ void framegen_present_begin(VkCommandBuffer cb, VkExtent2D backbuffer, VkExtent2
     if (!temporal_dlss_started() || !base_init()) return;
     State& s = st();
     open_frame(s);   // the PCL markers below are what Streamline needs to accept the DLSS evaluation
-    if (s.fg) {
-        int32_t rect[4];
-        picture_rect(backbuffer, src, crop, keep_aspect, rect);
-        const bool want = s.inputs && !again && fg_setting() == 1 &&
-                          backbuffer.width >= s.min_dimension && backbuffer.height >= s.min_dimension;
-        s.streak = want ? s.streak + 1 : 0;
-        const bool on = want && s.streak >= 2;
-        const bool moved = backbuffer.width != s.bb.width || backbuffer.height != s.bb.height || !std::equal(rect, rect + 4, s.rect);
-        if (moved && s.on) set_mode(s, false);
-        s.bb = backbuffer;
-        std::copy(rect, rect + 4, s.rect);
-        if (on && (moved || !s.on)) set_mode(s, true);
-        else if (!on && s.on) set_mode(s, false);
-        if (s.on) {   // tag the full rect too, clearing any previous letterbox extent
-            sl::FrameToken* t = nullptr;
-            const sl::Extent sub{static_cast<uint32_t>(rect[1]), static_cast<uint32_t>(rect[0]), static_cast<uint32_t>(rect[2]), static_cast<uint32_t>(rect[3])};
-            sl::ResourceTag bt(nullptr, sl::kBufferTypeBackbuffer, sl::ResourceLifecycle::eValidUntilPresent, &sub);
-            if (s.f.token(t, &s.index) == sl::Result::eOk && t) s.f.tag(*t, sl::ViewportHandle(0u), &bt, 1, reinterpret_cast<sl::CommandBuffer*>(cb));
-        }
-    }
     if (s.markers) {
         marker(s, sl::PCLMarker::eRenderSubmitEnd);
         marker(s, sl::PCLMarker::ePresentStart);
@@ -619,68 +458,15 @@ void framegen_present_end() {
         if (!temporal_dlss_started() || !base_init()) return;
     }
     if (s.markers) marker(s, sl::PCLMarker::ePresentEnd);
-    if (s.fg) {
-        uint32_t shown = 0;
-        sl::DLSSGState gs;
-        if (s.f.fg_get(sl::ViewportHandle(0u), gs, nullptr) == sl::Result::eOk) {
-            shown = gs.numFramesActuallyPresented;   // report measured presents, never invent a frame
-            s.status = static_cast<uint32_t>(gs.status);
-        }
-        publish_hud_state(true, s.on);
-        const uint64_t now = FrameLimiter::now_ns();
-        if (!s.hud_t0) {
-            s.hud_t0 = now;
-            s.hud_n_game = s.hud_n_shown = 0;
-        } else {
-            ++s.hud_n_game;
-            s.hud_n_shown += shown;
-            if (now - s.hud_t0 >= 500000000ull) {
-                const double sec = static_cast<double>(now - s.hud_t0) * 1e-9;
-                TelemetryAtomic& t = tel();
-                t.game_fps.store(s.hud_n_game / sec, std::memory_order_relaxed);
-                t.shown_fps.store(s.hud_n_shown / sec, std::memory_order_relaxed);
-                s.hud_t0 = now;
-                s.hud_n_game = s.hud_n_shown = 0;
-            }
-        }
-        s.n_on += s.on ? 1 : 0;
-        ++s.n_game;
-        s.n_shown += shown;
-        report(s);
-    }
-    for (size_t i = 0; i < s.retired.size();) {
-        if (s.index - s.retired[i].first > 8) {
-            s.dev->destroy_image(s.retired[i].second);
-            s.retired.erase(s.retired.begin() + static_cast<ptrdiff_t>(i));
-        } else {
-            ++i;
-        }
-    }
-    ++s.index;
-    s.open = false;
-    s.inputs = false;
-    s.ffx = FfxFgFrame();
-    s.ffx_hudless = VK_NULL_HANDLE;
+    end_frame(s);
     open_frame(s);
 }
 
 void framegen_swapchain_reset() {
     State& s = st();
-    if (s.on && s.f.fg_set) set_mode(s, false);
-    if (s.fg && s.f.tag) {
-        sl::FrameToken* t = nullptr;
-        sl::ResourceTag tags[] = {
-            {nullptr, sl::kBufferTypeDepth, sl::ResourceLifecycle::eValidUntilPresent},
-            {nullptr, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eValidUntilPresent},
-            {nullptr, sl::kBufferTypeHUDLessColor, sl::ResourceLifecycle::eValidUntilPresent},
-            {nullptr, sl::kBufferTypeBackbuffer, sl::ResourceLifecycle::eValidUntilPresent}};
-        if (s.f.token(t, &s.index) == sl::Result::eOk && t)
-            s.f.tag(*t, sl::ViewportHandle(0u), tags, 4, nullptr);
-    }
     s.streak = 0;
     s.inputs = false;
     s.on = false;
-    s.bb = {};
     reset_fg_windows(s);
     publish_hud_state(tel().available.load(std::memory_order_relaxed), false);
 }

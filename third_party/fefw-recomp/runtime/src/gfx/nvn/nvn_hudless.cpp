@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 
+#include "extras/hdr_nvn.h"
 #include "nxrt/extras.h"
 #include "nxrt/log.h"
 
@@ -23,6 +24,8 @@ struct State {
     bool frame_failed = false;         // a capture failed this frame: no other draw of it is copied
     bool failed = false;               // the copy image could not be made: no more captures for want_always
     bool scene_drawn = false;          // true once the 3D scene upscaler wrote the window target this frame
+    bool scene_graded = false;         // true once the game's tone map drew this frame
+    bool shown_graded = false;         // the same for the last picture presented (kept for repeated presents)
     bool pillarbox_cleared = false;    // true once left/right ultrawide strips were cleared this frame
     uint64_t captures = 0;
 };
@@ -106,6 +109,8 @@ bool hudless_candidate(Texture* t, bool blended) {
 bool hudless_is_window_texture(Texture* t) { return is_window_texture(st(), t); }
 void hudless_note_scene_drawn() { st().scene_drawn = true; }
 bool hudless_scene_drawn_this_frame() { return st().scene_drawn; }
+void hudless_note_graded_scene() { st().scene_graded = true; }
+bool hudless_has_graded_scene(bool again) { return again ? st().shown_graded : st().scene_graded; }
 bool hudless_pillarbox_cleared() { return st().pillarbox_cleared; }
 void hudless_mark_pillarbox_cleared() { st().pillarbox_cleared = true; }
 
@@ -135,6 +140,11 @@ void hudless_capture(Frame& f, Texture* t) {
     ++s.captures;
 }
 
+bool hudless_records_scene_share(Texture* t) {
+    const bool is_copied = t && st().captured == t;
+    return is_copied && extras::hdr_highlights_kept() && tex_vk_format(t) == VK_FORMAT_R16G16B16A16_SFLOAT;
+}
+
 bool hudless_failed_this_frame() { return st().frame_failed; }
 
 uint64_t hudless_capture_count() { return st().captures; }
@@ -156,6 +166,8 @@ void hudless_end_present(Window* w, bool again) {
     if (s.captured && !again) s.cur ^= 1u;   // keep the copy just presented while the next frame fills the other one
     if (!again) {
         s.scene_drawn = false;
+        s.shown_graded = s.scene_graded;
+        s.scene_graded = false;
         s.pillarbox_cleared = false;
     }
     s.captured = nullptr;

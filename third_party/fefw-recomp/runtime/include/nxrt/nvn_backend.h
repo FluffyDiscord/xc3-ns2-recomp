@@ -33,8 +33,6 @@ struct BackendDesc {
 bool install_backend(const BackendDesc& desc);   // idempotent per process: a second call with another device fails
 void shutdown_backend();                         // waits for the GPU, destroys every Vulkan object of the back end
 bool backend_installed();
-// Writes the on-disk caches (the pipeline cache) now. For the paths that end the process without shutting the back end down (window closed).
-void backend_flush_caches();
 // Shows the game's last frame again (with the overlay on top) when the game has not presented for 50 ms and no present is queued. For while
 // the game waits on the player in a library applet (the on-screen keyboard) and presents nothing. Any thread; does not wait.
 void present_last_frame_again();
@@ -58,6 +56,19 @@ struct GameViewportInfo {
 void set_game_viewport_info(uint32_t render_w, uint32_t render_h, uint32_t base_w, uint32_t base_h,
                             bool apply_present_crop, bool dlss_bypassed = false);
 GameViewportInfo game_viewport_info();
+// Record-time hooks a game module can set (XC3 NS2 ultrawide UI fit, xc3/src/xc3_boot.cpp): called on the recording guest
+// thread when a command buffer sets its render targets (colour 0 size, display texture or not), binds uniform buffers
+// (each range, before it is recorded; the hook may rewrite the guest buffer) and sets viewports / scissors (the hook may
+// rewrite the rectangle). Null hooks cost one branch. Set once at start-up, before the game records.
+using TargetHook = void (*)(int width, int height, bool is_display);
+using UboBindHook = void (*)(uint32_t stage, int index, uint64_t addr, uint64_t size);
+using RectHook = void (*)(float rect[4], bool is_viewport);
+void set_uw_ui_hooks(TargetHook th, UboBindHook uh, RectHook rh);
+// Binds textures to consecutive slots of a shader stage as one command. For native versions of game functions.
+struct TextureWithSampler { int32_t texture_id, sampler_id; };
+void bind_textures(void* command_buffer, uint32_t stage, uint32_t first_slot, uint32_t count, const TextureWithSampler* textures);
+uint32_t guest_present_count();   // presents the game has queued (nvnQueuePresentTexture), a frame counter for the hooks
+void note_guest_present();
 // Applies active NVN scene/output attachment scaling to `gvi` for status display (overlay HUD). Pure and unit-testable.
 GameViewportInfo scale_viewport_info(const GameViewportInfo& gvi, float scene_scale, float out_scale, uint32_t quality_out_h,
                                      int out_min = 1920);

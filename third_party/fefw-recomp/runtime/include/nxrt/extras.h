@@ -36,16 +36,16 @@ void pin_render_size_tick();
 // declares for an HDR TV on Switch 2 (nn::vi layer content luminance ranges, NVN2 window colour space and HDR metadata); see docs/S14.md.
 enum class HdrMode : uint8_t { Off = 0, Auto, On, Native };
 enum class HdrFormat : uint8_t { Auto = 0, Hdr10, ScRgb };     // swapchain flavour (Auto: HDR10 when offered, else scRGB)
-// Accurate: the game's own picture plus the highlights it really has ([hdr] keep_highlights); Vivid: the picture stretched toward the peak
+// Accurate: the game's own picture plus the highlights it really has ([hdr] keep_highlights); Vivid: the same with brighter skies, glows and effects
 enum class HdrStyle : uint8_t { Accurate = 0, Vivid };
 
 struct HdrSettings {
     HdrMode mode = HdrMode::Auto;
     HdrFormat format = HdrFormat::Auto;
     double peak_nits = 0;            // 0 = the display's reported peak (1000 when it reports none), else 200..10000
-    double paper_white_nits = 0;     // 0 = Windows' SDR content brightness when HDR is on there (203 otherwise), else 80..500
-    double highlight_boost = 1.0;    // 0 = the game's SDR look up to its own white, 1 = highlights reach the peak (0 .. 2)
-    double ui_white_nits = 0;        // the game UI's white: 0 = paper white, else 80..500 (needs the UI split, [hdr] ui_split)
+    double paper_white_nits = 0;     // 0 = 203 (ITU-R BT.2408), else 80..500
+    double highlight_boost = 1.0;    // style Vivid: how much brighter the bright parts get; an 8-bit picture: how far it is stretched toward the peak (0 .. 2)
+    double ui_white_nits = 0;        // the game UI's white: 0 = Windows' SDR brightness (paper white when Windows has HDR off), else 80..500 (needs the UI split, [hdr] ui_split)
     bool deband = true;              // hide the 8-bit picture's steps (banding) in HDR with a fine noise
     HdrStyle style = HdrStyle::Accurate;   // live
 };
@@ -172,6 +172,6 @@ void hdr_note_window_hdr(int color_space, const float* display, const float* con
 bool hdr_mode_native();
 
 // Resolves the numbers the settings leave at 0 ("auto") against what the display reports.
-void hdr_resolve_levels(const HdrSettings& s, bool display_hdr, float display_peak_nits, float display_sdr_white_nits, float* paper, float* peak);
+void hdr_resolve_levels(const HdrSettings& s, float display_peak_nits, float* paper, float* peak);
 
 }  // namespace nxrt::extras

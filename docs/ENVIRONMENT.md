@@ -88,6 +88,7 @@ reference is `third_party/fefw-recomp/runtime/docs/CONFIG.md`.
 | `[nvn] async_submit = 0` | serialises submissions; narrows down a hang |
 | `NXRT_NVN_DUMP_MISSING=<dir>` | writes every shader block the cache lacked |
 | `XC3_FS_TRACE=1` with `NXRT_LOG_LEVEL=info` | logs every `nn::fs` path and mount |
+| `XC3_UW_TRACE=1` | the ultrawide UI fit logs each layout it sees and every move to a screen edge |
 
 The log names the device's capabilities once, near the top:
 

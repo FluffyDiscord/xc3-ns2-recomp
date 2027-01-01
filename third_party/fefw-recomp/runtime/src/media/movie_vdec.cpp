@@ -45,6 +45,7 @@
 #include "nxrt/module.h"
 #include "nxrt/movie_vdec.h"
 #include "nxrt/services.h"
+#include "nxrt/video_codec.h"
 #include "nv12_convert.h"
 
 #if NXRT_HAVE_DAV1D
@@ -1052,7 +1053,9 @@ bool install_movie_decoder_hle() {
 
 bool movie_decoder_enabled() { return g_enabled; }
 
-bool is_movie_playing() {
+bool is_movie_playing() {   // either decoder path: nn::codec on the host (Switch 2 films) or the library's VideoDecoder
+    const VideoCodecStats codec = video_codec_stats();
+    if (codec.decoders_created > codec.decoders_destroyed) return true;
 #if NXRT_HAVE_DAV1D
     std::lock_guard<std::mutex> lk(g_reg_mu);
     return !g_reg.empty();

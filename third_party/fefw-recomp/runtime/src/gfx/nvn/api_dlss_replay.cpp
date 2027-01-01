@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The render-thread half of NVN2 DLSS (api_dlss.h): an EvaluateDlss command upscales the input colour region into the output region with the
-// host upscaler of [dlss] upscaler, then copies the result into the output texture (a blit: any colour format, any resolution scale).
+// host upscaler of [dlss] upscaler, then copies the result into the output texture (a blit: any colour format, any resolution scale), or bends
+// it into that texture when the game module asks for the Panini projection (nxrt/panini.h).
 //   taau      the built-in temporal upscaler (extras/taau.h), default: jitter, motion vectors, depth, the bias mask and the reset are used
-//   bilinear  the input at its unjittered position, no history (a reference, and what Eden showed before its tensor fix)
+//   bilinear  no anti-aliasing: the input at its unjittered position, no history. XC3 then draws without jitter, so at 1:1 it is the input
 //   fsr3      AMD FSR 3.1 through the FidelityFX DLLs (extras/temporal_ffx.cpp), else taau
 //   dlss      NVIDIA DLSS through Streamline (extras/temporal_dlss.cpp; Streamline is started before the Vulkan instance), else taau
 //   auto      dlss when Streamline started, else fsr3 when its DLLs are there, else taau
@@ -23,11 +24,15 @@
 #include <string>
 #include <vector>
 
+#include "../command_recorder.h"
 #include "api_dlss.h"
 #include "extras/framegen.h"
+#include "extras/framewarp.h"
+#include "nvn_framewarp.h"
 #include "extras/hdr_nvn.h"
 #include "nvn_framegen.h"
 #include "nvn_hudless.h"
+#include "extras/cmaa2.h"
 #include "extras/taau.h"
 #include "extras/temporal.h"
 #include "nvn_format.h"
@@ -45,7 +50,8 @@ using gpu::Frame;
 
 constexpr const char* kTag = "nvn.dlss";
 
-enum class Upscaler { Taau, Bilinear, Fsr3, Dlss, Auto };
+// Cmaa2: spatial anti-aliasing of the game's picture at its own size (extras/cmaa2.h), then scaled like Bilinear.
+enum class Upscaler { Taau, Bilinear, Fsr3, Dlss, Auto, Cmaa2 };
 
 struct Settings {
     Upscaler upscaler = Upscaler::Taau;
@@ -77,6 +83,7 @@ Upscaler parse_upscaler_str(std::string u) {
     if (u == "fsr3" || u == "fsr") return Upscaler::Fsr3;
     if (u == "dlss") return Upscaler::Dlss;
     if (u == "auto") return Upscaler::Auto;
+    if (u == "cmaa2") return Upscaler::Cmaa2;
     return Upscaler::Taau;
 }
 
@@ -86,6 +93,7 @@ const char* upscaler_key(Upscaler u) {
         case Upscaler::Fsr3: return "fsr3";
         case Upscaler::Dlss: return "dlss";
         case Upscaler::Auto: return "auto";
+        case Upscaler::Cmaa2: return "cmaa2";
         default: return "taau";
     }
 }
@@ -142,11 +150,7 @@ const Settings& settings() {
                     trim(v);
                     if (k.empty() || v.empty()) continue;
                     if (k == "upscaler") {
-                        for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-                        const Upscaler u = v == "bilinear" || v == "spatial" ? Upscaler::Bilinear
-                                         : v == "fsr3" || v == "fsr" ? Upscaler::Fsr3
-                                         : v == "dlss" ? Upscaler::Dlss
-                                         : v == "auto" ? Upscaler::Auto : Upscaler::Taau;
+                        const Upscaler u = parse_upscaler_str(v);
                         if (static_cast<int>(u) != g_upscaler_seen) {
                             g_upscaler_seen = static_cast<int>(u);
                             s.upscaler = u;
@@ -175,6 +179,7 @@ const char* upscaler_name(Upscaler u) {
         case Upscaler::Bilinear: return "bilinear";
         case Upscaler::Fsr3: return "FSR 3";
         case Upscaler::Dlss: return "DLSS (Streamline)";
+        case Upscaler::Cmaa2: return "CMAA2 (spatial)";
         default: return "auto";
     }
 }
@@ -218,6 +223,7 @@ struct NetGpu {
     bool sdk_valid = false;   // the SDK upscaler's own history holds this network's last frame
     VkExtent2D sdk_in = {}, sdk_out = {};
     Img dump;            // [dlss] dump_every: the input region as rgba16f
+    Img cmaa2;           // the CMAA2 picture at the input size (Upscaler::Cmaa2)
     bool dump_pair = false;   // the next evaluation is dumped too
     uint64_t evals = 0, resets = 0;
     int gen = -1;             // the upscaler generation this network's history was made with ([dlss] hot_file)
@@ -256,6 +262,8 @@ void destroy_images(NetGpu& n) {
         if (i.img) device().destroy_image(i.img);
     if (n.dump.img) device().destroy_image(n.dump.img);
     n.dump = Img();
+    if (n.cmaa2.img) device().destroy_image(n.cmaa2.img);
+    n.cmaa2 = Img();
     n.hist = History();
     for (Img& i : n.sdk) i = Img();
 }
@@ -337,6 +345,23 @@ void to_general(Frame& f, Img& i) {
     i.init = true;
 }
 
+// CMAA2 of the colour (read from texel 0, 0: false when the picture starts elsewhere in its texture) into n.cmaa2, at the input size.
+bool run_cmaa2(Frame& f, NetGpu& n, VkImageView color, const float in_base[2], VkExtent2D in) {
+    extras::Cmaa2* cm = extras::Cmaa2::get(device());
+    if (!cm || in_base[0] != 0.0f || in_base[1] != 0.0f) return false;
+    if (!ensure(n, n.cmaa2, in, VK_FORMAT_R16G16B16A16_SFLOAT, "cmaa2 output")) return false;
+    VkDescriptorSet sets[extras::Cmaa2::kPasses];
+    for (uint32_t pass = 0; pass < extras::Cmaa2::kPasses; ++pass) {
+        sets[pass] = f.alloc_set(cm->set_layout(pass));
+        if (!sets[pass]) return false;
+    }
+    gpu::memory_barrier(f.cb);
+    to_general(f, n.cmaa2);
+    if (!cm->record(f.cb, sets, color, n.cmaa2.img.view, in.width, in.height, gpu::defer_destroy)) return false;
+    gpu::memory_barrier(f.cb);
+    return true;
+}
+
 bool blit_dst_ok(VkFormat fmt) {
     static std::map<VkFormat, bool> cache;
     auto it = cache.find(fmt);
@@ -411,6 +436,15 @@ void log_first(const DlssEval& e, const Region& c, const Region& o, Upscaler u) 
             static_cast<double>(e.p.jitter[0]), static_cast<double>(e.p.jitter[1]), e.p.reset, e.p.eval_index, static_cast<double>(e.p.pre_exposure));
 }
 
+// The region's corner in image texels.
+VkExtent2D find_size(const Region& o) {
+    return {std::max(1u, static_cast<uint32_t>(std::lround(o.w * o.sc))), std::max(1u, static_cast<uint32_t>(std::lround(o.h * o.sc)))};
+}
+
+VkOffset2D find_corner(const Region& o) {
+    return {std::min(static_cast<int32_t>(std::lround(o.x * o.sc)), o.img_w - 1), std::min(static_cast<int32_t>(std::lround(o.y * o.sc)), o.img_h - 1)};
+}
+
 // The result (GENERAL layout) into the output texture's region.
 void blit_out(Frame& f, const gfx::Image& src, Texture* out, const Region& o) {
     const VkFormat fmt = gpu::tex_vk_format(out);
@@ -429,11 +463,67 @@ void blit_out(Frame& f, const gfx::Image& src, Texture* out, const Region& o) {
     b.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     b.srcOffsets[1] = {static_cast<int32_t>(src.extent.width), static_cast<int32_t>(src.extent.height), 1};
     b.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, o.level, o.layer, 1};
-    const int32_t x0 = std::min(static_cast<int32_t>(std::lround(o.x * o.sc)), o.img_w - 1), y0 = std::min(static_cast<int32_t>(std::lround(o.y * o.sc)), o.img_h - 1);
-    b.dstOffsets[0] = {x0, y0, 0};
-    b.dstOffsets[1] = {std::min(x0 + static_cast<int32_t>(src.extent.width), o.img_w), std::min(y0 + static_cast<int32_t>(src.extent.height), o.img_h), 1};
-    vkCmdBlitImage(f.cb, src.image, VK_IMAGE_LAYOUT_GENERAL, gpu::tex_image(out), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, VK_FILTER_NEAREST);
+    const VkOffset2D corner = find_corner(o);
+    b.dstOffsets[0] = {corner.x, corner.y, 0};
+    const VkExtent2D size = find_size(o);
+    const bool is_same_size = src.extent.width == size.width && src.extent.height == size.height;
+    b.dstOffsets[1] = {std::min(corner.x + static_cast<int32_t>(size.width), o.img_w),
+                       std::min(corner.y + static_cast<int32_t>(size.height), o.img_h), 1};
+    vkCmdBlitImage(f.cb, src.image, VK_IMAGE_LAYOUT_GENERAL, gpu::tex_image(out), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b,
+                   is_same_size ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
     gpu::memory_barrier(f.cb);
+}
+
+// The size of the picture an upscaler makes. The Panini projection enlarges the middle, so the picture it bends is larger by as much: the
+// middle keeps its detail. One size for all fields of view, because upscalers start over when it changes.
+VkExtent2D find_size_to_bend(VkExtent2D out) {
+    constexpr float kFieldOfView = 45.0f;   // XC3's camera in the field and in fights
+    const gfx::Tuning& t = gfx::tuning();
+    const PaniniView view = make_panini_view(t.panini_strength.load(std::memory_order_relaxed), kFieldOfView, t.panini_aspect.load(std::memory_order_relaxed));
+    const auto enlarge = [&](uint32_t length) { return static_cast<uint32_t>(std::lround(static_cast<float>(length) * view.enlargement / 2.0f)) * 2u; };
+    return view.strength > 0.0f ? VkExtent2D{enlarge(out.width), enlarge(out.height)} : out;
+}
+
+// DLSS makes each side at most twice as long, so a picture to bend ends there. Its Ultra Performance mode makes it exactly three times as long:
+// a third of the output, rounded up to a multiple of 4, needs a few pixels more.
+VkExtent2D fit_to_dlss(VkExtent2D to_bend, VkExtent2D out, VkExtent2D in) {
+    const auto is_rounded_third = [](uint32_t length, uint32_t of) { return length * 3 >= of && length * 3 < of + 12; };
+    if (is_rounded_third(in.width, out.width) && is_rounded_third(in.height, out.height)) return {in.width * 3, in.height * 3};
+    return {std::max(out.width, std::min(to_bend.width, in.width * 2)), std::max(out.height, std::min(to_bend.height, in.height * 2))};
+}
+
+// The result (GENERAL layout) bent into the output texture's region. False: nothing recorded.
+bool bend_out(Frame& f, const gfx::Image& src, Texture* out, const Region& o, const PaniniView& view) {
+    extras::Taau* passes = extras::Taau::get(device());
+    const VkFormat format = gpu::tex_vk_format(out);
+    const bool can_store = gpu::tex_has_storage(out) && gpu::tex_storage_format(out, format) == format;
+    const bool has_pass = passes && passes->panini_set_layout();
+    if (!can_store || !has_pass) return false;
+    gpu::tex_ensure_current(out, f);
+    const VkImageView target = gpu::tex_attachment_view(out, o.level, o.layer, 1, format);
+    const VkDescriptorSet set = target ? f.alloc_set(passes->panini_set_layout()) : VK_NULL_HANDLE;
+    if (!set) return false;
+    gpu::tex_transition(out, f, VK_IMAGE_LAYOUT_GENERAL);
+    gpu::tex_mark_gpu_written(out);
+    passes->record_panini(f.cb, set, src.view, target, find_corner(o), find_size(o), view);
+    gpu::memory_barrier(f.cb);
+    return true;
+}
+
+void write_out(Frame& f, const gfx::Image& src, Texture* out, const Region& o, const PaniniView& view) {
+    if (view.strength <= 0.0f) return blit_out(f, src, out, o);
+    const bool is_bent = bend_out(f, src, out, o, view);
+    static bool told = false;
+    if (!told) {
+        told = true;
+        if (is_bent) {
+            NXLOG_I(kTag, "Panini: first picture bent, strength %.3f, middle enlarged %.3f times, output %s", static_cast<double>(view.strength),
+                    static_cast<double>(view.enlargement), fmt_name(out));
+        } else {
+            NXLOG_W(kTag, "Panini: the pass can't write to output %s: the picture stays flat and shows a wider view", fmt_name(out));
+        }
+    }
+    if (!is_bent) blit_out(f, src, out, o);
 }
 
 float half_to_float(uint16_t h) {
@@ -458,7 +548,8 @@ void maybe_dump(Frame& f, NetGpu& n, const DlssEval& e, const Region& c, const R
     n.dump_pair = false;
     if (every <= 0 || dumps >= max_dumps || (!second && n.evals % static_cast<uint64_t>(every) != 0)) return;
     const VkExtent2D in{static_cast<uint32_t>(std::lround(c.w * c.sc)), static_cast<uint32_t>(std::lround(c.h * c.sc))};
-    if (!ensure(n, n.dump, in, VK_FORMAT_R16G16B16A16_SFLOAT, "dlss dump")) return;
+    const VkExtent2D largest{std::max(in.width, result.extent.width), std::max(in.height, result.extent.height)};   // it takes the input, then the result
+    if (!ensure(n, n.dump, largest, VK_FORMAT_R16G16B16A16_SFLOAT, "dlss dump")) return;
     Texture* color = e.color.get();
     Texture* motion = e.motion.get();
     const bool mv_ok = motion && gpu::tex_gpu(motion) && gpu::tex_vk_format(motion) == VK_FORMAT_R16G16_SFLOAT && rm.w > 0 && rm.h > 0;
@@ -641,8 +732,12 @@ bool run_sdk(Frame& f, Upscaler u, NetGpu& n, const DlssEval& e, const extras::T
     tf.sharpness = settings().sharpness;
     static const float kIdentity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     for (float* m : {tf.view_to_clip, tf.clip_to_view, tf.clip_to_prev_clip, tf.prev_clip_to_clip}) std::memcpy(m, kIdentity, sizeof kIdentity);
-    if (!be->evaluate(f.cb, tf)) return false;
+    {
+        const gfx::recorder::DirectScope direct;
+        if (!be->evaluate(f.cb, tf)) return false;
+    }
     gpu::memory_barrier(f.cb);
+    if (extras::framewarp_requested()) gpu::fw_note_depth(n.sdk[1].img.image, in, tf.depth_inverted);
     // SDK upscalers (notably FSR 4.1.2, issue #96) may leave output.a = 0.0. XC3's DLSS output
     // texture is RGBA8 and screens like Blade Resonance composite it onto a black swapchain with
     // SRC_ALPHA, turning the 3D scene completely black while UI renders on top. Force alpha = 1.0
@@ -683,6 +778,7 @@ void feed_framegen(Frame& f, NetGpu& n, const extras::TaauPrepFrame& prep, VkExt
     fi.reset = reset;
     fi.depth_inverted = depth_inverted;
     fi.flip_y = gpu::window_origin_mode() == NVN_WINDOW_ORIGIN_MODE_LOWER_LEFT;
+    const gfx::recorder::DirectScope direct;
     extras::framegen_inputs(&device(), f.cb, fi);
     gpu::fg_note_eval();
 }
@@ -714,14 +810,16 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
     const Region c = region_of(color, e->color_view, e->has_color_view, p.color_base[0], p.color_base[1], p.in_size[0], p.in_size[1]);
     const Region ro = region_of(out, e->output_view, e->has_output_view, p.out_base[0], p.out_base[1], e->out_w, e->out_h);
     if (c.w <= 0 || c.h <= 0 || ro.w <= 0 || ro.h <= 0) return;
-    const VkExtent2D in_img{std::max(1u, static_cast<uint32_t>(std::lround(c.w * c.sc))), std::max(1u, static_cast<uint32_t>(std::lround(c.h * c.sc)))};
-    const VkExtent2D out_img{std::max(1u, static_cast<uint32_t>(std::lround(ro.w * ro.sc))), std::max(1u, static_cast<uint32_t>(std::lround(ro.h * ro.sc)))};
+    const VkExtent2D in_img = find_size(c);
 
     NetGpu& n = *net_gpu(net);
     History& h = n.hist;
 
     Upscaler u = s.upscaler;
     if (u == Upscaler::Auto) u = extras::temporal_dlss_started() ? Upscaler::Dlss : extras::temporal_ffx_available() ? Upscaler::Fsr3 : Upscaler::Taau;
+    const bool gathers_pictures = u != Upscaler::Bilinear && u != Upscaler::Cmaa2;
+    VkExtent2D out_img = gathers_pictures ? find_size_to_bend(find_size(ro)) : find_size(ro);
+    if (u == Upscaler::Dlss && extras::temporal_dlss_started()) out_img = fit_to_dlss(out_img, find_size(ro), in_img);
     if (!n.logged) {
         n.logged = true;
         log_first(*e, c, ro, u);
@@ -733,7 +831,9 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
     {
         static const bool auto_mip_bias = config_get_bool("upscale", "auto_mip_bias", true);
         float want_bias = 0.0f;
-        if (auto_mip_bias && u != Upscaler::Bilinear && in_img.width > 0 && out_img.width > 0) {
+        const bool spatial = u == Upscaler::Bilinear || u == Upscaler::Cmaa2;
+        gfx::tuning().upscaler_wants_jitter.store(!spatial, std::memory_order_relaxed);
+        if (auto_mip_bias && !spatial && in_img.width > 0 && out_img.width > 0) {
             const float raw = std::log2(static_cast<float>(in_img.width) / static_cast<float>(out_img.width)) - 1.0f;
             want_bias = std::clamp(std::round(raw * 4.0f) * 0.25f, -3.0f, 0.0f);
         }
@@ -837,7 +937,7 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
         const bool sdk_reset = p.reset != 0 || !n.sdk_valid || n.sdk_in.width != in_img.width || n.sdk_in.height != in_img.height ||
                                n.sdk_out.width != out_img.width || n.sdk_out.height != out_img.height;
         if (run_sdk(f, u, n, *e, prep, in_img, out_img, tf.jitter, sdk_reset, frame_ms)) {
-            blit_out(f, n.sdk[3].img, out, ro);
+            write_out(f, n.sdk[3].img, out, ro, e->panini);
             n.sdk_valid = true;
             n.sdk_in = in_img;
             n.sdk_out = out_img;
@@ -854,6 +954,21 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
         if (!told) {
             told = true;
             NXLOG_W(kTag, "%s is not available (its DLLs, or Streamline not started): the built-in temporal upscaler is used", upscaler_name(u));
+        }
+    }
+
+    // CMAA2: the game's colour anti-aliased at its own size; the built-in upscaler's spatial path below scales it to the output
+    if (u == Upscaler::Cmaa2) {
+        if (run_cmaa2(f, n, tf.color, tf.in_base, in_img)) {
+            tf.color = n.cmaa2.img.view;
+            tf.color_layout = VK_IMAGE_LAYOUT_GENERAL;
+        } else {
+            static bool told = false;
+            if (!told) {
+                told = true;
+                NXLOG_W(kTag, "CMAA2 is not available (its pipelines, or a picture not at the texture's corner): bilinear is used");
+            }
+            u = Upscaler::Bilinear;
         }
     }
 
@@ -879,10 +994,10 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
     tf.history_out = dst.img.view;
     tf.out = out_img;
     tf.reset = reset;
-    tf.spatial = u == Upscaler::Bilinear;
+    tf.spatial = u == Upscaler::Bilinear || u == Upscaler::Cmaa2;
     t->record(f.cb, set, tf);
     gpu::memory_barrier(f.cb);
-    blit_out(f, dst.img, out, ro);
+    write_out(f, dst.img, out, ro, e->panini);
     h.cur ^= 1u;
     h.valid = !tf.spatial;
     n.sdk_valid = false;
@@ -890,7 +1005,7 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
     h.prev_jitter[1] = jy;
     n.resets += reset ? 1 : 0;
     ++n.evals;
-    const Upscaler active = tf.spatial ? Upscaler::Bilinear : Upscaler::Taau;
+    const Upscaler active = u == Upscaler::Cmaa2 ? Upscaler::Cmaa2 : tf.spatial ? Upscaler::Bilinear : Upscaler::Taau;
     g_in_use.store(static_cast<int>(active), std::memory_order_relaxed);
     gpu::counters().dispatches.fetch_add(1, std::memory_order_relaxed);
     maybe_dump(f, n, *e, c, rm, dst.img, out, ro);
@@ -915,7 +1030,9 @@ void dlss_replay_shutdown() {
         }
         g_nets.clear();
     }
+    gpu::fw_shutdown();   // before Taau: its mask sets come from Taau's layout
     extras::Taau::shutdown();
+    extras::Cmaa2::shutdown();
 }
 
 void dlss_set_live_impl(const char* upscaler, const char* fsr_version, float sharpness) {
@@ -953,6 +1070,10 @@ void dlss_set_live_impl(const char* upscaler, const char* fsr_version, float sha
     NXLOG_I("nvn.dlss", "live menu switch: upscaler=%s fsr_version=%s sharpness=%.2f (reset=%d)",
             log_up.empty() ? "-" : log_up.c_str(), log_fv.empty() ? "-" : log_fv.c_str(),
             static_cast<double>(log_sharp), bump_gen ? 1 : 0);
+}
+
+bool dlss_does_the_upscaling() {
+    return g_in_use.load(std::memory_order_relaxed) == static_cast<int>(Upscaler::Dlss);
 }
 
 DlssLiveInfo dlss_live_info_impl() {

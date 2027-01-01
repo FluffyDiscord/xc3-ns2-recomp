@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Low-latency modes (include/nxrt/lowlat.h): NVIDIA Reflex (VK_NV_low_latency2) and AMD Anti-Lag 2 (VK_AMD_anti_lag).
 #include "nxrt/lowlat.h"
-#include "extras/temporal.h"
+#include "extras/framegen.h"
+#include "extras/framewarp.h"
 
 #include <algorithm>
 #include <atomic>
@@ -32,6 +33,18 @@ uint64_t now_us() { return FrameLimiter::now_ns() / 1000ull; }
 double ms_since(uint64_t t_ns) { return static_cast<double>(FrameLimiter::now_ns() - t_ns) * 1e-6; }
 }  // namespace
 
+// @invariant the presenter thread presents under its own queue's lock, and no call on the swapchain may run beside a present
+class SwapchainLock {
+public:
+    explicit SwapchainLock(gfx::Device& dev) : queue_(dev.queue_mutex()) {
+        const bool second_queue = &dev.present_queue_mutex() != &dev.queue_mutex();
+        if (second_queue) present_queue_ = std::unique_lock<std::mutex>(dev.present_queue_mutex());
+    }
+
+private:
+    std::unique_lock<std::mutex> queue_, present_queue_;
+};
+
 struct LowLatency::Impl {
     gfx::Device* dev = nullptr;
     LatencySettings cfg;
@@ -52,8 +65,11 @@ struct LowLatency::Impl {
     std::atomic<uint64_t> last_present_ns{0};  // when the last present started: the in-flight wait is skipped while nothing is being presented
     uint64_t present_id = 0;                  // id of the present in progress (render thread)
     uint64_t present_sim = 0;                 // simulation id shown by the present in progress (0: none)
-    uint64_t last_present_id = 0;
-    bool submit_marked = false;               // RENDERSUBMIT_START was set for the frame in progress
+    std::atomic<uint64_t> last_present_id{0};
+    std::atomic<bool> submit_marked{false};   // RENDERSUBMIT_START was set for the frame in progress
+    std::atomic<bool> extra_present{false};   // the present in progress shows a picture again
+    std::atomic<bool> shows_given{false};     // the present in progress shows shows_sim (Frame Warp's presenter)
+    std::atomic<uint64_t> shows_sim{0};
 
     // measurement
     std::atomic<uint64_t> input_ns_for[64] = {};   // id % 64 -> time of INPUT_SAMPLE
@@ -88,7 +104,7 @@ struct LowLatency::Impl {
 
     void marker(VkLatencyMarkerNV m, uint64_t id) {
         if (!reflex || !dev || dev->device_lost()) return;
-        std::lock_guard<std::mutex> ql(dev->queue_mutex());      // lock order: queue, then mu
+        const SwapchainLock ql(*dev);      // lock order: queue, then mu
         std::lock_guard<std::mutex> lk(mu);
         if (!reflex || !swapchain || !mode_set || dev->device_lost()) return;
         VkSetLatencyMarkerInfoNV mi = {VK_STRUCTURE_TYPE_SET_LATENCY_MARKER_INFO_NV};
@@ -119,7 +135,7 @@ struct LowLatency::Impl {
         gi.pTimings = nullptr;
         std::vector<VkLatencyTimingsFrameReportNV> v;
         {
-            std::lock_guard<std::mutex> ql(dev->queue_mutex());  // lock order: queue, then mu
+            const SwapchainLock ql(*dev);  // lock order: queue, then mu
             std::lock_guard<std::mutex> lk(mu);
             if (!reflex || !swapchain || !mode_set || dev->device_lost()) return;
             vkGetLatencyTimingsNV(dev->device(), swapchain, &gi);
@@ -184,9 +200,12 @@ LowLatency::LowLatency(gfx::Device& dev) : impl_(new Impl) {
     s.dev = &dev;
     s.cap_fps = g_cap_fps.load();
     s.cfg = settings().latency;
-    if (extras::streamline_framegen_available()) {
-        if (s.cfg.mode != LatencyMode::Off)
-            NXLOG_I(kTag, "DLSS-G owns Reflex: disabling the runtime latency backend");
+    if (extras::framewarp_requested() && s.cfg.mode == LatencyMode::Off) {   // NVIDIA pairs Frame Warp with Reflex (The Finals)
+        NXLOG_I(kTag, "Frame Warp: Reflex on");
+        s.cfg.mode = LatencyMode::On;
+    }
+    if (extras::framegen_dlss() && s.cfg.mode != LatencyMode::Off) {   // Reflex holds the game at 55 fps under vsync on a 120 Hz display
+        NXLOG_I(kTag, "DLSS Frame Generation: low latency off, the frame limiter paces the game");
         s.cfg.mode = LatencyMode::Off;
     }
     const gfx::DeviceFeatures& f = dev.features();
@@ -250,7 +269,7 @@ void LowLatency::prepare_swapchain(VkSwapchainCreateInfoKHR* ci) {
 
 void LowLatency::swapchain_created(VkSwapchainKHR sc) {
     Impl& s = *impl_;
-    std::lock_guard<std::mutex> ql(s.dev->queue_mutex());      // the layer wants calls on one swapchain from different threads kept apart (lock order: queue, then mu)
+    const SwapchainLock ql(*s.dev);      // the layer wants calls on one swapchain from different threads kept apart (lock order: queue, then mu)
     std::lock_guard<std::mutex> lk(s.mu);
     s.swapchain = sc;
     s.mode_set = false;
@@ -268,7 +287,7 @@ void LowLatency::swapchain_destroyed(VkSwapchainKHR sc) {
 
 void LowLatency::set_cap_fps(double fps) {
     Impl& s = *impl_;
-    std::lock_guard<std::mutex> ql(s.dev->queue_mutex());
+    const SwapchainLock ql(*s.dev);
     std::lock_guard<std::mutex> lk(s.mu);
     s.cap_fps = fps > 0 ? fps : 0;
     if (enabled_) s.set_mode_locked();
@@ -291,10 +310,13 @@ void LowLatency::wait_in_flight() {
 void LowLatency::sim_begin() {
     if (!impl_->running()) return;
     Impl& s = *impl_;
-    const uint64_t id = s.sim_id.fetch_add(1) + 1;
+    // @invariant a present without a simulated frame (loading, films) takes an id too: the next frame starts above it, or Reflex
+    // never sees the input and the present of one frame under the same id again.
+    const uint64_t id = std::max(s.sim_id.load(), s.last_present_id.load()) + 1;
+    s.sim_id.store(id);
     const uint64_t t0 = FrameLimiter::now_ns();
     if (s.ab_period_s > 0 && t0 >= s.ab_next_ns) {       // A/B test mode: flip the mode, forget the averages
-        std::lock_guard<std::mutex> ql(s.dev->queue_mutex());
+        const SwapchainLock ql(*s.dev);
         std::lock_guard<std::mutex> lk(s.mu);
         s.live_on = !s.live_on;
         s.ab_next_ns = t0 + static_cast<uint64_t>(s.ab_period_s * 1e9);
@@ -316,7 +338,7 @@ void LowLatency::sim_begin() {
         si.value = ++s.sleep_value;
         VkResult sr = VK_INCOMPLETE;
         {
-            std::lock_guard<std::mutex> ql(s.dev->queue_mutex());     // lock order: queue, then mu (keeps swapchain live across call)
+            const SwapchainLock ql(*s.dev);     // lock order: queue, then mu (keeps swapchain live across call)
             std::lock_guard<std::mutex> lk(s.mu);
             if (s.reflex && s.swapchain && s.mode_set && s.live_on && !s.dev->device_lost()) {
                 sr = vkLatencySleepNV(s.dev->device(), s.swapchain, &si);
@@ -365,6 +387,8 @@ void LowLatency::input_sample() {
     s.marker(VK_LATENCY_MARKER_INPUT_SAMPLE_NV, id);
 }
 
+uint64_t LowLatency::sim_id() const { return impl_->running() ? impl_->sim_id.load() : 0; }
+
 bool LowLatency::paces_frames() const {
     static const bool keep_limiter = config_get_bool("latency", "reflex_limiter", false);
     const Impl& s = *impl_;
@@ -385,16 +409,20 @@ void LowLatency::submit_begin() {
     uint64_t id;
     {
         std::lock_guard<std::mutex> lk(s.mu);
-        id = s.pending.empty() ? s.last_present_id + 1 : s.pending.front();
+        id = s.pending.empty() ? s.last_present_id.load() + 1 : s.pending.front();
     }
     s.marker(VK_LATENCY_MARKER_SIMULATION_END_NV, id);
     s.marker(VK_LATENCY_MARKER_RENDERSUBMIT_START_NV, id);
 }
 
-uint64_t LowLatency::present_begin() {
+void LowLatency::mark_next_present_extra() {
+    if (impl_->running()) impl_->extra_present = true;
+}
+
+uint64_t LowLatency::take_presented_sim() {
     if (!impl_->running()) return 0;
     Impl& s = *impl_;
-    uint64_t sim = 0;                            // the simulation id this present shows; 0 = a present with no simulation behind it (menus, loading)
+    uint64_t sim = 0;
     {
         std::lock_guard<std::mutex> lk(s.mu);
         if (!s.pending.empty()) {
@@ -403,9 +431,38 @@ uint64_t LowLatency::present_begin() {
         }
     }
     s.cv.notify_all();
+    s.submit_marked = false;
+    return sim;
+}
+
+void LowLatency::mark_next_present_shows(uint64_t sim) {
+    if (!impl_->running()) return;
+    impl_->shows_sim = sim;
+    impl_->shows_given = true;
+}
+
+uint64_t LowLatency::present_begin() {
+    if (!impl_->running()) return 0;
+    Impl& s = *impl_;
+    if (s.extra_present) return 0;
+    uint64_t sim = 0;                            // the simulation id this present shows; 0 = a present with no simulation behind it (menus, loading)
+    const bool given = s.shows_given.exchange(false);
+    if (given) {
+        sim = s.shows_sim.load();
+    } else {
+        {
+            std::lock_guard<std::mutex> lk(s.mu);
+            if (!s.pending.empty()) {
+                sim = s.pending.front();
+                s.pending.pop_front();
+            }
+        }
+        s.cv.notify_all();
+        s.submit_marked = false;
+    }
     // The id for VkPresentIdKHR and the Reflex markers must increase; the probe marks use the simulation id (or 0), so a present without a
     // simulation does not shift every later frame's id.
-    const uint64_t id = std::max(sim, s.last_present_id + 1);
+    const uint64_t id = std::max(sim, s.last_present_id.load() + 1);
     s.present_id = id;
     s.present_sim = sim;
     s.last_present_id = id;
@@ -414,7 +471,6 @@ uint64_t LowLatency::present_begin() {
     s.marker(VK_LATENCY_MARKER_RENDERSUBMIT_END_NV, id);
     s.marker(VK_LATENCY_MARKER_PRESENT_START_NV, id);
     if (s.antilag) s.antilag_update(VK_ANTI_LAG_STAGE_PRESENT_AMD, id);
-    s.submit_marked = false;
     return id;
 }
 
@@ -423,6 +479,10 @@ uint32_t LowLatency::present_sim_id() const { return static_cast<uint32_t>(impl_
 void LowLatency::present_end() {
     if (!impl_->running()) return;
     Impl& s = *impl_;
+    if (s.extra_present) {
+        s.extra_present = false;
+        return;
+    }
     const uint64_t id = s.present_id;
     s.marker(VK_LATENCY_MARKER_PRESENT_END_NV, id);
     ft::mark("lat.present_end", static_cast<uint32_t>(s.present_sim));

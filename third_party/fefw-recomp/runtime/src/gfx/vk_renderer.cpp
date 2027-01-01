@@ -18,9 +18,11 @@
 #include "nxrt/lowlat.h"
 #include "nxrt/platform.h"
 #include "extras/framegen.h"
+#include "extras/framegen_dlss.h"
 #include "extras/hdr_live.h"
 #include "extras/hdr_capture.h"
 #include "extras/hdr_math.h"
+#include "extras/screen_times.h"
 #include "extras/win_display.h"
 #include "vk_gauges.h"
 
@@ -153,6 +155,10 @@ struct Renderer::Impl {
     Device* dev = nullptr;
     RendererDesc desc;
     bool headless = false;
+    bool own_present_queue = false;   // present_on_own_queue
+
+    VkQueue frame_queue() const { return own_present_queue ? dev->present_queue() : dev->queue(); }
+    std::mutex& frame_queue_mutex() { return own_present_queue ? dev->present_queue_mutex() : dev->queue_mutex(); }
 
     PresentMode requested = PresentMode::Fifo, active = PresentMode::Fifo;
     std::vector<VkPresentModeKHR> supported_modes;
@@ -168,6 +174,7 @@ struct Renderer::Impl {
     VkColorSpaceKHR color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
     uint32_t format_serial = 0;
     std::unique_ptr<extras::LowLatency> latency;
+    extras::ScreenTimes screen_times;
     VkExtent2D extent = {0, 0};
     uint32_t headless_w = 0, headless_h = 0;
     struct Target {
@@ -249,6 +256,7 @@ struct Renderer::Impl {
     // -- present mode resolution
     PresentMode resolve(PresentMode want) const {
         if (headless) return want;
+        if (extras::dlss_fg_available()) return PresentMode::Fifo;   // generated pictures are paced by vsync
         auto has = [&](PresentMode m) { return std::find(supported_modes.begin(), supported_modes.end(), to_vk(m)) != supported_modes.end(); };
         if (has(want)) return want;
         switch (want) {
@@ -353,7 +361,7 @@ struct Renderer::Impl {
             hs.display_hdr = di.hdr_enabled;
             hs.display_peak_nits = di.valid ? di.max_nits : 0.0f;
             hs.display_sdr_white_nits = di.valid ? di.sdr_white_nits : 80.0f;
-            extras::hdr_resolve_levels(es.hdr, di.valid && di.hdr_enabled, di.valid ? di.max_nits : 0.0f, di.sdr_white_nits, &hs.paper_white_nits, &hs.peak_nits);
+            extras::hdr_resolve_levels(es.hdr, di.valid ? di.max_nits : 0.0f, &hs.paper_white_nits, &hs.peak_nits);
             if (es.hdr.mode == extras::HdrMode::Native && es.hdr.paper_white_nits <= 0 && hs.game_standard_nits >= 80.0f) {
                 hs.paper_white_nits = std::clamp(hs.game_standard_nits, 80.0f, 500.0f);
                 hs.peak_nits = std::max(hs.peak_nits, hs.paper_white_nits);
@@ -520,6 +528,7 @@ struct Renderer::Impl {
         ci.clipped = VK_TRUE;
         ci.oldSwapchain = old;
         if (latency) latency->prepare_swapchain(&ci);
+        screen_times.prepare_swapchain(*dev, &ci);
 #ifdef _WIN32
         // borderless fullscreen stays a window: no exclusive mode behind our back, so switching away does not black the screen out.
         // On AMD Windows drivers (vendor 0x1002), VK_FULL_SCREEN_EXCLUSIVE_DISALLOWED_EXT in borderless fullscreen triggers
@@ -551,7 +560,8 @@ struct Renderer::Impl {
         swapchain = fresh;
         set_kind(got, chosen.colorSpace, chosen.format);
         extent = ext;
-        if (latency) latency->swapchain_created(swapchain);
+        screen_times.swapchain_created(swapchain);
+        if (latency) latency->swapchain_created(swapchain);   // from here on the game's thread uses the swapchain too
         apply_hdr_metadata();
         uint32_t count = 0;
         vkGetSwapchainImagesKHR(vk(), swapchain, &count, nullptr);
@@ -573,7 +583,7 @@ struct Renderer::Impl {
         dirty = false;
         st.swapchain_creates++;
         NXLOG_I(kTag, "swapchain %ux%u, %u images, format %d, color space %d (%s), present mode %s%s", ext.width, ext.height, count, static_cast<int>(format),
-                static_cast<int>(color_space), extras::output_kind_name(kind), present_mode_name(active), active != requested ? " (requested mode not available)" : "");
+                static_cast<int>(color_space), extras::output_kind_name(kind), present_mode_name(active), active != requested ? " (requested mode not used)" : "");
         return true;
     }
 
@@ -849,7 +859,7 @@ void Renderer::end_frame(SubmitPrefix* prefix) {
         vkCmdWriteTimestamp2(slot.cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, slot.queries, 1);
         slot.ts_pending = true;
     }
-    s.dev->cmd_checkpoint(slot.cmd, "present_end");
+    s.dev->cmd_checkpoint(slot.cmd, {"present_end"});
     vkEndCommandBuffer(slot.cmd);
 
     VkSemaphoreSubmitInfo waits[3] = {};
@@ -944,8 +954,8 @@ void Renderer::end_frame(SubmitPrefix* prefix) {
             }
         }
         if (!skip_submit) {
-            std::lock_guard<std::mutex> lk(s.dev->queue_mutex());
-            submit_r = vkQueueSubmit2(s.dev->queue(), 1, &si, slot.fence);
+            std::lock_guard<std::mutex> lk(s.frame_queue_mutex());
+            submit_r = vkQueueSubmit2(s.frame_queue(), 1, &si, slot.fence);
         }
         if (submit_r != VK_SUCCESS) {
             s.dev->note_device_lost(submit_r, "Renderer::end_frame(vkQueueSubmit2)");
@@ -970,7 +980,13 @@ void Renderer::end_frame(SubmitPrefix* prefix) {
                 pid.pPresentIds = &present_id;
                 pi.pNext = &pid;
             }
-            const VkResult pr = vkQueuePresentKHR(s.dev->queue(), &pi);
+            VkResult pr;
+            {   // @invariant Frame Warp presents from its own thread: a present holds the lock of the queue it runs on
+                std::lock_guard<std::mutex> lk(s.frame_queue_mutex());
+                s.screen_times.add_to_present(s.latency ? s.latency->present_sim_id() : 0, present_id, &pi);
+                pr = vkQueuePresentKHR(s.frame_queue(), &pi);
+                s.screen_times.collect();
+            }
             s.st.presents++;
             if (pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_SUBOPTIMAL_KHR || pr == VK_ERROR_SURFACE_LOST_KHR) {
                 s.dirty = true;
@@ -1127,6 +1143,7 @@ void Renderer::capture_next_frame(std::vector<uint8_t>* rgba, uint32_t* width, u
 bool Renderer::capture_pending() const { return impl_->cap_pending.load(std::memory_order_relaxed); }
 
 RendererStats Renderer::stats() const { return impl_->st; }
+void Renderer::present_on_own_queue(bool on) { impl_->own_present_queue = on; }
 void Renderer::wait_idle() { impl_->dev->wait_idle(); }
 
 }  // namespace nxrt::gfx

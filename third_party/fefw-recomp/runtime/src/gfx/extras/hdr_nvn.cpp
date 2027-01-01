@@ -8,6 +8,7 @@
 
 #include "nxrt/config.h"
 #include "nxrt/extras.h"
+#include "nxrt/gfx_tuning.h"
 #include "nxrt/log.h"
 #include "extras/fsr1_spatial.h"
 #include "extras/nis_spatial.h"
@@ -32,8 +33,30 @@ VkFormat hdr_promote_target(VkFormat chosen, int flags, bool is_2d, uint32_t lev
     return VK_FORMAT_R16G16B16A16_SFLOAT;
 }
 
-bool hdr_tonemap_variant(const std::vector<uint32_t>& words, const std::string& hash, std::vector<uint32_t>& out) {
-    if (!hdr_scene_active()) return false;
+// [display] deband as it was when the first shader module was made: every tone-map variant of a run agrees, a change applies at the next start
+bool sdr_deband_on() {
+    static const bool on = gfx::tuning().deband.load(std::memory_order_relaxed);
+    return on;
+}
+
+bool tonemap_variant_wanted() { return hdr_scene_active() || sdr_deband_on(); }
+
+// SDR: the XC3 tone map adds one step of the 8-bit picture as noise ([display] deband)
+static bool sdr_deband_variant(const std::vector<uint32_t>& words, const std::string& hash, std::vector<uint32_t>& out) {
+    if (!sdr_deband_on()) return false;
+    SceneToneMapPatch patch;
+    patch.highlights = false;
+    patch.deband = true;
+    const bool ok = spirv_hdr_tonemap_scene(words, out, patch);
+    static std::mutex mu;
+    static std::set<std::string> logged;
+    std::lock_guard<std::mutex> lk(mu);
+    if (ok && logged.insert(hash).second) NXLOG_I("hdr", "tone-map shader %s: SDR deband variant made", hash.c_str());
+    return ok;
+}
+
+bool hdr_tonemap_variant(const std::vector<uint32_t>& words, const std::string& hash, std::vector<uint32_t>& out, bool shown_as_sdr) {
+    if (shown_as_sdr || !hdr_scene_active()) return sdr_deband_variant(words, hash, out);
     static std::mutex mu;
     static std::set<std::string> tried;
     // the curve tone map (Metroid Prime Remastered; small shaders), else the LUT tone map (Pokopia's composite pass), else the LUT that clips at white (XC3)
@@ -60,7 +83,7 @@ bool hdr_tonemap_patched(const std::string& hash) {
 
 bool hdr_highlights_kept() { return g_kept.load(std::memory_order_relaxed) && hdr_scene_active(); }
 
-bool hdr_is_tonemap(const std::vector<uint32_t>& words, const std::string& hash) {
+bool hdr_is_tonemap(const std::string& hash, const std::function<std::vector<uint32_t>()>& read_words) {
     static std::mutex mu;
     static std::map<std::string, bool> cache;
     {
@@ -68,6 +91,7 @@ bool hdr_is_tonemap(const std::vector<uint32_t>& words, const std::string& hash)
         auto it = cache.find(hash);
         if (it != cache.end()) return it->second;
     }
+    const std::vector<uint32_t> words = read_words();
     std::vector<uint32_t> scratch;
     // the curve tone map (MPR), the LUT composite (Pokopia), or XC3's 3D-LUT scene tone map; the patch result is only used as a match test here
     bool ok = words.size() <= 16384 && spirv_hdr_tonemap(words, scratch);

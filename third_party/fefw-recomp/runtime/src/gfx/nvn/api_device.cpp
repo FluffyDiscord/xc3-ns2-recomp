@@ -36,9 +36,11 @@
 #include "nvn_cmd.h"
 #include "nvn_gpu.h"
 #include "nvn_gpu_internal.h"
+#include "nvn_replay_ahead.h"
 #include "nvn_impl.h"
 #include "nxrt/gauge.h"
 #include "nxrt/log.h"
+#include "nxrt/nvn_backend.h"
 
 namespace nxrt::nvn {
 namespace be::gpu { bool mirror_capture_on(); }
@@ -295,6 +297,7 @@ void nvnQueueSubmitCommands(NVNqueue* queue, int count, const NVNcommandHandle* 
             else note_unknown_handle(handles[i], count);
         }
     }
+    be::note_submitted_lists(lists);
     be::host_of<be::Queue>(queue)->last_serial.store(be::gpu::submit(lists));
     t_gprof.submit_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(GuestNvnProf::clk::now() - t0).count();
     ++t_gprof.submits;
@@ -373,6 +376,7 @@ void nvnQueuePresentTexture(NVNqueue* queue, NVNwindow* window, int index) {
     // A movie's pictures are handed over here, on the presenting guest thread, so the player's events are signalled from guest code
     // as the console does (media::movie_tick_guest).
     media::movie_tick_guest(abi::current_ctx());
+    note_guest_present();
     be::gpu::present(w, index);
     const auto t1 = GuestNvnProf::clk::now();
     t_gprof.present_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
@@ -460,8 +464,8 @@ void nvnSyncSetDebugLabel(NVNsync*, const char*) {}
 
 NVNsyncWaitResult nvnSyncWait(const NVNsync* sync, uint64_t timeout_ns) {
     const be::Sync* s = be::host_of<be::Sync>(sync);
-    if (!s || !s->armed.load()) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
-    const uint64_t serial = s->serial.load();
+    if (!s || !s->armed.load(std::memory_order_acquire)) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
+    const uint64_t serial = s->serial.load(std::memory_order_acquire);
     if (serial == 0 || be::gpu::serial_done(serial)) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
     const auto t0 = GuestNvnProf::clk::now();
     const bool ok = be::gpu::wait_serial(serial, timeout_ns);

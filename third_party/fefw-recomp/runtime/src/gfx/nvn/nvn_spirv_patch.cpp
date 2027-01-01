@@ -1855,6 +1855,116 @@ bool spirv_scale_frag_image_atomic(const std::vector<uint32_t>& in, std::vector<
     return true;
 }
 
+// ---- blend weights of gathered texels (issues #44, #53, #71) -------------------------------------------------------------------------
+namespace {
+
+struct GatherWeights {
+    std::vector<size_t> sums;   // where uv * size + 0.5 is calculated
+    uint32_t texture_binding = 0;
+    uint32_t support_buffer = 0;
+    uint32_t math = 0, int_type = 0, float_type = 0, float_pointer = 0;
+    std::map<uint32_t, uint32_t> int_constants;   // value -> id
+};
+
+bool find_gather_weights(const std::vector<uint32_t>& in, GatherWeights& found) {
+    enum : uint32_t {
+        OpExtInstImportOp = 11, OpExtInstOp = 12, OpConstantOp = 43, OpLoadOp = 61, OpStoreOp = 62, OpAccessChainOp = 65, OpImageGatherOp = 96,
+        OpFNegateOp = 127, ModelFragment = 4, StorageUniform = 2, DecorationBinding = 33, DecorationDescriptorSet = 34, MathFloor = 8, MathFma = 50,
+        kHalf = 0x3F000000u, kHalfPlusEpsilon = 0x3F008000u,
+    };
+    std::vector<Inst> insts;
+    bool is_fragment = false, has_gather = false;
+    for (size_t i = 5; i < in.size();) {
+        const uint32_t len = in[i] >> 16, op = in[i] & 0xffffu;
+        if (!len || i + len > in.size()) return false;
+        if (op == OpEntryPoint) is_fragment = in[i + 1] == ModelFragment;
+        has_gather |= op == OpImageGatherOp;
+        insts.push_back({i, op, len});
+        i += len;
+    }
+    if (!is_fragment || !has_gather) return false;
+
+    std::map<uint32_t, uint32_t> sets, bindings, loaded_from, stored, floors;
+    std::map<uint32_t, size_t> sums;
+    std::set<uint32_t> halves, uniform_pointers, gathered_bindings, whole_parts;
+    for (const Inst& n : insts) {
+        const uint32_t* w = &in[n.at];
+        if (n.op != OpFNegateOp && !floors.empty())
+            for (uint32_t k = 1; k < n.len; ++k)
+                if (floors.count(w[k])) whole_parts.insert(w[k]);
+        if (n.op == OpExtInstImportOp) found.math = w[1];
+        else if (n.op == OpDecorate && n.len == 4 && w[2] == DecorationDescriptorSet) sets[w[1]] = w[3];
+        else if (n.op == OpDecorate && n.len == 4 && w[2] == DecorationBinding) bindings[w[1]] = w[3];
+        else if (n.op == OpTypeFloat && w[2] == 32) found.float_type = w[1];
+        else if (n.op == OpTypeInt && w[2] == 32 && w[3] == 1) found.int_type = w[1];
+        else if (n.op == OpTypePointer && w[2] == StorageUniform && w[3] == found.float_type) found.float_pointer = w[1];
+        else if (n.op == OpConstantOp && w[1] == found.int_type) found.int_constants.emplace(w[3], w[2]);
+        else if (n.op == OpConstantOp && w[1] == found.float_type && (w[3] == kHalf || w[3] == kHalfPlusEpsilon)) halves.insert(w[2]);
+        else if (n.op == OpAccessChainOp && w[1] == found.float_pointer) uniform_pointers.insert(w[2]);
+        else if (n.op == OpLoadOp) loaded_from[w[2]] = w[3];
+        else if (n.op == OpStoreOp) stored[w[1]] = stored.count(w[1]) ? 0 : w[2];
+        else if (n.op == OpImageGatherOp) gathered_bindings.insert(bindings[loaded_from[w[3]]]);
+        else if (n.op == OpExtInstOp && w[4] == MathFma && halves.count(w[7]) && uniform_pointers.count(loaded_from[w[6]])) sums[w[2]] = n.at;
+        else if (n.op == OpExtInstOp && w[4] == MathFloor) floors[w[2]] = w[5];
+    }
+    for (const auto& [floor, operand] : floors) {
+        const auto variable = loaded_from.find(operand);
+        const auto sum = sums.find(variable == loaded_from.end() ? operand : stored[variable->second]);
+        if (sum == sums.end()) continue;
+        const bool is_position = whole_parts.count(floor) != 0;
+        if (is_position) return false;
+        found.sums.push_back(sum->second);
+    }
+    for (const auto& [id, binding] : bindings)
+        if (binding == 0 && sets[id] == 0) found.support_buffer = id;
+    const bool has_one_texture = gathered_bindings.size() == 1;
+    if (!has_one_texture || found.sums.empty()) return false;
+    found.texture_binding = *gathered_bindings.begin();
+    std::sort(found.sums.begin(), found.sums.end());
+    return found.support_buffer && found.int_type && found.float_pointer && found.math;
+}
+
+}  // namespace
+
+bool spirv_scale_gather_weights(const std::vector<uint32_t>& in, std::vector<uint32_t>& out) {
+    enum : uint32_t { OpExtInstOp = 12, OpConstantOp = 43, OpLoadOp = 61, OpAccessChainOp = 65, OpFMulOp = 133, MathFAbs = 4, kRenderScale = 5 };
+    GatherWeights found;
+    if (!find_gather_weights(in, found)) return false;
+    uint32_t bound = in[3];
+    const uint32_t slot = 1 + found.texture_binding % 64;   // render_scale[1 + i] of texture i, negative when only texel fetches are scaled
+    std::vector<uint32_t> constants;
+    const auto get_constant = [&](uint32_t value) {
+        const auto known = found.int_constants.find(value);
+        if (known != found.int_constants.end()) return known->second;
+        constants.insert(constants.end(), {(4u << 16) | OpConstantOp, found.int_type, bound, value});
+        return bound++;
+    };
+    const uint32_t member_id = get_constant(kRenderScale), slot_id = get_constant(slot);
+
+    out.assign(in.begin(), in.begin() + 5);
+    out.reserve(in.size() + constants.size() + found.sums.size() * 21);
+    auto sum = found.sums.begin();
+    for (size_t i = 5; i < in.size();) {
+        const uint32_t len = in[i] >> 16, op = in[i] & 0xffffu;
+        if (op == OpVariable) out.insert(out.end(), constants.begin(), constants.end()), constants.clear();
+        const bool is_sum = sum != found.sums.end() && *sum == i;
+        const uint32_t pointer = bound, scale = bound + 1, positive = bound + 2, size = bound + 3;
+        if (is_sum) {
+            out.insert(out.end(), {(6u << 16) | OpAccessChainOp, found.float_pointer, pointer, found.support_buffer, member_id, slot_id,
+                                   (4u << 16) | OpLoadOp, found.float_type, scale, pointer,
+                                   (6u << 16) | OpExtInstOp, found.float_type, positive, found.math, static_cast<uint32_t>(MathFAbs), scale,
+                                   (5u << 16) | OpFMulOp, found.float_type, size, in[i + 6], positive});
+            bound += 4;
+            ++sum;
+        }
+        out.insert(out.end(), in.begin() + static_cast<std::ptrdiff_t>(i), in.begin() + static_cast<std::ptrdiff_t>(i + len));
+        if (is_sum) out[out.size() - len + 6] = size;
+        i += len;
+    }
+    out[3] = bound;
+    return true;
+}
+
 bool spirv_fix_switch_fallthrough(const std::vector<uint32_t>& in, std::vector<uint32_t>& out) {
     enum : uint32_t {
         OpConstantFalseOp = 42, OpFunctionEndOp = 56, OpLoadOp = 61, OpStoreOp = 62,

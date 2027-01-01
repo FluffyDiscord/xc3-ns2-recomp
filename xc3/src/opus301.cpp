@@ -262,8 +262,12 @@ void hle_execute(Ctx* c) {   // (manager): decode every waiting packet on the ca
                 --d->nwait;
                 size_t used = 0;
                 int samples = 0;
+                // @invariant The SDK's libopus is the fixed-point build: it writes PCM into the output while it still reads the
+                // packet, so decoding in place garbles hybrid and multi-frame packets. The packet gets its own buffer.
+                uint8_t packet[kMaxPacket];
+                std::memcpy(packet, r->data, r->n);
                 uint64_t a[7] = {d->soft, reinterpret_cast<uint64_t>(&used), reinterpret_cast<uint64_t>(&samples),
-                                 reinterpret_cast<uint64_t>(r->data), kMaxPcm, reinterpret_cast<uint64_t>(r->data), r->n};
+                                 reinterpret_cast<uint64_t>(r->data), kMaxPcm, reinterpret_cast<uint64_t>(packet), r->n};
                 const uint64_t res = call(c, dec_fn, 7, a);
                 if (res || samples <= 0) {   // a refused frame still completes, as 20 ms of silence, so the stream stays in step
                     static std::atomic<int> nred{0};

@@ -82,6 +82,9 @@ crash report), `xc3_boot.exe` (a stub linked by Zig against the lifted code), `x
 DLLs the runtime imports. Zig must be on `PATH` or in `XC3_ZIG`. `xc3_boot.exe` imports `xc3_rt.dll`; both
 must sit together.
 
+If the build only has to run on this PC, add `-Cpu native`. Both files then use every instruction set of its
+processor and may not start on another one.
+
 `tools\build\build-boot.ps1` links a single monolithic exe instead. It is for diagnostics only; nothing ships it.
 
 ### 4.3 Shaders

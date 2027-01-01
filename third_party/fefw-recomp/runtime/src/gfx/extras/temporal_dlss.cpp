@@ -14,6 +14,7 @@
 #include <string>
 
 #include "extras/framegen.h"
+#include "extras/framewarp.h"
 #include "extras/temporal.h"
 #include "nxrt/config.h"
 #include "nxrt/extras.h"
@@ -69,7 +70,6 @@ std::wstring sl_dir() {
 struct Sl {
     HMODULE mod = nullptr;
     bool started = false;
-    bool framegen = false;
     PFun_slInit* init = nullptr;
     PFun_slIsFeatureSupported* supported = nullptr;
     PFun_slGetNewFrameToken* token = nullptr;
@@ -112,7 +112,7 @@ sl::float4x4 mat(const float* cm) {   // column-major column-vector matrix -> St
     return m;
 }
 
-// [dlss] preset: default | J | K (any mode) | L | M (Performance / Ultra Performance only). Switchable live.
+// [dlss] preset: default | J | K | L | M, in every mode. Switchable live.
 std::atomic<int> g_dlss_preset{-1};          // -1: not read yet; else a sl::DLSSPreset value
 std::atomic<uint32_t> g_dlss_preset_epoch{0};
 int parse_dlss_preset(std::string v) {
@@ -139,14 +139,12 @@ const char* dlss_preset_label(sl::DLSSPreset p) {
         default: return "default";
     }
 }
-// The model a mode actually gets (options()): L / M only reach Performance and Ultra Performance.
+// The model a mode actually gets (options()).
 std::string dlss_preset_in_mode(sl::DLSSMode m, bool native_input) {
     const sl::DLSSPreset p = dlss_preset_now();
     const bool lm = p == sl::DLSSPreset::ePresetL || p == sl::DLSSPreset::ePresetM;
     const bool perf = m == sl::DLSSMode::eMaxPerformance || m == sl::DLSSMode::eUltraPerformance;
     if (native_input && perf && (lm || p == sl::DLSSPreset::eDefault)) return "K (this output also gets native-size input)";
-    if (lm && m != sl::DLSSMode::eMaxPerformance && m != sl::DLSSMode::eUltraPerformance)
-        return std::string("default (") + dlss_preset_label(p) + " is for Performance / Ultra Performance only)";
     return dlss_preset_label(p);
 }
 
@@ -165,12 +163,12 @@ public:
     bool evaluate(VkCommandBuffer cb, const TemporalFrame& f) override {
         Sl& s = sl_state();
         if (failed_) return false;
+        std::lock_guard<std::mutex> ngx(ngx_mutex());   // Frame Warp calls NGX on the presenter thread
         // A size no mode takes: the built-in upscaler keeps running until the game's render size is back in range.
         if (unsupported_ && f.render.width == unsupported_in_.width && f.render.height == unsupported_in_.height && f.out.width == unsupported_out_.width &&
             f.out.height == unsupported_out_.height)
             return false;
-        // DLSS-G consumes viewport 0 at present; keep SR tags/constants separate.
-        const sl::ViewportHandle vp(framegen_dlss() ? 1u : 0u);
+        const sl::ViewportHandle vp(0u);
         sl::FrameToken* frame = static_cast<sl::FrameToken*>(sl_frame_token());
         if (!frame) return fail("slGetNewFrameToken");
         // The mode: kept while the input size stays in its dynamic range (the game may change its render size per frame), else the one
@@ -306,11 +304,9 @@ private:
         o.outputHeight = out.height;
         o.colorBuffersHDR = hdr ? sl::Boolean::eTrue : sl::Boolean::eFalse;
         o.useAutoExposure = auto_exposure ? sl::Boolean::eTrue : sl::Boolean::eFalse;
-        // J and K go to every mode. L and M are the Ultra Performance / Performance models: on DLAA at 4K they drew rows of black lines
-        // across the picture and cost frame time (2026-11-22, RTX 5090), so they apply to those two modes only and the rest keep default.
+        // The chosen model goes to every mode, L and M on DLAA included (they cost more frame time there than J or K).
         const sl::DLSSPreset p = dlss_preset_now();
-        if (p == sl::DLSSPreset::ePresetL || p == sl::DLSSPreset::ePresetM) o.performancePreset = o.ultraPerformancePreset = p;
-        else o.dlaaPreset = o.qualityPreset = o.balancedPreset = o.performancePreset = o.ultraPerformancePreset = o.ultraQualityPreset = p;
+        o.dlaaPreset = o.qualityPreset = o.balancedPreset = o.performancePreset = o.ultraPerformancePreset = o.ultraQualityPreset = p;
         if (native_input && p != sl::DLSSPreset::ePresetJ) o.performancePreset = o.ultraPerformancePreset = sl::DLSSPreset::ePresetK;
         return o;
     }
@@ -417,13 +413,7 @@ PFN_vkGetInstanceProcAddr streamline_preinit() {
     static std::wstring plugin_dir;
     plugin_dir = dir;
     paths[0] = plugin_dir.c_str();
-    static const sl::Feature features[] = {sl::kFeatureDLSS, sl::kFeatureDLSS_G, sl::kFeatureReflex, sl::kFeaturePCL};
-    bool fg = framegen_dlss();
-    if (fg && !(exists(dir + L"sl.dlss_g.dll") && exists(dir + L"sl.reflex.dll") && exists(dir + L"sl.pcl.dll") && exists(dir + L"nvngx_dlssg.dll")))
-    {
-        NXLOG_W(kTag, "DLSS-G off: required frame generation DLLs missing in %s; using ordinary presentation", narrow(dir).c_str());
-        fg = false;
-    }
+    static const sl::Feature features[] = {sl::kFeatureDLSS};
     sl::Preferences pref;
     pref.showConsole = false;
     pref.logLevel = config_get_bool("dlss", "verbose", false) ? sl::LogLevel::eVerbose : sl::LogLevel::eDefault;
@@ -434,7 +424,7 @@ PFN_vkGetInstanceProcAddr streamline_preinit() {
     // no over-the-air downloads; the host restores no command buffer state (the replay rebinds everything after the evaluation)
     pref.flags = sl::PreferenceFlags::eDisableCLStateTracking | sl::PreferenceFlags::eUseFrameBasedResourceTagging;
     pref.featuresToLoad = features;
-    pref.numFeaturesToLoad = fg ? 4 : 1;
+    pref.numFeaturesToLoad = 1;
     pref.engine = sl::EngineType::eCustom;
     pref.engineVersion = "1.0";
     pref.projectId = "5a1f0c2e-8f3b-4e61-9d4c-7b2e6a90c3d5";
@@ -445,33 +435,9 @@ PFN_vkGetInstanceProcAddr streamline_preinit() {
         return nullptr;
     }
     s.started = true;
-    s.framegen = fg;
     NXLOG_I(kTag, "Streamline %d.%d.%d started from %s: the Vulkan instance and device are created through it", SL_VERSION_MAJOR, SL_VERSION_MINOR,
             SL_VERSION_PATCH, narrow(dir).c_str());
     return gipa;
-}
-
-bool streamline_framegen_available() { return sl_state().started && sl_state().framegen; }
-
-void streamline_check_framegen(VkPhysicalDevice physical) {
-    Sl& s = sl_state();
-    if (!s.started || !s.framegen) return;
-    sl::AdapterInfo ai;
-    ai.vkPhysicalDevice = reinterpret_cast<void*>(physical);
-    const sl::Result r = s.supported(sl::kFeatureDLSS_G, ai);
-    if (r == sl::Result::eOk) return;
-    NXLOG_W(kTag, "DLSS-G unavailable (slIsFeatureSupported %d)%s: using ordinary presentation", static_cast<int>(r),
-            r == sl::Result::eErrorOSDisabledHWS ? "; enable Windows hardware-accelerated GPU scheduling (HAGS) and restart Windows" :
-            "; check GPU/driver, Windows HAGS and Streamline logs");
-    auto unload = reinterpret_cast<PFun_slSetFeatureLoaded*>(streamline_proc("slSetFeatureLoaded"));
-    auto is_loaded = reinterpret_cast<PFun_slIsFeatureLoaded*>(streamline_proc("slIsFeatureLoaded"));
-    bool loaded = true;
-    if (is_loaded) is_loaded(sl::kFeatureDLSS_G, loaded);
-    if (loaded && unload) {
-        const sl::Result u = unload(sl::kFeatureDLSS_G, false);
-        if (u != sl::Result::eOk) NXLOG_W(kTag, "could not unload unsupported DLSS-G (%d)", static_cast<int>(u));
-    }
-    s.framegen = false;
 }
 
 void streamline_shutdown() {
@@ -479,11 +445,12 @@ void streamline_shutdown() {
     if (!s.started) return;
     auto shutdown = reinterpret_cast<PFun_slShutdown*>(streamline_proc("slShutdown"));
     if (shutdown) {
+        std::lock_guard<std::mutex> ngx(ngx_mutex());
         const sl::Result r = shutdown();
         if (r != sl::Result::eOk) NXLOG_W(kTag, "slShutdown failed (%d)", static_cast<int>(r));
         else NXLOG_I(kTag, "Streamline shut down");
     }
-    s.started = s.framegen = false;
+    s.started = false;
     // Vulkan dispatch pointers still refer into the interposer until instance destruction.
 }
 

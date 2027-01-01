@@ -25,6 +25,7 @@
 #include <cstdlib>
 
 #include "nvn_cmd.h"
+#include "nvn_replay_ahead.h"
 #include "nvn_impl.h"
 #include "nxrt/config.h"
 #include "nxrt/dispatch.h"
@@ -429,6 +430,7 @@ void nvnCommandBufferBeginRecording(NVNcommandBuffer* c) {
     cb->rec = Ref<CmdList>(new CmdList());
     cb->rec->bytes.reserve(32768);
     cb->rec->meter = cb;
+    note_list_begins(*cb);
     cb->recording = true;
     cb->tpool = nullptr;
     cb->ctl_group = false;
@@ -501,7 +503,17 @@ void nvnCommandBufferCallCommands(NVNcommandBuffer* c, int count, const NVNcomma
     if (!cb || count <= 0 || !handles) return;
     if (!cb->recording || !cb->rec) return;
     P_CallCommands p{static_cast<uint32_t>(count), 0};
+    for (int i = 0; i < count; ++i) cb->rec->called.push_back({handles[i], cb->rec->record_count});
     cb->rec->emit(Op::CallCommands, p, handles, static_cast<uint32_t>(count) * 8u);
+}
+
+static void append_records(CmdList& list, const CmdList& source) {
+    for (const CalledList& target : source.called) list.called.push_back({target.handle, list.record_count + target.records_before});
+    list.bytes.append_bytes(source.bytes.data(), source.bytes.size());
+    list.record_count += source.record_count;
+    list.draw_count += source.draw_count;
+    list.held.insert(list.held.end(), source.held.begin(), source.held.end());
+    list.fence_syncs.insert(list.fence_syncs.end(), source.fence_syncs.begin(), source.fence_syncs.end());
 }
 
 // CopyCommands: the other lists' records are copied into this one now (the console copies the command words).
@@ -515,10 +527,8 @@ void nvnCommandBufferCopyCommands(NVNcommandBuffer* c, int count, const NVNcomma
         if (!src) continue;
         cmd_need(cb, src->hw_bytes);   // the console copies the command words
         cb->rec->hw_bytes += src->hw_bytes;
-        cb->rec->bytes.append_bytes(src->bytes.data(), src->bytes.size());
-        cb->rec->record_count += src->record_count;
-        cb->rec->draw_count += src->draw_count;
-        for (auto& h : src->held) cb->rec->held.push_back(h);
+        for (const Ref<CmdList>& part : src->taken) append_records(*cb->rec, *part);
+        append_records(*cb->rec, *src);
     }
 }
 

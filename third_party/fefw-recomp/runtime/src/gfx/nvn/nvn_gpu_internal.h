@@ -20,7 +20,7 @@
 #include "nxrt/gfx.h"
 #include "nvn_present_pass.h"
 
-namespace nxrt::extras { class OutputPass; }
+namespace nxrt::extras { class OutputPass; struct WarpCamera; }
 #include "nvn_core.h"
 #include "nvn_gpu.h"
 
@@ -31,12 +31,12 @@ class FrameLimiter;
 namespace nxrt::nvn::be::gpu {
 
 bool on_render_thread();
-void flush_caches();              // writes the pipeline cache to disk now (the key file is appended as pipelines are created)
 gfx::Device& device();
 VkDevice vkdev();
 
 struct Counters {
     std::atomic<uint64_t> submits{0}, lists_replayed{0}, draws{0}, draws_skipped{0}, dispatches{0}, clears{0}, copies{0}, presents{0};
+    std::atomic<uint64_t> prepared_ended_early{0};   // [nvn] replay_ahead: something waited for the frame before the game submitted all of it
     std::atomic<uint64_t> passes{0}, pass_breaks{0}, pipelines_created{0}, pipeline_cache_hits{0}, descriptor_sets{0};
     std::atomic<uint64_t> textures_created{0}, texture_uploads{0}, texture_upload_bytes{0}, bc7_transcodes{0}, textures_failed{0};
     std::atomic<uint64_t> pools_imported{0}, unresolved_addresses{0}, unsupported_ops{0}, submit_replay_ns{0}, gpu_busy_ns{0};
@@ -84,6 +84,7 @@ struct Frame {
     UploadAlloc staging(VkDeviceSize size);
     // A staging buffer somebody else made and filled (background texture preparation): freed like the ones above when the submission has completed.
     UploadAlloc adopt_staging(gfx::Buffer b);
+    bool is_capture_late = false;   // [nvn] replay_ahead: the game may still write memory these commands read (replay_apply_capture)
     // Runs fn on the render thread after the submission has completed on the GPU (and, for objects the replay used, no
     // later submission can still be using them if they were last used in this one).
     void defer(std::function<void()> fn);
@@ -92,6 +93,10 @@ struct Frame {
     VkCommandBuffer prologue();
     // A descriptor set of this submission's pool (freed when the slot is reused). Null on failure.
     VkDescriptorSet alloc_set(VkDescriptorSetLayout layout);
+    // A descriptor set for this submission and later ones, until release_kept_sets(). Null on failure.
+    VkDescriptorSet alloc_kept_set(VkDescriptorSetLayout layout);
+    // Frees them all once this submission has completed. No later submission may use one.
+    void release_kept_sets();
 };
 
 // [nvn] split_draws = N: at a pass boundary the replay hands the commands recorded so far to the GPU and goes on in a new command buffer
@@ -183,6 +188,9 @@ void mirror_capture_begin(Frame& f);
 std::shared_ptr<void> mirror_capture_take();          // game thread, in the submit call (null: no submit-time capture)
 void mirror_capture_set(std::shared_ptr<void> cap);   // render thread: the capture of the submission about to start
 void mirror_capture_end(VkCommandBuffer cb);
+void mirror_part_sent();                              // the submission goes on in new command buffers, which run after what is recorded so far
+void mirror_capture_abort();                          // the recording threw: what it recorded since the last part was sent never runs
+void mirror_forget_prologue();                        // the open prologue is another command buffer now
 uint64_t mirror_capture_no_chunk_escapes();           // render thread: cumulative kEscNoChunk escape counter
 void vram_log_periodic();                             // thread-safe: periodic VRAM + pool copy usage log line
 uint64_t staging_overflow_count();                    // render thread: upload overflow allocations since start
@@ -268,7 +276,8 @@ uint32_t quality_output_height_live();                  // [upscale] render_qual
 // makes them the size of the top rung (1280x720 times the scene scale), so the upscaler's input never changes (ladder_lock_active()).
 float compute_attachment_scale(int width, int height, int target, int flags, bool compressed, int block_w, int block_h,
                                float scene, float out, int out_min, int min_w, bool quality_set, int quality_out_h,
-                               bool lock_ladder = false);
+                               bool lock_ladder = false,
+                               int base_out_h = 1080, int base_scene_w = 1280, int base_scene_h = 720);
 bool ladder_lock_active();
 float tex_scale(Texture* t);                            // the image size over the NVN size (1 for most textures)
 VkExtent3D tex_image_extent(Texture* t, uint32_t level = 0);   // the image's own size (tex_extent times tex_scale)
@@ -357,6 +366,7 @@ bool snapshot_write(int index, const std::string& png_path, std::string* stats);
 void trace_dump_prepared(Texture* t, const std::string& dir);
 int snapshot_record_raw(Texture* t, Frame& f);   // block-compressed level 0 as the GPU holds it; snapshot_write writes the bytes
 void tex_destroy(TexGpu* g);      // render thread
+void tex_release(Texture* t);     // render thread: a finalized texture gives its image reference back (and the borrowers with the last owner)
 void tex_shutdown();              // frees samplers and dummy resources (device idle)
 // Image formats chosen: bool descriptor for tests and logs
 struct TexStats { uint64_t images = 0, uploads = 0, upload_bytes = 0, transcodes = 0, failed = 0; };
@@ -368,6 +378,9 @@ TexStats tex_stats();
 void replay_begin_submit(Frame& f);
 void replay_lists(Frame& f, const std::vector<Ref<CmdList>>& lists);
 void replay_end_submit(Frame& f);
+void replay_send_part(Frame& f);                                          // hands what is recorded to the GPU; f goes on in a new command buffer
+void replay_pause();                                                      // other render jobs may run before the next lists
+void replay_apply_capture(Frame& f, const std::shared_ptr<void>& capture);   // copies the captured memory in front of all commands of f
 void replay_abort_submit();     // after a recording threw (its command buffer is discarded)
 void replay_request_trace();      // trace the next whole presented frame (any thread)
 void replay_request_trace_span(int count);   // trace the next `count` presented frames (any thread)
@@ -380,6 +393,7 @@ gfx::Renderer* renderer();
 FrameLimiter* limiter();
 PresentPass* present_pass();
 Ref<Texture> take_scene_depth(int* out_depth_mode);
+int scene_depth_mode();   // the frame's depth mode so far: 0 = forward 0..1, 1 = reversed 0..1, 2 = forward -1..1, 3 = reversed -1..1
 extras::OutputPass* output_pass();
 bool keep_aspect();
 
@@ -387,7 +401,8 @@ bool keep_aspect();
 void trace_dump_targets();
 
 // ---- present -----------------------------------------------------------------------------------------------------------
-void present_on_render_thread(Window* w, int index, bool again = false);   // again: present_again (not counted as a game present)
+// again: present_again (not counted as a game present). camera: the camera the game drew the frame with (Frame Warp), from present().
+void present_on_render_thread(Window* w, int index, bool again = false, const extras::WarpCamera* camera = nullptr);
 void note_display_size(int w, int h);   // nvn_replay.cpp, from the present: the game's size of the window texture ([nvn] pipe_skip's main targets)
 void present_again();
 

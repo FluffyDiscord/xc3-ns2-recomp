@@ -103,6 +103,7 @@ struct Buffer {
     VmaAllocation allocation = nullptr;
     VkDeviceSize size = 0;
     void* mapped = nullptr;               // set for Upload and Readback buffers
+    bool fits_descriptor = false;         // made with a usage that descriptor sets take
     explicit operator bool() const { return buffer != VK_NULL_HANDLE; }
 };
 
@@ -127,13 +128,17 @@ struct DeviceFeatures {
     bool depth_bias_control_force_unorm = false;   // VK_EXT_depth_bias_control (depthBiasControl + leastRepresentableValueForceUnormRepresentation)
     bool early_and_late_fragment_tests_amd = false;
     bool attachment_feedback_loop_layout = false;
+    bool dynamic_rendering_local_read = false;   // VK_KHR_dynamic_rendering_local_read (a barrier may stay inside a dynamic render pass)
     bool extended_dynamic_state3 = false, vertex_input_dynamic_state = false;
     bool graphics_pipeline_library = false;   // VK_EXT_graphics_pipeline_library (pipelines linked from separately compiled parts, S24)
     bool external_memory_host = false, push_descriptor = false;
+    bool calibrated_timestamps = false;   // the GPU's clock can be read together with the processor's (frame trace)
     bool full_screen_exclusive = false;       // VK_EXT_full_screen_exclusive (Windows): swapchains say exclusive mode is not allowed
     bool dynamic_rendering_unused_attachments = false;
     bool transform_feedback = false, transform_feedback_queries = false;   // VK_EXT_transform_feedback (the feedback queries: transformFeedbackQueries)
     bool index_type_uint8 = false;        // VK_EXT/KHR_index_type_uint8 (8-bit index buffers, indexTypeUint8)
+    bool vertex_attribute_divisor = false;   // VK_EXT/KHR_vertex_attribute_divisor (per-instance streams stepping every N instances)
+    uint32_t max_vertex_attrib_divisor = 0;  // ... and the largest N
     bool debug_labels = false;            // VK_EXT_debug_utils is enabled on the instance (command buffer labels)
     bool occlusion_query = false, occlusion_query_precise = false, pipeline_statistics_query = false;
     bool sparse_binding = false, sparse_residency_image2d = false, sparse_residency_image3d = false, sparse_residency_aliased = false;
@@ -144,6 +149,7 @@ struct DeviceFeatures {
     bool swapchain_colorspace = false;    // VK_EXT_swapchain_colorspace (instance): HDR10 and scRGB colour spaces in the surface format list
     bool hdr_metadata = false;            // VK_EXT_hdr_metadata
     bool present_id = false;              // VK_KHR_present_id (feature presentId)
+    bool present_timing = false;          // VK_EXT_present_timing with VK_KHR_present_id2: when a frame reached the screen
     bool low_latency2 = false;            // VK_NV_low_latency2 (NVIDIA Reflex)
     bool anti_lag = false;                // VK_AMD_anti_lag (AMD Anti-Lag 2)
     bool memory_budget = false;           // VK_EXT_memory_budget
@@ -161,6 +167,17 @@ struct DeviceLimitsExt {
     uint32_t max_memory_allocation_count = 0;
 };
 
+// What the GPU was about to run, for the device-lost report: printf format with up to seven %u and the shader's hash, both kept for life.
+struct Checkpoint {
+    const char* format = nullptr;
+    uint32_t values[7] = {};
+    const char* shader = nullptr;
+};
+
+// How many buffers, buffer views, image views and samplers that a descriptor set can hold were destroyed so far, on any thread. When it
+// changes, a handle kept from before may already belong to something else.
+uint64_t get_destroyed_count();
+
 class Device {
 public:
     // Creates instance, device and allocator. Returns null and fills *error on failure. Needs platform::init() and a window
@@ -176,6 +193,9 @@ public:
     VkQueue queue() const { return queue_; }
     uint32_t queue_family() const { return queue_family_; }
     std::mutex& queue_mutex() { return queue_mutex_; }              // hold while calling vkQueueSubmit / vkQueuePresentKHR
+    // A second queue of the same family for Frame Warp's presenter (queue() when the family has only one), with its own lock.
+    VkQueue present_queue() const { return present_queue_ ? present_queue_ : queue_; }
+    std::mutex& present_queue_mutex() { return present_queue_ ? present_queue_mutex_ : queue_mutex_; }
     VmaAllocator allocator() const { return vma_; }
     VkSurfaceKHR surface() const { return surface_; }              // null when headless
     bool headless() const { return surface_ == VK_NULL_HANDLE; }
@@ -214,7 +234,7 @@ public:
     bool device_lost() const;
     bool note_device_lost(VkResult r, const char* where);
     std::string query_device_fault() const;
-    void cmd_checkpoint(VkCommandBuffer cb, const char* tag) const;
+    void cmd_checkpoint(VkCommandBuffer cb, const Checkpoint& checkpoint) const;
     std::string query_checkpoints() const;
 
     void set_name(VkObjectType type, uint64_t handle, const char* name);     // VK_EXT_debug_utils, no-op without it
@@ -239,6 +259,8 @@ private:
     VkPhysicalDevice physical_ = VK_NULL_HANDLE;
     VkDevice device_ = VK_NULL_HANDLE;
     VkQueue queue_ = VK_NULL_HANDLE;
+    VkQueue present_queue_ = VK_NULL_HANDLE;
+    std::mutex present_queue_mutex_;
     uint32_t queue_family_ = 0;
     uint32_t timestamp_valid_bits_ = 0;
     mutable std::mutex queue_mutex_;
@@ -371,6 +393,9 @@ public:
 
     RendererStats stats() const;
     void wait_idle();
+    // Frames submit and present on Device::present_queue() (Frame Warp's presenter thread), so a present the driver holds back
+    // never blocks the submissions on queue(). Call while no frame is in progress.
+    void present_on_own_queue(bool on);
 
 private:
     Renderer() = default;

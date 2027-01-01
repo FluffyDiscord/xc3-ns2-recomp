@@ -197,14 +197,15 @@ void burn_cpu(int ms) {
 }  // namespace
 
 NXTEST(info_thread_tick_count_pseudo_handle_counts_cpu) {
-    // A guest thread (adopted on a helper host thread) burns about 20 ms of CPU: its tick count is positive and never goes down.
+    // A guest thread (adopted on a helper host thread) burns about 100 ms of CPU: its tick count is positive and never goes down.
+    // Windows counts a thread's time in steps of 15.6 ms, so a burn of one or two steps can still read 0.
     std::atomic<uint32_t> adopted{0};
     std::atomic<uint32_t> rc_ok{0xFFFF};
     std::atomic<uint64_t> first{0}, second{0}, third{0};
     std::thread th([&] {
         adopted = nxrt::kernel::main_thread_adopt(0x100000);
         Result a = call(kSvcGetInfo, kInfoThreadTickCount, kPseudoThread, kAllCores);
-        burn_cpu(20);
+        burn_cpu(100);
         Result b = call(kSvcGetInfo, kInfoThreadTickCount, kPseudoThread, kAllCores);
         Result c = call(kSvcGetInfo, kInfoThreadTickCount, kPseudoThread, kAllCores);
         rc_ok = (a.rc == 0 && b.rc == 0 && c.rc == 0) ? 0u : 1u;

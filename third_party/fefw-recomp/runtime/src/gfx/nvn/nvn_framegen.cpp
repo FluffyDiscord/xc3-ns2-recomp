@@ -61,7 +61,7 @@ void fg_hudless_present(Texture* presented, Frame& f, VkExtent2D bb, VkFormat bb
     b.to(f.cb, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     draw(copy, b.img.view);
     b.to(f.cb, VK_IMAGE_LAYOUT_GENERAL);
-    extras::framegen_hudless(f.cb, b.img.image, b.img.view, bb_format, bb);
+    extras::framegen_hudless(b.img.image, b.img.view, bb_format, bb);
     if (s.frames++ == 0 || s.frames % 1800 == 0)
         NXLOG_I(kTag, "HUD-less colour: %llu frames, %llu captured before the UI, %llu with no capture", static_cast<unsigned long long>(s.frames),
                 static_cast<unsigned long long>(s.captured), static_cast<unsigned long long>(s.whole));

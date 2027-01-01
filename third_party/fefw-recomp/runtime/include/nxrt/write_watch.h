@@ -22,6 +22,9 @@ namespace nxrt::mem::ww {
 
 struct Region;
 
+// Largest host reservation of MapPhysicalMemory (svc_memory.cpp), aligned to its size: what one GetWriteWatch query covers.
+constexpr uint64_t kWatchBlock = 2ull << 20;
+
 // A region over [addr, addr + size) (page aligned down/up). Null when the range is not inside the heap's primary view or the tracker is
 // unavailable. Any thread; the region has one owner thread for the calls below marked "owner".
 Region* region_create(uint64_t addr, uint64_t size);
@@ -52,12 +55,24 @@ bool region_is_vamm(const Region* r);
 // Any thread: appends the armed pages the CPU wrote since the last poll (and resets their watch, so a write from now on is seen by the next
 // poll). The pages STAY armed and valid: the caller copies their bytes now and keeps the copy current. A reservation that cannot be queried
 // (unmapped) drops its armed pages the old way (written, not valid) instead of appending them.
+// [memory] ww_sleep: a page nobody wrote for a few hundred polls falls asleep. It becomes read-only and later polls skip it; its first write
+// faults once, wakes it and is reported by the next poll like any other.
 void capture_poll(Region* r, std::vector<uint64_t>& out);
-// Any thread: a page capture_poll returned that the caller does not copy: not armed, not valid, written (as a write fault would leave it).
+// Any thread, around the life of a GPU import of guest memory at its own address: no page in [addr, addr + size) is asleep meanwhile, because
+// a protection change under a live import hung an NVIDIA GPU. One let_sleep per keep_awake, with the same range.
+void keep_awake(uint64_t addr, uint64_t size);
+void let_sleep(uint64_t addr, uint64_t size);
+// Any thread: a page capture_poll returned that the caller does not copy, or a copy it gives up: not armed, not valid, written. A sleeping
+// page stays asleep.
 void release_written(Region* r, uint64_t page);
-// Statistics since the last call (then reset): tracked pages dropped by forget (Map/UnmapPhysicalMemory), reservations capture_poll could
-// not query.
-void capture_stats(uint64_t* forgot_pages, uint64_t* poll_fail);
+struct CaptureStats {
+    uint64_t forgotten = 0;        // since the last call: tracked pages dropped by forget (Map/UnmapPhysicalMemory),
+    uint64_t failed_queries = 0;   // reservations capture_poll could not query,
+    uint64_t woken = 0;            // sleeping pages woken
+    uint64_t asleep = 0;           // now: pages capture_poll skips
+    uint64_t watched = 0;          // and pages it asks about
+};
+CaptureStats take_capture_stats();
 
 // Any thread: the operating system is about to write [p, p + n) (a file read into guest memory): armed pages in the range become writable
 // and count as written. Cheap when no region exists.

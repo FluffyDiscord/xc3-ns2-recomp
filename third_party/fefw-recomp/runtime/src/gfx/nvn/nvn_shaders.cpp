@@ -457,10 +457,10 @@ bool reflect_spirv(const uint32_t* words, size_t count, ShaderReflection& out, s
         case 99:   // OpImageWrite: image, coordinate, texel
             if (n >= 1) written_images.push_back(w[0]);
             break;
-        case 227:  // OpAtomicStore: pointer, scope, semantics, value
+        case 228:  // OpAtomicStore: pointer, scope, semantics, value
             if (n >= 1) written_ptrs.insert(w[0]);
             break;
-        case 228: case 229: case 230: case 231: case 232: case 233: case 234: case 235:
+        case 229: case 230: case 231: case 232: case 233: case 234: case 235:
         case 236: case 237: case 238: case 239: case 240: case 241: case 242:   // atomics: type, result, pointer, ...
             if (n >= 3) written_ptrs.insert(w[2]);
             break;
@@ -966,6 +966,7 @@ bool make_shader_info(const uint8_t* code, const uint8_t* control, std::vector<u
     else if (!reflect_spirv(spirv.data(), spirv.size(), out.refl, error)) return false;
     out.stage = out.refl.stage;
     out.spirv = std::move(spirv);
+    out.spirv_words = out.spirv.size();
     if (c.const_size) {
         if (uint64_t(c.const_offset) + c.const_size > c.code_size) return fail("constant data outside the code block");
         out.constants.assign(code + c.const_offset, code + c.const_offset + c.const_size);
@@ -1008,6 +1009,7 @@ const char* source_name(NvnSource s) {
     case NvnSource::PushConstants: return "push constants";
     case NvnSource::TexturePoolArray: return "texture pool array";
     case NvnSource::SamplerPoolArray: return "sampler pool array";
+    case NvnSource::OrderedTarget: return "ordered target";
     default: return "unknown";
     }
 }
@@ -1609,6 +1611,7 @@ const ShaderInfo* ShaderCache::load(const std::string& hash, const uint8_t* code
     auto info = std::make_unique<ShaderInfo>();
     std::string error;
     if (!make_shader_info(code, control, std::move(words), record_ptr, *info, &error, pre ? &pre->refl : nullptr)) return miss(error);
+    info->spirv = std::vector<uint32_t>();
     std::string flush;
     const ShaderInfo* out;
     {
@@ -1691,6 +1694,7 @@ bool ShaderCache::reload_spirv(ShaderInfo& s, const std::string& hash) {
         return false;
     }
     s.spirv = std::move(words);
+    s.spirv_words = s.spirv.size();
     s.refl = std::move(refl);
     ++s.gen;
     NXLOG_I("nvn", "spv_hot: %s read again: %zu SPIR-V words, generation %llu", hash.c_str(), s.spirv.size(),
@@ -1786,6 +1790,7 @@ const ShaderInfo* ShaderCache::load_stub(const std::string& hash) {
     if (info) {
         info->stage = info->refl.stage;
         info->spirv = std::move(words);
+        info->spirv_words = info->spirv.size();
     }
     std::lock_guard lk(lock_);
     if (auto it = stubs_.find(hash); it != stubs_.end()) {
@@ -1798,11 +1803,46 @@ const ShaderInfo* ShaderCache::load_stub(const std::string& hash) {
     return stubs_.emplace(hash, std::move(info)).first->second.get();
 }
 
-void ShaderCache::release_stub_spirv(const ShaderInfo* s) {
+std::vector<uint32_t> ShaderCache::read_words(const ShaderInfo& s) {
+    std::string bytes;
+    const bool is_read = read_spv(s.hash, bytes) && bytes.size() == s.spirv_words * 4;
+    std::vector<uint32_t> words(is_read ? s.spirv_words : 0);
+    if (is_read) std::memcpy(words.data(), bytes.data(), bytes.size());
+    ShaderReflection moved = s.refl;
+    const bool is_usable = is_read && move_pool_arrays(words, moved);
+    if (is_usable) return words;
+    NXLOG_E("nvn", "shader %s: its SPIR-V could not be read again", s.hash.c_str());
+    return {};
+}
+
+void ShaderCache::release_untaken() {
+    {
+        std::lock_guard lk(lock_);
+        const bool still_loading = loaded_ > loaded_before_ + 100;     // an area load asks for thousands, play for a few
+        loaded_before_ = loaded_;
+        if (still_loading || loaded_ == 0) return;
+    }
+    std::lock_guard lk(pre_mu_);
+    if (pre_.empty()) return;
+    NXLOG_I("nvn", "shader preload: %zu shaders the game did not ask for are freed (%zu MiB)", pre_.size(), pre_bytes_ >> 20);
+    pre_.clear();
+    pre_bytes_ = 0;
+}
+
+std::vector<uint32_t> spirv_of(const ShaderInfo& s) {
+    if (!s.spirv.empty()) return s.spirv;
+    return shader_cache().read_words(s);
+}
+
+std::unordered_set<const ShaderInfo*> ShaderCache::release_stub_spirv() {
+    std::unordered_set<const ShaderInfo*> released;
     std::lock_guard lk(lock_);
-    auto it = stubs_.find(s->hash);
-    if (it == stubs_.end() || it->second.get() != s) return;
-    std::vector<uint32_t>().swap(it->second->spirv);
+    for (auto& [hash, stub] : stubs_) {
+        if (!stub || stub->spirv.empty()) continue;
+        std::vector<uint32_t>().swap(stub->spirv);
+        released.insert(stub.get());
+    }
+    return released;
 }
 
 std::string ShaderCache::results_header() const {

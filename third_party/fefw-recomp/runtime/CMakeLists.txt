@@ -31,6 +31,10 @@ endif()
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     add_compile_options(/W3 -Wno-unused-parameter -Wno-missing-field-initializers -Wno-cast-function-type-mismatch
                         -Wno-cast-function-type-strict -Wno-language-extension-token)
+    # Without cx16 clang cannot inline any std::atomic call of the MSVC headers, so x86-64-v2 is the lowest useful value.
+    # Floating-point results must not depend on it: no fused multiply-adds unless the code asks for them.
+    set(NXRT_CPU "x86-64-v2" CACHE STRING "Processor the runtime is compiled for (clang -march: x86-64-v2, znver5, native, ...)")
+    add_compile_options(-march=${NXRT_CPU} /clang:-ffp-contract=off)
 endif()
 add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _WIN32_WINNT=0x0A00)
 

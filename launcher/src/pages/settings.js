@@ -31,7 +31,7 @@ const SECTIONS = [
         hint: 'settings.opMode.hint' },
       { id: 'upscaler', type: 'select', label: 'settings.upscaler.label', sec: 'dlss', key: 'upscaler', def: 'taau',
         options: [['taau', 'settings.upscaler.taau'], ['fsr3', 'settings.upscaler.fsr3'], ['dlss', 'settings.upscaler.dlss'],
-          ['auto', 'settings.upscaler.auto']],
+          ['cmaa2', 'settings.upscaler.cmaa2'], ['auto', 'settings.upscaler.auto']],
         hint: 'settings.upscaler.hint',
         // the AMD FSR 3 and NVIDIA DLSS files (neither is in the package) and the buttons that fetch them: always shown under the
         // upscaler, whatever is selected, so the download is never hidden behind a choice
@@ -41,7 +41,8 @@ const SECTIONS = [
       { id: 'fsr_dll', type: 'path', label: 'settings.fsrDll.label', sec: 'upscale', key: 'fsr_dll', def: '', placeholder: 'settings.fsrDll.placeholder',
         hint: 'settings.fsrDll.hint' },
       { id: 'frame_gen', type: 'select', label: 'settings.frameGen.label', sec: 'dlss', key: 'frame_gen', def: '0',
-        options: [['0', 'settings.frameGen.off'], ['dlss', 'settings.frameGen.dlss'], ['fsr3', 'settings.frameGen.fsr3']],
+        options: [['0', 'settings.frameGen.off'], ['dlss', 'settings.frameGen.dlss'], ['fsr3', 'settings.frameGen.fsr3'],
+          ['framewarp', 'settings.frameGen.framewarp']],
         hint: 'settings.frameGen.hint' },
       // HDR lives in controls.ini, the file the in-game F1 page writes: nxrt.ini wins over it (play.cpp merge_env),
       // so writing this field to nxrt.ini would pin the mode and quietly override whatever the player picked in F1
@@ -60,18 +61,56 @@ const SECTIONS = [
   {
     title: 'settings.sec.frameRate', icon: 'gauge', file: 'game',
     fields: [
-      // [xc3] fps: 0/30 keeps the 30 Hz cadence/cap; 60 is 60 is the game's native rate (recommended); 90/120 scale via dual-clock (experimental, cutscenes stay 60).
-      { id: 'fps', type: 'select', label: 'settings.fps.label', sec: 'xc3', key: 'fps', def: '60',
-        options: [['0', 'settings.fps.native'], ['60', 'settings.fps.fps60'], ['90', 'settings.fps.fps90'], ['120', 'settings.fps.fps120']],
+      // [xc3] fps also takes any number from 30 up, set in nxrt.ini.
+      { id: 'fps', type: 'select', label: 'settings.fps.label', sec: 'xc3', key: 'fps', def: 'display',
+        options: [['display', 'settings.fps.display'], ['0', 'settings.fps.native'], ['60', 'settings.fps.fps60'],
+          ['unlimited', 'settings.fps.unlimited']],
         normalize: (v) => {
           const s = String(v).trim();
-          if (s === '0' || s === '30') return '0';
-          if (s === '90' || s === '120') return s;
-          return '60';
+          if (s === '') return 'display';
+          return s === '30' ? '0' : s;
         },
         hint: 'settings.fps.hint' },
       { id: 'vsync_cap', type: 'toggle', label: 'settings.vsyncCap.label', sec: 'latency', key: 'vsync_cap', def: '1',
         hint: 'settings.vsyncCap.hint' },
+    ],
+  },
+  {
+    // [xc3] graphics options (xc3_boot.cpp arm_graphics_options), read at start; the defaults are the game's own look
+    title: 'settings.sec.graphics', icon: 'sparkles', file: 'game',
+    fields: [
+      { id: 'motion_blur', type: 'toggle', label: 'settings.motionBlur.label', sec: 'xc3', key: 'motion_blur', def: '1',
+        hint: 'settings.motionBlur.hint' },
+      { id: 'depth_of_field', type: 'toggle', label: 'settings.depthOfField.label', sec: 'xc3', key: 'depth_of_field', def: '1',
+        hint: 'settings.depthOfField.hint' },
+      { id: 'sharp_depth_of_field', type: 'toggle', label: 'settings.sharpDof.label', sec: 'xc3', key: 'sharp_depth_of_field', def: '0',
+        hint: 'settings.sharpDof.hint' },
+      { id: 'sharpening', type: 'select', label: 'settings.sharpening.label', sec: 'xc3', key: 'sharpening', def: '1',
+        options: [['0', 'settings.sharpening.off'], ['0.5', 'x0.5'], ['1', 'settings.sharpening.x1'], ['1.5', 'x1.5'], ['2', 'x2']],
+        hint: 'settings.sharpening.hint' },
+      { id: 'screen_effects', type: 'toggle', label: 'settings.screenEffects.label', sec: 'xc3', key: 'screen_effects', def: '1',
+        hint: 'settings.screenEffects.hint' },
+      { id: 'max_lod', type: 'toggle', label: 'settings.maxLod.label', sec: 'xc3', key: 'max_lod', def: '0',
+        hint: 'settings.maxLod.hint' },
+      { id: 'better_shadows', type: 'toggle', label: 'settings.betterShadows.label', sec: 'xc3', key: 'better_shadows', def: '0',
+        hint: 'settings.betterShadows.hint' },
+      { id: 'shadow_resolution', type: 'select', label: 'settings.shadowRes.label', sec: 'xc3', key: 'shadow_resolution', def: '1',
+        options: [['1', 'settings.shadowRes.x1'], ['2', 'settings.shadowRes.x2'], ['4', 'settings.shadowRes.x4']],
+        hint: 'settings.shadowRes.hint' },
+      { id: 'shadow_distance', type: 'select', label: 'settings.shadowDistance.label', sec: 'xc3', key: 'shadow_distance', def: '1',
+        options: [['1', 'settings.distance.x1'], ['1.5', 'x1.5'], ['2', 'x2'], ['3', 'x3'], ['4', 'x4']],
+        hint: 'settings.shadowDistance.hint' },
+      { id: 'draw_distance', type: 'select', label: 'settings.drawDistance.label', sec: 'xc3', key: 'draw_distance', def: '1',
+        options: [['1', 'settings.distance.x1'], ['1.5', 'x1.5'], ['2', 'x2'], ['3', 'x3'], ['5', 'x5'], ['10', 'x10']],
+        hint: 'settings.drawDistance.hint' },
+      { id: 'enemy_distance', type: 'select', label: 'settings.enemyDistance.label', sec: 'xc3', key: 'enemy_distance', def: '1',
+        options: [['1', 'settings.distance.x1'], ['1.5', 'x1.5'], ['2', 'x2'], ['3', 'x3']],
+        hint: 'settings.enemyDistance.hint' },
+      { id: 'grass_distance', type: 'select', label: 'settings.grassDistance.label', sec: 'xc3', key: 'grass_distance', def: '1',
+        options: [['1', 'settings.distance.x1'], ['1.5', 'x1.5'], ['2', 'x2'], ['3', 'x3'], ['5', 'x5'], ['10', 'x10']],
+        hint: 'settings.grassDistance.hint' },
+      { id: 'deband', type: 'toggle', file: 'controls', label: 'settings.deband.label', sec: 'display', key: 'deband', def: '1',
+        hint: 'settings.deband.hint' },
     ],
   },
   {

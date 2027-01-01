@@ -49,6 +49,7 @@ public:
     void sim_begin();
     void input_sample();
     void sim_end();
+    uint64_t sim_id() const;      // of the frame in progress (0: frames are not counted)
     // True while Reflex sets the frame pace itself (its sleep keeps the cap as the minimum interval between simulation starts): the frame limiter then does not
     // wait at the frame boundary, because two pacers on one frame accumulate each other's sleeps (S21, [latency] reflex_limiter).
     bool paces_frames() const;
@@ -56,6 +57,12 @@ public:
     void submit_begin();
     uint64_t present_begin();     // the id for VkPresentIdKHR (0 when disabled)
     void present_end();
+    // The next present shows a picture again (no simulated frame behind it): it gets no id and no markers.
+    void mark_next_present_extra();
+    // Frame Warp's presenter (another thread) shows the frames. take_presented_sim: the render thread hands a frame over, which ends
+    // its time in flight; the presenter then marks the present that first shows it with mark_next_present_shows(that id).
+    uint64_t take_presented_sim();
+    void mark_next_present_shows(uint64_t sim);
     uint32_t present_sim_id() const;   // simulation id the present in progress shows (0: none); for the frame trace probe
 
     // Timings. Reflex: the driver's own frame reports; always: the host proxy input sample -> present returned.

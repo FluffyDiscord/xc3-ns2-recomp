@@ -19,6 +19,7 @@
 
 #include "nvn_app.h"
 #include "nvn_pipeline.h"
+#include "nvn_pipeline_store.h"
 #include "nvn_shaders.h"
 #include "nxrt/config.h"
 #include "nxrt/nvn_backend.h"
@@ -218,7 +219,7 @@ NXTEST(load_stub_and_release) {
     CHECK(a->refl.stage == ShaderStage::Vertex);
     CHECK(!a->spirv.empty());
     CHECK(cache.load_stub(vhash) == a);
-    cache.release_stub_spirv(a);
+    CHECK(cache.release_stub_spirv().contains(a));
     CHECK(a->spirv.empty());
     CHECK(cache.load_stub(vhash) == a);
     CHECK(!a->spirv.empty());
@@ -300,7 +301,7 @@ NXTEST(keeps_cache_file_when_asked) {
     std::error_code ec;
     const auto size = fs::exists(td.path / "pipeline_cache.bin") ? fs::file_size(td.path / "pipeline_cache.bin", ec) : 0;
     std::printf("    pipeline cache file: %llu bytes\n", static_cast<unsigned long long>(size));
-    CHECK(size > 1000);
+    CHECK(size > nxrt::nvn::be::gpu::PipelineStore::kEmptyBytes);
 }
 
 // After a finished run, a second call with only_if_needed does nothing (already_ready, no parts); with force it runs again.

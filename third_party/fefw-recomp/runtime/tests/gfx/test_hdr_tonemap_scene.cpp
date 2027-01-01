@@ -84,10 +84,12 @@ NXTEST(patches_both_tone_maps_into_valid_modules) {
         for (size_t i = 0; i < 5 && out.size() >= 5; ++i)
             if (i != 3) CHECK_EQ(out[i], in[i]);
         CHECK(out[3] > in[3]);
-        // the inserted code: three stores of the clamp inputs and three of the outputs, three more volume samples (the game's curve)
+        // no new stores or samples: each volume sample is read at another coordinate and scaled
         printf("hdr_tonemap_scene: %s patched (%zu -> %zu words)\n", name, in.size(), out.size());
-        CHECK_EQ(count_op(out, 62), count_op(in, 62) + 6);
-        CHECK_EQ(count_op(out, 87), count_op(in, 87) + 3);
+        CHECK_EQ(count_op(out, 62), count_op(in, 62));
+        CHECK_EQ(count_op(out, 87), count_op(in, 87));
+        const int scaled = count_op(out, 142) - count_op(in, 142);
+        CHECK(scaled == 1 || scaled == 2);
         // the other tone-map patches leave it alone
         std::vector<uint32_t> other;
         CHECK(!hdr::spirv_hdr_tonemap(in, other));

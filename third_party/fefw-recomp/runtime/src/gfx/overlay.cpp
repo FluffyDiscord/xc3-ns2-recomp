@@ -16,6 +16,7 @@
 #include <SDL3/SDL_stdinc.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cfloat>
 #include <chrono>
@@ -186,13 +187,18 @@ void clear_imgui_input(ImGuiContext* ctx) {
 }  // namespace
 
 namespace {
-std::atomic<int> g_shader_backlog{0};
+std::array<std::atomic<int>, 3> g_shader_backlog{};
 inline ImU32 rgba_to_imu32(uint32_t rgba) {
     return IM_COL32((rgba >> 24) & 0xFF, (rgba >> 16) & 0xFF, (rgba >> 8) & 0xFF, rgba & 0xFF);
 }
 }
-void set_shader_backlog(int pending) { g_shader_backlog.store(pending < 0 ? 0 : pending, std::memory_order_relaxed); }
-int shader_backlog() { return g_shader_backlog.load(std::memory_order_relaxed); }
+void set_shader_backlog(ShaderWork source, int pending) { g_shader_backlog[static_cast<size_t>(source)].store(std::max(pending, 0), std::memory_order_relaxed); }
+
+int shader_backlog() {
+    int total = 0;
+    for (const std::atomic<int>& pending : g_shader_backlog) total += pending.load(std::memory_order_relaxed);
+    return total;
+}
 
 void HudCanvas::rect_filled(float x0, float y0, float x1, float y1, uint32_t rgba, float rounding) const {
     if (draw_list) static_cast<ImDrawList*>(draw_list)->AddRectFilled(ImVec2(x0, y0), ImVec2(x1, y1), rgba_to_imu32(rgba), rounding);
@@ -482,16 +488,17 @@ struct Overlay::Impl {
     void shutdown_perf_hud();
     void draw_counter(const FrameInfo& f, double now_s);
     void draw_perf_hud(const FrameInfo& f, double now_s);
-    // The "Preparing shaders" note: shown once the backlog has stood for a second and a half, gone a second after it is empty.
+    // The "Preparing shaders" progress bar of the start: shown once the backlog has stood for a second and a half, gone for good a second
+    // after it is empty (shaders found later are prepared without a word).
     bool note_enabled = true;
     bool note_read = false;
     double note_since_s = -1.0, note_empty_s = -1.0;
     int note_peak = 0;
     bool note_visible(double now_s);
     void draw_note(const FrameInfo& f);
-    // The same progress in the window title ([nvn] compile_note_title, on by default): the bottom note is opt-in.
+    // The same progress in the window title ([nvn] compile_note_title, off by default).
     bool title_note_read = false;
-    bool title_note_enabled = true;
+    bool title_note_enabled = false;
     std::string title_base;      // the window title before the first progress update
     std::string title_shown;     // the title this class last set
     void update_title_note();
@@ -1951,7 +1958,7 @@ void Overlay::Impl::draw_counter(const FrameInfo& f, double now_s) {
 bool Overlay::Impl::note_visible(double now_s) {
     if (!note_read) {
         note_read = true;
-        note_enabled = nxrt::config_get_bool("nvn", "compile_note", false);   // opt-in: the window title carries it by default
+        note_enabled = nxrt::config_get_bool("nvn", "compile_note", true);
     }
     const int pending = shader_backlog();
     if (!note_enabled) return false;
@@ -1961,32 +1968,41 @@ bool Overlay::Impl::note_visible(double now_s) {
         note_peak = std::max(note_peak, pending);
         return now_s - note_since_s >= 1.5;
     }
-    if (note_since_s < 0) return false;
     if (note_empty_s < 0) note_empty_s = now_s;
-    if (now_s - note_empty_s >= 1.0) { note_since_s = -1.0; return false; }
-    return now_s - note_since_s >= 1.5;
+    if (now_s - note_empty_s >= 1.0) { note_enabled = false; return false; }
+    return note_since_s >= 0 && now_s - note_since_s >= 1.5;
 }
 
 void Overlay::Impl::draw_note(const FrameInfo& f) {
-    char text[96];
-    const int pending = shader_backlog();
-    if (pending > 0) std::snprintf(text, sizeof text, "Preparing shaders (%d left)", pending);
-    else std::snprintf(text, sizeof text, "Preparing shaders (done)");
+    const int total = note_peak;
+    const int done = total - std::min(shader_backlog(), total);
+    const float fraction = total > 0 ? static_cast<float>(done) / static_cast<float>(total) : 1.f;
+    char count[48];
+    std::snprintf(count, sizeof count, "%d / %d (%d%%)", done, total, static_cast<int>(fraction * 100.f));
+    const char* label = "Preparing shaders";
+
     ImFont* font = ImGui::GetFont();
-    const float size = std::clamp(std::round(static_cast<float>(f.extent.height) / 60.f), 12.f, 28.f);
-    const float pad = size * 0.4f;
-    const ImVec2 sz = font->CalcTextSizeA(size, FLT_MAX, 0.0f, text);
-    const float W = static_cast<float>(f.extent.width), H = static_cast<float>(f.extent.height);
-    const float x0 = (W - sz.x) * 0.5f - pad, y0 = H - size * 0.8f - sz.y - 2.f * pad;
+    const float size = std::clamp(std::round(static_cast<float>(f.extent.height) / 60.f), 12.f, 32.f);
+    const float pad = size * 0.6f, bar_height = size * 0.5f;
+    const float count_width = font->CalcTextSizeA(size, FLT_MAX, 0.0f, count).x;
+    const float width = std::min(size * 26.f, static_cast<float>(f.extent.width) - 4.f * pad);
+    const float height = size + bar_height + 2.5f * pad;
+    const float left = (static_cast<float>(f.extent.width) - width) * 0.5f, top = static_cast<float>(f.extent.height) - size - height;
+    const float bar_left = left + pad, bar_right = left + width - pad, bar_top = top + height - pad - bar_height;
+
     ImDrawList* dl = ImGui::GetForegroundDrawList();
-    dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x0 + sz.x + 2.f * pad, y0 + sz.y + 2.f * pad), IM_COL32(0, 0, 0, 120), size * 0.3f);
-    dl->AddText(font, size, ImVec2(x0 + pad, y0 + pad), IM_COL32(255, 255, 255, 220), text);
+    dl->AddRectFilled(ImVec2(left, top), ImVec2(left + width, top + height), IM_COL32(0, 0, 0, 170), size * 0.3f);
+    dl->AddText(font, size, ImVec2(bar_left, top + pad), IM_COL32(255, 255, 255, 230), label);
+    dl->AddText(font, size, ImVec2(bar_right - count_width, top + pad), IM_COL32(255, 255, 255, 230), count);
+    dl->AddRectFilled(ImVec2(bar_left, bar_top), ImVec2(bar_right, bar_top + bar_height), IM_COL32(255, 255, 255, 50), bar_height * 0.5f);
+    const float filled_right = std::max(bar_left + bar_height, bar_left + (bar_right - bar_left) * fraction);
+    dl->AddRectFilled(ImVec2(bar_left, bar_top), ImVec2(filled_right, bar_top + bar_height), IM_COL32(90, 190, 255, 255), bar_height * 0.5f);
 }
 
 void Overlay::Impl::update_title_note() {
     if (!title_note_read) {
         title_note_read = true;
-        title_note_enabled = nxrt::config_get_bool("nvn", "compile_note_title", true);
+        title_note_enabled = nxrt::config_get_bool("nvn", "compile_note_title", false);
     }
     if (!title_note_enabled) return;
     if (title_base.empty()) {

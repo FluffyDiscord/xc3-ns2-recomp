@@ -29,9 +29,12 @@ bool hudless_candidate(Texture* t, bool blended);
 bool hudless_is_window_texture(Texture* t);
 void hudless_note_scene_drawn();
 bool hudless_scene_drawn_this_frame();
+void hudless_note_graded_scene();             // the game's tone map drew a scene this frame
+bool hudless_has_graded_scene(bool again);    // present: the picture shown holds one (a film or a 2D screen does not)
 bool hudless_pillarbox_cleared();
 void hudless_mark_pillarbox_cleared();
 void hudless_capture(Frame& f, Texture* t);
+bool hudless_records_scene_share(Texture* t);   // this frame's copy of t is made and t is the float window of an HDR scene
 bool hudless_failed_this_frame();     // a capture of this frame failed (no copy, and no later draw of the frame is tried)
 uint64_t hudless_capture_count();     // copies made so far
 

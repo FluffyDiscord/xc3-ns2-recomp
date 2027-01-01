@@ -34,16 +34,49 @@ Default controls (`controls.ini`, `[bindings.all]`):
 
 | setting | where | meaning |
 |---|---|---|
-| `[xc3] fps` | `nxrt.ini` | frame-rate target (60) |
+| `[xc3] fps` | `nxrt.ini` | frame rate: `display` (default) matches your display, a number from `30` up (e.g. `72`, `144`, `165`) sets the rate, `unlimited` has no limit, `0` is 30 fps; `[display] fps_limit` in `controls.ini` still applies, the lower one wins |
+| `[xc3] cutscene_fps` | `nxrt.ini` | frame rate of cutscenes and films when the game runs above 60 fps: `60` (default), `0` for the same rate as the game |
+| `[xc3] panini` | `nxrt.ini` | on screens wider than 16:9: `0` to `1`, how much the stretched left and right edges of the 3D picture are bent back (default `0.75`; `0.3` leaves as much stretch as the edges have at 16:9); a higher value costs a little detail in the middle and some graphics card time, `0` turns it off; it stays off with `[dlss] frame_gen` |
+| `[xc3] camera_lower` | `nxrt.ini` | `0` to `20`: how much lower the camera of the field and of fights looks, in percent of the picture's height (default `6` on screens wider than 16:9, else `0`); a higher value shows more of the ground in front of the character |
 | `[gfx] present_mode` | `nxrt.ini` | `fifo` (default), `fifo_relaxed` for VRR |
-| `[dlss] upscaler` | `nxrt.ini` | `taau` (default), `fsr3` or `dlss` |
+| `[dlss] upscaler` | `nxrt.ini` | `taau` (default), `fsr3`, `dlss` (with `render_quality = native` this is DLAA) or `bilinear` (no anti-aliasing) |
 | `[upscale] render_quality` | `nxrt.ini` | internal resolution: `native`, `quality`, ... (the F1 page writes it) |
 | `[upscale] fsr_dll`, `dlss_dll` | `nxrt.ini` | where the FSR 3 / Streamline DLLs are, if not in `upscalers\` |
-| `[hdr] mode` | `controls.ini` | HDR output; set from F1 |
+| `[dlss] frame_gen` | `nxrt.ini` | `0` (default), `dlss`, `fsr3` or `framewarp` (NVIDIA Reflex 2 Frame Warp, with `dlss` upscaling) |
+| `[latency] mode` | `nxrt.ini` | `off` (default), `on` or `boost`: NVIDIA Reflex or AMD Anti-Lag 2; `framewarp` turns it on by itself, `[dlss] frame_gen = dlss` keeps it off |
+| `[hdr] mode` | `controls.ini` | HDR output: `auto` (default, on when Windows has HDR on), `on` or `off`; set from F1 |
+| `[hdr] paper_white_nits`, `peak_nits` | `controls.ini` | brightness of normal white (`0` = 203) and of the brightest highlights (`0` = what the display reports) |
 | `[display] window_mode`, `width`, `height` | `controls.ini` | window |
 
 Settings that exist in both files are noted in the file itself; where they disagree, the `nxrt.ini` value wins and
 the F1 page will not stick, so leave those lines commented out unless you mean to pin them.
+
+## Graphics Options
+
+If you want to change the game's look beyond the console's, set these `[xc3]` keys in `nxrt.ini` (the launcher's
+Graphics options section writes them). Each default is the console's look, and the game reads them at start:
+
+| key | default | what it does |
+|---|---|---|
+| `motion_blur` | `1` | `0` removes the blur of fast camera turns |
+| `depth_of_field` | `1` | `0` keeps the background sharp |
+| `sharp_depth_of_field` | `0` | `1` narrows the depth of field blur |
+| `sharpening` | `1` | `0` to `2`: strength of the game's own sharpening of the 3D picture (`0` turns it off) |
+| `screen_effects` | `1` | `0` removes the screen effects of cutscenes and events, chromatic aberration among them |
+| `max_lod` | `0` | `1` keeps models and terrain at their detailed versions farther away |
+| `better_shadows` | `0` | `1` tightens the shadow filter and the cascades near the camera |
+| `shadow_resolution` | `1` | `2` or `4`: shadow maps that many times larger (x4 needs about 2 GB of video memory) |
+| `shadow_distance` | `1` | `1` to `4`: how far shadows reach |
+| `draw_distance` | `1` | `0.5` to `10`: how far terrain, props and buildings are drawn |
+| `enemy_distance` | `1` | `0.5` to `3`: how far enemies and people appear (above `1`, more can be out at once) |
+| `grass_distance` | `1` | `0.5` to `10`: how far grass reaches |
+
+The game always has room for the larger distances: its spawner table, physics contact pool, two heaps, GPU
+instance buffers and grass arena are larger than the console's, as in the pull request.
+
+Two more picture options live elsewhere: `[dlss] upscaler = cmaa2` anti-aliases each frame without a history
+(no ghosting), and `[display] deband` in `controls.ini` (on by default) hides the colour bands in dark skies and
+fog in SDR. These options are ported from jmars125's xc3-recomp pull request 151.
 
 ## Adding a setting
 

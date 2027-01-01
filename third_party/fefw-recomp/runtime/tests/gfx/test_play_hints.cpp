@@ -58,12 +58,12 @@ NXTEST(verdicts_follow_the_value) {
     CHECK(tag_is(play::hint_gamma(1.2), "brighter"));
     CHECK(tag_is(play::hint_peak(0), "from Windows"));
     CHECK(tag_is(play::hint_peak(1000), "typical HDR"));
-    CHECK(tag_is(play::hint_paper_white(0), "from Windows"));
+    CHECK(tag_is(play::hint_paper_white(0), "203 nits"));
     CHECK(tag_is(play::hint_paper_white(200), "typical"));
     CHECK(tag_is(play::hint_paper_white(100), "dark room"));
-    CHECK(tag_is(play::hint_boost(0.0), "SDR look"));
+    CHECK(tag_is(play::hint_boost(0.0), "like Accurate"));
     CHECK(tag_is(play::hint_boost(0.4), "gentle"));
-    CHECK(tag_is(play::hint_ui_white(0, 200), "same as paper white"));
+    CHECK(tag_is(play::hint_ui_white(0, 200), "from Windows"));
     CHECK(tag_is(play::hint_ui_white(120, 200), "dimmer than the game"));
     CHECK(tag_is(play::hint_ui_white(300, 200), "brighter than the game"));
 }

@@ -4,6 +4,7 @@
 // Ideas taken from SuperMarioWonderRecomp (MIT) docs/nvn/DEBUG-2.md #69 (ASTC on NVIDIA desktop) and #70 (iGPU listed first):
 // the checks and the GPU rule are written from scratch, see docs/S4b.md.
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <cmath>
@@ -14,8 +15,8 @@
 #include <memory>
 #include <mutex>
 #include <tuple>
-#include <unordered_map>
 
+#include "command_recorder.h"
 #include "nxrt/config.h"
 #include "nxrt/diag.h"
 #include "nxrt/gauge.h"
@@ -27,6 +28,7 @@
 #include "vk_gauges.h"
 #include "extras/framegen.h"
 #include "extras/framegen_ffx.h"
+#include "extras/framewarp.h"
 #include "extras/temporal.h"
 
 #include <vk_mem_alloc.h>
@@ -61,6 +63,24 @@ namespace {
 
 constexpr const char* kTag = "gfx";
 constexpr const char* kValidationLayer = "VK_LAYER_KHRONOS_validation";
+
+std::atomic<uint64_t> g_destroyed_count{0};
+
+// The driver's function behind one of volk's pointers.
+template <auto* Function>
+inline std::remove_pointer_t<decltype(Function)> driver = nullptr;
+
+template <auto* Function, class Handle>
+void VKAPI_CALL destroy_and_count(VkDevice device, Handle handle, const VkAllocationCallbacks* allocator) {
+    g_destroyed_count.fetch_add(1);
+    driver<Function>(device, handle, allocator);
+}
+
+template <auto* Function, class Handle>
+void count_calls() {
+    driver<Function> = *Function;
+    *Function = destroy_and_count<Function, Handle>;
+}
 
 std::string lower(std::string s) {
     for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -281,13 +301,13 @@ struct Device::Impl {
     std::mutex first_error_mu;
     std::string first_error;
 
-    // sticky device-lost latch + cached VK_EXT_device_fault string + interned NV checkpoint tags
+    // sticky device-lost latch + cached VK_EXT_device_fault string + ring of the latest NV checkpoints
     std::atomic<bool> device_lost{false};
     std::mutex fault_mu;
     std::string fault_text;
     bool fault_queried = false;
-    std::mutex cp_mu;
-    std::unordered_map<std::string, std::unique_ptr<char[]>> cp_intern;
+    std::array<Checkpoint, 16384> checkpoints;
+    std::atomic<uint32_t> next_checkpoint{0};
 
     // image-format cache
     struct Key {
@@ -518,6 +538,10 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
         if (has_layer(kValidationLayer)) {
             inst_layers.push_back(kValidationLayer);
             validation_ = true;
+            vkEnumerateInstanceExtensionProperties(kValidationLayer, &n, nullptr);   // the global list has no extensions of layers
+            const size_t global_count = iexts.size();
+            iexts.resize(global_count + n);
+            vkEnumerateInstanceExtensionProperties(kValidationLayer, &n, iexts.data() + global_count);
         } else {
             NXLOG_W(kTag, "validation requested but %s is not installed (Vulkan SDK): continuing without", kValidationLayer);
         }
@@ -708,8 +732,6 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     vkGetPhysicalDeviceProperties(physical_, &props_);
     note_render_gpu_info(static_cast<int>(pick), gpus_[pick].vendor_id, gpus_[pick].name.c_str());
 
-    extras::streamline_check_framegen(physical_);   // before device/swapchain hooks can allocate FG resources
-
     // features: the NVN back end wants everything the GPU offers (translated Maxwell shaders use Float64, subgroup operations,
     // DrawParameters, image gather, non-uniform indexing, geometry stages ...), so the device is created with every core 1.0
     // to 1.3 feature that is available (except robustBufferAccess) plus the extension features below.
@@ -736,6 +758,7 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT agpl = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT};
     VkPhysicalDeviceTransformFeedbackFeaturesEXT atfb = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT};
     VkPhysicalDeviceIndexTypeUint8FeaturesEXT au8 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES_EXT};
+    VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT avad = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT};
     VkPhysicalDevicePresentIdFeaturesKHR apid = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR};
     VkPhysicalDeviceAntiLagFeaturesAMD aal = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ANTI_LAG_FEATURES_AMD};
     VkPhysicalDevicePipelineRobustnessFeaturesEXT aprb = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_FEATURES_EXT};
@@ -761,6 +784,9 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     const bool x_cbc = add_ext(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME, &acbc);
     const bool x_eds3 = add_ext(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME, &aeds3);
     const bool x_vids = add_ext(VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME, &avids);
+    // Maxwell fetches 32-bit attributes from any offset and stride; Vulkan only allows it with this feature (VUID-vkCmdDraw-format-10390).
+    VkPhysicalDeviceLegacyVertexAttributesFeaturesEXT legacy_vertex_attributes = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LEGACY_VERTEX_ATTRIBUTES_FEATURES_EXT};
+    if (x_vids) add_ext(VK_EXT_LEGACY_VERTEX_ATTRIBUTES_EXTENSION_NAME, &legacy_vertex_attributes);
     const bool x_drua = add_ext(VK_EXT_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_EXTENSION_NAME, &adrua);
     const bool x_tfb = add_ext(VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME, &atfb);
     // Compute shader derivatives. Some of the game's compute shaders declare SPV_KHR_compute_shader_derivatives
@@ -771,6 +797,9 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     add_ext(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME, &acsd);
     // 8-bit index buffers (the EXT and the KHR extension share the feature struct)
     const bool x_u8 = add_ext(VK_EXT_INDEX_TYPE_UINT8_EXTENSION_NAME, &au8) || add_ext("VK_KHR_index_type_uint8", &au8);
+    // per-instance vertex streams that step every N instances (NVN's divisor > 1; the EXT and the KHR extension share the feature struct)
+    const bool x_vad_khr = add_ext("VK_KHR_vertex_attribute_divisor", &avad);
+    const bool x_vad = x_vad_khr || add_ext(VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME, &avad);
     // pipelines linked from separately compiled shader parts (nvn_gpl.cpp): needs VK_KHR_pipeline_library next to the extension itself
     const bool x_gpl = has_dext(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) && has_dext(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME) &&
                        add_ext(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME, &agpl);
@@ -781,6 +810,11 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     const bool x_pid = !headless && add_ext(VK_KHR_PRESENT_ID_EXTENSION_NAME, &apid);
     const bool x_ll2 = x_pid && has_dext(VK_NV_LOW_LATENCY_2_EXTENSION_NAME);
     if (x_ll2) dev_exts.push_back(VK_NV_LOW_LATENCY_2_EXTENSION_NAME);
+    VkPhysicalDevicePresentId2FeaturesKHR apid2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR};
+    VkPhysicalDevicePresentTimingFeaturesEXT aptm = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_TIMING_FEATURES_EXT};
+    const bool x_ptm = !headless && x_surfcaps2 && has_dext(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) &&
+                       has_dext(VK_EXT_PRESENT_TIMING_EXTENSION_NAME) && add_ext(VK_KHR_PRESENT_ID_2_EXTENSION_NAME, &apid2) &&
+                       add_ext(VK_EXT_PRESENT_TIMING_EXTENSION_NAME, &aptm);
     const bool x_aal = !headless && add_ext(VK_AMD_ANTI_LAG_EXTENSION_NAME, &aal);
     VkPhysicalDeviceShaderEarlyAndLateFragmentTestsFeaturesAMD aeal = {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_EARLY_AND_LATE_FRAGMENT_TESTS_FEATURES_AMD};
@@ -788,6 +822,8 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT afbl = {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES_EXT};
     const bool x_fbl = add_ext(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME, &afbl);
+    VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR adrlr = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR};
+    const bool x_drlr = add_ext(VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME, &adrlr);
     // VK_EXT_device_fault: when the GPU drops the device, the driver can say what it was executing and at which address,
     // instead of only the -4 the submit returned (nvn_gpu.cpp device_fault_text). The feature struct goes into the
     // availability chain with the others, so nothing is enabled that the physical device does not report (issue 10).
@@ -800,6 +836,8 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     features_.memory_budget = has_dext(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
     if (features_.memory_budget) dev_exts.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
     if (has_dext(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME)) { dev_exts.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME); features_.push_descriptor = true; }
+    features_.calibrated_timestamps = has_dext(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
+    if (features_.calibrated_timestamps) dev_exts.push_back(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
     // robust access per pipeline, for the translated shaders' uniform buffers only (nvn_pipeline.cpp ubo_robustness); robustness2 is
     // enabled for its pipeline behaviour, not its device-wide features (left off: they cost speed)
     const bool x_prb = add_ext(VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME, &aprb);
@@ -859,6 +897,7 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     features_.fragment_shader_interlock = x_fsi && afsi.fragmentShaderPixelInterlock;
     features_.early_and_late_fragment_tests_amd = x_eal && aeal.shaderEarlyAndLateFragmentTests;
     features_.attachment_feedback_loop_layout = x_fbl && afbl.attachmentFeedbackLoopLayout;
+    features_.dynamic_rendering_local_read = x_drlr && adrlr.dynamicRenderingLocalRead;
     features_.depth_clip_control = x_dcc && adcc.depthClipControl;
     features_.depth_clip_enable = x_dce && adce.depthClipEnable;
     features_.provoking_vertex_last = x_pv && apv.provokingVertexLast;
@@ -869,6 +908,16 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     features_.dynamic_rendering_unused_attachments = x_drua && adrua.dynamicRenderingUnusedAttachments;
     features_.transform_feedback = x_tfb && atfb.transformFeedback;
     features_.index_type_uint8 = x_u8 && au8.indexTypeUint8;
+    features_.vertex_attribute_divisor = x_vad && avad.vertexAttributeInstanceRateDivisor;
+    if (features_.vertex_attribute_divisor) {
+        VkPhysicalDeviceVertexAttributeDivisorPropertiesKHR vdp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_KHR};
+        VkPhysicalDeviceVertexAttributeDivisorPropertiesEXT vdp_ext = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_EXT};
+        VkPhysicalDeviceProperties2 vpp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, x_vad_khr ? static_cast<void*>(&vdp) : &vdp_ext};
+        vkGetPhysicalDeviceProperties2(physical_, &vpp);
+        features_.max_vertex_attrib_divisor = x_vad_khr ? vdp.maxVertexAttribDivisor : vdp_ext.maxVertexAttribDivisor;
+        // NVN draws with a base instance: without supportsNonZeroFirstInstance such a stream steps every instance instead
+        if (x_vad_khr && !vdp.supportsNonZeroFirstInstance) features_.vertex_attribute_divisor = false;
+    }
     if (features_.transform_feedback) {   // transformFeedbackQueries is a property: the primitive counters of indirect draws under feedback need it
         VkPhysicalDeviceTransformFeedbackPropertiesEXT tfp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_PROPERTIES_EXT};
         VkPhysicalDeviceProperties2 tfpp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &tfp};
@@ -886,6 +935,7 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     }
     features_.hdr_metadata = x_hdrmd;
     features_.present_id = x_pid && apid.presentId;
+    features_.present_timing = x_ptm && apid2.presentId2 && aptm.presentTiming;
     features_.low_latency2 = x_ll2 && features_.present_id;
     features_.anti_lag = x_aal && aal.antiLag;
     features_.device_fault = adf.deviceFault == VK_TRUE;
@@ -928,17 +978,21 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
 #endif
     // [dlss] frame_gen = fsr3: the FSR 3 swapchain presents and acquires on queues of its own (extras/framegen_ffx.h)
     uint32_t fg_queues = 0;
+    const bool own_presenter = extras::framewarp_requested() || extras::framegen_dlss();
+    uint32_t presenter_queues = 0;   // [dlss] frame_gen = dlss or framewarp: the presenter thread submits and presents on a queue of its own
     if (!headless) {
         uint32_t nfam = 0;
         vkGetPhysicalDeviceQueueFamilyProperties(physical_, &nfam, nullptr);
         std::vector<VkQueueFamilyProperties> fams(nfam);
         vkGetPhysicalDeviceQueueFamilyProperties(physical_, &nfam, fams.data());
         if (queue_family_ < nfam) fg_queues = extras::ffx_fg_extra_queues(fams[queue_family_].queueCount);
+        const bool spare_queue = queue_family_ < nfam && fams[queue_family_].queueCount > 1 + fg_queues;
+        if (own_presenter && spare_queue) presenter_queues = 1;
     }
     const float prio[4] = {1.0f, 1.0f, 1.0f, 1.0f};
     VkDeviceQueueCreateInfo qci = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     qci.queueFamilyIndex = queue_family_;
-    qci.queueCount = 1 + fg_queues;
+    qci.queueCount = 1 + fg_queues + presenter_queues;
     qci.pQueuePriorities = prio;
     VkDeviceCreateInfo dci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &en};
     dci.queueCreateInfoCount = 1;
@@ -955,8 +1009,16 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
         vkGetDeviceProcAddr = sl_gdpa;
     }
     volkLoadDevice(device_);
+    recorder::install(config_get_bool("nvn", "render_threads", true));
+    count_calls<&vkDestroyImageView, VkImageView>();
+    count_calls<&vkDestroySampler, VkSampler>();
+    count_calls<&vkDestroyBuffer, VkBuffer>();
+    count_calls<&vkDestroyBufferView, VkBufferView>();
     vkGetDeviceQueue(device_, queue_family_, 0, &queue_);
     if (fg_queues) extras::ffx_fg_install(*this, fg_queues);
+    if (presenter_queues) vkGetDeviceQueue(device_, queue_family_, 1 + fg_queues, &present_queue_);
+    if (own_presenter)
+        NXLOG_I(kTag, "%s", present_queue_ ? "the presenter has a queue of its own" : "one queue only: the presenter shares it");
 
     uint32_t nq = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(physical_, &nq, nullptr);
@@ -1278,17 +1340,26 @@ VkResult Device::create_buffer(VkDeviceSize size, VkBufferUsageFlags usage, Memo
                     static_cast<unsigned long long>(b_dl.load() >> 20), static_cast<unsigned long long>(n_sys.load()), static_cast<unsigned long long>(b_sys.load() >> 20));
         }
     }
+    constexpr VkBufferUsageFlags kDescriptorUsage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                                                    VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT;
     b.size = size;
     b.mapped = info.pMappedData;
+    b.fits_descriptor = (usage & kDescriptorUsage) != 0;
     set_name(VK_OBJECT_TYPE_BUFFER, reinterpret_cast<uint64_t>(b.buffer), name);
     *out = b;
     return VK_SUCCESS;
 }
 
 void Device::destroy_buffer(Buffer& b) {
-    if (b.buffer) { vmaDestroyBuffer(vma_, b.buffer, b.allocation); vk_gauge_buffers().sub(1); }
+    if (b.buffer) {
+        if (b.fits_descriptor) g_destroyed_count.fetch_add(1);   // the allocator has the driver's own function
+        vmaDestroyBuffer(vma_, b.buffer, b.allocation);
+        vk_gauge_buffers().sub(1);
+    }
     b = Buffer{};
 }
+
+uint64_t get_destroyed_count() { return g_destroyed_count.load(std::memory_order_acquire); }
 
 void Device::flush_buffer(const Buffer& b) {
     if (b.allocation) vmaFlushAllocation(vma_, b.allocation, 0, VK_WHOLE_SIZE);
@@ -1342,6 +1413,7 @@ bool Device::submit_once(const std::function<void(VkCommandBuffer)>& fn) {
 
 void Device::wait_idle() {
     if (!device_ || device_lost()) return;
+    recorder::drain();
     VkResult r = VK_SUCCESS;
     {
         std::lock_guard<std::mutex> ql(queue_mutex_);
@@ -1449,25 +1521,12 @@ std::string Device::query_device_fault() const {
     return impl_->fault_text;
 }
 
-void Device::cmd_checkpoint(VkCommandBuffer cb, const char* tag) const {
-    if (!impl_ || !features_.device_diagnostic_checkpoints || !vkCmdSetCheckpointNV || !cb || !tag || !*tag || device_lost()) return;
-    const char* stable = nullptr;
-    {
-        std::lock_guard<std::mutex> lk(impl_->cp_mu);
-        auto it = impl_->cp_intern.find(tag);
-        if (it != impl_->cp_intern.end()) {
-            stable = it->second.get();
-        } else if (impl_->cp_intern.size() < 4096) {
-            const size_t n = std::strlen(tag) + 1;
-            auto buf = std::make_unique<char[]>(n);
-            std::memcpy(buf.get(), tag, n);
-            stable = buf.get();
-            impl_->cp_intern.emplace(tag, std::move(buf));
-        } else {
-            stable = "<checkpoint-cap>";
-        }
-    }
-    vkCmdSetCheckpointNV(cb, stable);
+void Device::cmd_checkpoint(VkCommandBuffer cb, const Checkpoint& checkpoint) const {
+    if (!impl_ || !features_.device_diagnostic_checkpoints || !vkCmdSetCheckpointNV || !cb || device_lost()) return;
+    const uint32_t index = impl_->next_checkpoint.fetch_add(1, std::memory_order_relaxed);
+    Checkpoint& kept = impl_->checkpoints[index % impl_->checkpoints.size()];
+    kept = checkpoint;
+    vkCmdSetCheckpointNV(cb, &kept);
 }
 
 std::string Device::query_checkpoints() const {
@@ -1481,10 +1540,15 @@ std::string Device::query_checkpoints() const {
     vkGetQueueCheckpointDataNV(queue_, &n, cp.data());
     std::string out;
     for (uint32_t i = 0; i < n; ++i) {
-        const char* m = static_cast<const char*>(cp[i].pCheckpointMarker);
+        const auto* checkpoint = static_cast<const Checkpoint*>(cp[i].pCheckpointMarker);
+        char text[160] = "(null)";
+        if (checkpoint && checkpoint->format) {
+            const uint32_t* v = checkpoint->values;
+            std::snprintf(text, sizeof text, checkpoint->format, v[0], v[1], v[2], v[3], v[4], v[5], v[6]);
+        }
+        const char* shader = checkpoint && checkpoint->shader ? checkpoint->shader : "";
         char buf[256];
-        std::snprintf(buf, sizeof buf, "%sstage 0x%x: %s", out.empty() ? "" : "; ",
-                      static_cast<unsigned>(cp[i].stage), m ? m : "(null)");
+        std::snprintf(buf, sizeof buf, "%sstage 0x%x: %s %.8s", out.empty() ? "" : "; ", static_cast<unsigned>(cp[i].stage), text, shader);
         out += buf;
     }
     return out;

@@ -628,7 +628,7 @@ void hdr_group(UiHost& host, Menu& m) {
             if (h.peak_nits > 0 && h.peak_nits < 200) h.peak_nits = 200;
             apply(host, m);
         }
-        row(m, "Paper white", When::Live, "Nits of ordinary white; 0 = Windows' SDR content brightness (203 without it).");
+        row(m, "Paper white", When::Live, "Nits of ordinary white; 0 = 203, the standard level.");
         if (slider(m, "##pw", &h.paper_white_nits, 0, 500, 10, h.paper_white_nits <= 0 ? "auto" : "%.0f nits")) {
             if (h.paper_white_nits > 0 && h.paper_white_nits < 80) h.paper_white_nits = 80;
             apply(host, m);

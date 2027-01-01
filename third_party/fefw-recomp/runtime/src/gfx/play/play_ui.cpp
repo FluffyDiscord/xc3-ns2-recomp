@@ -120,17 +120,17 @@ constexpr const char* kWindowModeEn[kWindowModeCount] = {"Windowed", "Borderless
 
 constexpr int kSizePresets[][2] = {
     {0, 0},       {1280, 720},  {1600, 900},  {1920, 1080}, {2560, 1440}, {3840, 2160},
-    {1920, 1200}, {2560, 1600}, {2560, 1080}, {3440, 1440}, {3840, 1600},
+    {1920, 1200}, {2560, 1600}, {2560, 1080}, {3440, 1440}, {3840, 1600}, {5120, 1440},
 };
 constexpr const char* kSizeLabelsZh[] = {
     "自动 (显示器 / 上限 1440p)", "1280 x 720 (16:9)",  "1600 x 900 (16:9)",  "1920 x 1080 (16:9)",
     "2560 x 1440 (16:9)",         "3840 x 2160 (16:9)",  "1920 x 1200 (16:10)", "2560 x 1600 (16:10)",
-    "2560 x 1080 (21:9)",         "3440 x 1440 (21:9)",  "3840 x 1600 (24:10)",
+    "2560 x 1080 (21:9)",         "3440 x 1440 (21:9)",  "3840 x 1600 (24:10)", "5120 x 1440 (32:9)",
 };
 constexpr const char* kSizeLabelsEn[] = {
     "Auto (Display / max 1440p)", "1280 x 720 (16:9)",  "1600 x 900 (16:9)",  "1920 x 1080 (16:9)",
     "2560 x 1440 (16:9)",         "3840 x 2160 (16:9)",  "1920 x 1200 (16:10)", "2560 x 1600 (16:10)",
-    "2560 x 1080 (21:9)",         "3440 x 1440 (21:9)",  "3840 x 1600 (24:10)",
+    "2560 x 1080 (21:9)",         "3440 x 1440 (21:9)",  "3840 x 1600 (24:10)", "5120 x 1440 (32:9)",
 };
 constexpr int kSizePresetCount = static_cast<int>(sizeof kSizePresets / sizeof kSizePresets[0]);
 
@@ -212,10 +212,11 @@ constexpr const char* kGame3dUpEn[] = {
 };
 constexpr int kGame3dUpCount = static_cast<int>(sizeof kGame3dUpZh / sizeof kGame3dUpZh[0]);
 
-// DLSS models offered in F1. L / M stay ini-only (Default picks them where they apply; on DLAA they drew black lines).
-constexpr const char* kDlssPresetKeys[] = {"default", "K", "J"};
-constexpr const char* kDlssPresetZh[] = {"默认 (由驱动按模式选择)", "模型 K (Transformer，推荐)", "模型 J (Transformer，拖影更少)"};
-constexpr const char* kDlssPresetEn[] = {"Default (driver picks per mode)", "Model K (transformer, recommended)", "Model J (transformer, less ghosting)"};
+constexpr const char* kDlssPresetKeys[] = {"default", "K", "J", "M", "L"};
+constexpr const char* kDlssPresetZh[] = {"默认 (由驱动按模式选择)", "模型 K (Transformer，推荐)", "模型 J (Transformer，拖影更少)",
+                                         "模型 M (第二代 Transformer)", "模型 L (第二代 Transformer，最重)"};
+constexpr const char* kDlssPresetEn[] = {"Default (driver picks per mode)", "Model K (transformer, recommended)", "Model J (transformer, less ghosting)",
+                                         "Model M (2nd-gen transformer)", "Model L (2nd-gen transformer, heaviest)"};
 constexpr int kDlssPresetCount = static_cast<int>(sizeof kDlssPresetKeys / sizeof kDlssPresetKeys[0]);
 
 int dlss_preset_index(const std::string& k) {
@@ -1006,12 +1007,12 @@ void tab_display(const LiveStatus& live, Page& p, float bottom_h) {
     }
 
     {
-        static constexpr const char* kUwZh[] = {"自动 (超宽 / 16:10 自适应)", "关闭 (锁定 16:9)"};
-        static constexpr const char* kUwEn[] = {"Auto (Ultrawide / 16:10 adaptive)", "Off (Lock 16:9)"};
+        static constexpr const char* kUwZh[] = {"自动 (适配超宽屏)", "关闭 (锁定 16:9)"};
+        static constexpr const char* kUwEn[] = {"Auto (fit ultrawide)", "Off (Lock 16:9)"};
         int uwi = (p.edit.game3d.ultrawide == "off") ? 1 : 0;
         if (card_choice("uw_mode", "超宽屏 / 非 16:9 自适应", "Ultrawide / non-16:9 adaptive",
-                        "当屏幕或窗口宽于/窄于 16:9（如 21:9、32:9 或 16:10）时，3D 场景按实际视野比例铺满，2D 界面、HUD、菜单与 CG 影片保持居中 16:9 并在两侧或上下留黑边。关闭则始终按 16:9 渲染。重启后生效。",
-                        "When the display or window is wider or taller than 16:9 (e.g. 21:9, 32:9 or 16:10), 3D scenes fill the active aspect ratio while 2D UI, HUD, menus and CG movies stay centered at 16:9 with black bars. Off forces 16:9. Takes effect after a restart.",
+                        "当屏幕或窗口宽于 16:9（如 21:9 或 32:9）时，3D 场景铺满整个宽度，界面、菜单与标记随之适配，HUD 元素贴靠屏幕两侧。窄于 16:9（如 16:10）时保持 16:9 并留黑边。关闭则始终按 16:9 渲染。重启后生效。",
+                        "When the display or window is wider than 16:9 (e.g. 21:9 or 32:9), 3D scenes fill the width, the UI, menus and markers fit it and HUD elements move to the screen edges. Narrower shapes (e.g. 16:10) keep 16:9 with bars. Off forces 16:9. Takes effect after a restart.",
                         &uwi, kUwZh, kUwEn, 2, true)) {
             p.edit.game3d.ultrawide = (uwi == 1) ? "off" : "auto";
             mark(p);
@@ -1213,17 +1214,21 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
             mark(p);
         }
         {   // [dlss] frame_gen: hooks the swapchain at start-up, so it saves to nxrt.ini and takes effect on restart
-            static constexpr const char* kFgKeys[] = {"0", "fsr3", "dlss"};
-            static constexpr const char* kFgZh[] = {"关闭", "FSR 3 (AMD / 全显卡)", "DLSS (RTX 40+)"};
-            static constexpr const char* kFgEn[] = {"Off", "FSR 3 (AMD / All GPUs)", "DLSS (RTX 40+)"};
+            static constexpr const char* kFgKeys[] = {"0", "fsr3", "dlss", "framewarp"};
+            static constexpr const char* kFgZh[] = {"关闭", "FSR 3 (AMD / 全显卡)", "DLSS (RTX 40+)", "NVIDIA Reflex 2 Frame Warp"};
+            static constexpr const char* kFgEn[] = {"Off", "FSR 3 (AMD / All GPUs)", "DLSS (RTX 40+)", "NVIDIA Reflex 2 Frame Warp"};
             int fgi = 0;
-            for (int i = 0; i < 3; ++i)
+            for (int i = 0; i < 4; ++i)
                 if (g3d.frame_gen == kFgKeys[i]) fgi = i;
             if (card_choice("dlss_fg", "帧生成 (Frame Generation)", "Frame Generation",
-                            "通过插帧将显示帧率翻倍（自动启用无 HUD 捕获以保持界面清晰）。FSR 3 需 upscalers/fsr3/amd_fidelityfx_vk.dll；DLSS 需 RTX 40+ 及 Streamline 文件。建议关闭垂直同步。重启后生效。",
+                            "通过插帧将显示帧率翻倍（自动启用无 HUD 捕获以保持界面清晰）。FSR 3 需 upscalers/fsr3/amd_fidelityfx_vk.dll；DLSS 需 RTX 40+ 及 Streamline 文件。"
+                            "Frame Warp 将每帧转向最新的镜头输入，并以显示器刷新率插入扭曲帧；需 DLSS 或 DLAA 超分及 upscalers/streamline/nvngx_latewarp.dll，会开启 Reflex，不与 DLSS 帧生成同时运行。DLSS 帧生成会自动开启垂直同步；使用 FSR 3 时建议关闭垂直同步。重启后生效。",
                             "Doubles displayed frame rate via optical-flow frame interpolation (HUD-less capture is enabled automatically so UI stays sharp). "
-                            "FSR 3 needs upscalers/fsr3/amd_fidelityfx_vk.dll; DLSS needs an RTX 40+ GPU and Streamline DLLs. Keep VSync off. Takes effect after a restart.",
-                            &fgi, kFgZh, kFgEn, 3, true)) {
+                            "FSR 3 needs upscalers/fsr3/amd_fidelityfx_vk.dll; DLSS needs an RTX 40+ GPU and Streamline DLLs. "
+                            "Frame Warp turns each picture to the newest camera input and adds warped pictures at the display's refresh rate; "
+                            "it needs DLSS or DLAA and upscalers/streamline/nvngx_latewarp.dll, turns Reflex on and never runs with DLSS frame generation. "
+                            "DLSS frame generation turns VSync on by itself; with FSR 3, keep VSync off. Takes effect after a restart.",
+                            &fgi, kFgZh, kFgEn, 4, true)) {
                 g3d.frame_gen = kFgKeys[fgi];
                 mark(p);
             }
@@ -1303,6 +1308,12 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
                       &d.lod_bias, -2.0, 2.0, 0.25, "%+.2f")) {
         mark(p);
     }
+    if (card_toggle("deband", "去色带", "Debanding",
+                    "用细微的噪点消除暗处天空和雾气中出现的色带（SDR）。HDR 使用「HDR 去色带」。",
+                    "Hides the colour bands that can show in dark skies and fog, using a very fine noise (SDR). HDR uses HDR debanding.",
+                    &d.deband, true, false)) {
+        mark(p);
+    }
     int astc = 1;
     for (int i = 0; i < kAstcCount; ++i)
         if (d.astc_quality == kAstcValues[i]) astc = i;
@@ -1371,8 +1382,8 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
     }
     int hstyle = static_cast<int>(hdr.style);
     if (card_choice("hdr_style", "HDR 风格", "HDR style",
-                    "「准确」保留游戏原本的画面，只加上游戏里真实存在的高光亮度。「鲜艳」把画面拉伸得更亮、更有冲击力。\n\n想看到美术设计的原貌就选「准确」；想要更亮的画面就选「鲜艳」，再用「HDR 高光增强」调整。",
-                    "Accurate keeps the game's own picture and adds only the brightness its highlights really have. Vivid stretches the picture for a brighter, punchier look.\n\n"
+                    "「准确」保留游戏原本的画面，只加上游戏里真实存在的高光亮度。「鲜艳」在此基础上让天空、光芒和特效更亮。\n\n想看到美术设计的原貌就选「准确」；想要更亮的画面就选「鲜艳」，再用「HDR 高光增强」调整。",
+                    "Accurate keeps the game's own picture and adds only the brightness its highlights really have. Vivid makes skies, glows and effects brighter on top of that.\n\n"
                     "Choose Accurate to see the game as its artists made it. Choose Vivid for a brighter look, then adjust it with HDR highlight boost.",
                     &hstyle, kHdrStyleZh, kHdrStyleEn, 2, false, true)) {
         hdr.style = static_cast<extras::HdrStyle>(hstyle);
@@ -1400,8 +1411,8 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
     int paper = static_cast<int>(std::lround(hdr.paper_white_nits));
     const SliderHint h_paper = hint_paper_white(paper);
     if (card_slider_i("hdr_paper", "HDR 纸白亮度", "HDR paper white",
-                      "普通白色的亮度（尼特），自动会跟随 Windows SDR 内容亮度设置。「HDR 界面亮度」为自动时，界面也使用此亮度。\n\n调整此项，直到云和雪等白色的东西明亮干净，看起来又不累眼。",
-                      "Standard white luminance in nits. The UI uses it too while HDR UI brightness is on Auto.\n\n"
+                      "普通白色的亮度（尼特），自动为 203 尼特（HDR 标准）。\n\n调整此项，直到云和雪等白色的东西明亮干净，看起来又不累眼。",
+                      "Brightness of normal white in nits. Auto is 203, the HDR standard.\n\n"
                       "Adjust this until white things like clouds and snow look bright and clean, but comfortable to look at.",
                       &paper, 0, 500, 10, "%d nits", false, false, tr("自动", "Auto"), 80, hint_tag(h_paper))) {
         hdr.paper_white_nits = paper;
@@ -1409,8 +1420,8 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
     }
     const SliderHint h_boost = hint_boost(hdr.highlight_boost);
     if (hdr.style == extras::HdrStyle::Vivid && card_slider_f("hdr_boost", "HDR 高光增强", "HDR highlight boost",
-                      "控制高光向峰值亮度扩展的幅度，0.00 接近 SDR，1.00 标准 HDR。\n\n调高直到太阳和反光闪耀；如果明亮的天空变成一片白，就调低。",
-                      "Expands highlights toward peak brightness.\n\n"
+                      "「鲜艳」让明亮部分增亮的幅度，0.00 与「准确」相同。\n\n调高直到太阳和反光闪耀；如果明亮的天空变成一片白，就调低。",
+                      "How much brighter Vivid makes the bright parts of the picture. 0.00 looks like Accurate.\n\n"
                       "Raise it until the sun and reflections sparkle. Lower it if bright skies turn into plain white.",
                       &hdr.highlight_boost, 0.0, 2.0, 0.10, "%.2f", false, true, hint_tag(h_boost))) {
         mark(p);
@@ -1418,8 +1429,8 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
     int ui_white = static_cast<int>(std::lround(hdr.ui_white_nits));
     const SliderHint h_ui = hint_ui_white(ui_white, hdr.paper_white_nits);
     if (card_slider_i("hdr_ui", "HDR 界面亮度", "HDR UI brightness",
-                      "游戏菜单、HUD 与字幕的亮度（尼特），与画面其余部分分开调整。「自动」与纸白相同。\n\n调整此项，直到菜单和字幕清晰易读又不刺眼。",
-                      "Brightness of the game's menus, HUD and subtitles in nits, separate from the rest of the picture. Auto matches paper white.\n\n"
+                      "游戏菜单、HUD 与字幕的亮度（尼特），与画面其余部分分开调整。「自动」使用 Windows 的 SDR 内容亮度。\n\n调整此项，直到菜单和字幕清晰易读又不刺眼。",
+                      "Brightness of the game's menus, HUD and subtitles in nits, separate from the rest of the picture. Auto uses the SDR brightness set in Windows.\n\n"
                       "Adjust this until menus and subtitles are easy to read without glaring.",
                       &ui_white, 0, 500, 10, "%d nits", false, false, tr("自动", "Auto"), 80, hint_tag(h_ui))) {
         hdr.ui_white_nits = ui_white;
@@ -1635,8 +1646,8 @@ void tab_controls(UiHost& host, const LiveStatus& live, Page& p, float bottom_h)
         mark(p);
     }
     if (card_slider_f("mouse_scale", "鼠标灵敏度", "Mouse sensitivity",
-                      "鼠标移动多少计数让右摇杆满偏：数值越小转得越快（1 ~ 60）。",
-                      "Mouse counts for a fully deflected right stick: smaller turns faster (1 - 60).",
+                      "数值越小转得越快（1 ~ 60）。",
+                      "Smaller turns faster (1 - 60).",
                       &p.edit.mouse.stick_scale, 1.0, 60.0, 1.0, "%.0f", false, true)) {
         mark(p);
     }

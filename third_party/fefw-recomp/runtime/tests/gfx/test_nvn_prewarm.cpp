@@ -14,6 +14,8 @@
 
 #include "nvn_app.h"
 #include "nvn_pipeline.h"
+#include "nvn_gpu_internal.h"
+#include "nvn_pipeline_store.h"
 #include "nxrt/config.h"
 NXTEST_GROUP(gfx_nvn_prewarm)
 
@@ -113,7 +115,8 @@ void wait_for_queued_builds(const gpu::PrewarmStats& from) {
 }
 
 // The triangle of test_nvn_scene_triangle on `app`: program, vertex data, one draw, frame captured. False when a setup step fails.
-bool draw_triangle(App& app, std::vector<uint8_t>* px) {
+// *before_use: the counters once the program was set and before a command buffer used it.
+bool draw_triangle(App& app, std::vector<uint8_t>* px, gpu::PrewarmStats* before_use = nullptr) {
     App::ShaderBlob vs, fsh;
     if (!App::load_shader("a656883b0cdb8ebc", &vs)) return false;   // vertex: gl_Position.xyz = attribute 0
     if (!App::load_shader("062cfa5657f5388d", &fsh)) return false;  // fragment: colour (1, 0, 1, 1)
@@ -121,6 +124,7 @@ bool draw_triangle(App& app, std::vector<uint8_t>* px) {
     auto prog = app.make_program({&vs, &fsh});
     if (!prog) return false;
     wait_for_queued_builds(before);
+    if (before_use) *before_use = since(before);
 
     const float verts[] = {-0.5f, -0.5f, 0.0f, 0.5f, -0.5f, 0.0f, 0.0f, 0.5f, 0.0f};
     App::Buf vb = app.make_buffer(sizeof verts, verts);
@@ -210,16 +214,18 @@ NXTEST(key_file_written_and_reloaded) {
         REQUIRE(app.init(o));
         const gpu::PrewarmStats before = gpu::prewarm_stats();
         std::vector<uint8_t> px;
-        REQUIRE(draw_triangle(app, &px));
+        gpu::PrewarmStats before_use;
+        REQUIRE(draw_triangle(app, &px, &before_use));
         check_triangle(px);
         const auto v = app.validation();
         CHECK_EQ(v.errors, 0ull);
         const gpu::PrewarmStats now = gpu::prewarm_stats();
         const gpu::PrewarmStats d = since(before);
+        print_stats("run 2 (once the program was set)", before_use);
         print_stats("run 2 (counters since its start)", d);
         CHECK(now.loaded >= 1);
-        CHECK(d.queued >= 1);
-        CHECK(d.built >= 1);
+        CHECK(before_use.queued >= 1);
+        CHECK(before_use.built >= 1);
         CHECK(d.taken >= 1);
         CHECK(d.claimed + d.taken >= d.queued);
         CHECK_EQ(d.recorded, 0ull);
@@ -318,7 +324,7 @@ NXTEST(cache_saved_while_running) {
     for (int i = 0; i <= 60 && !appeared; ++i) {
         std::error_code ec;
         const uintmax_t n = fs::file_size(cache, ec);
-        if (!ec && n > 0) {
+        if (!ec && n > gpu::PipelineStore::kEmptyBytes) {
             appeared = true;
             size = n;
             break;
@@ -328,7 +334,7 @@ NXTEST(cache_saved_while_running) {
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     std::printf("    pipeline cache %s after %.0f ms, %llu bytes\n", appeared ? "appeared" : "did not appear", ms, static_cast<unsigned long long>(size));
     CHECK(appeared);
-    CHECK(size > 0);
+    CHECK(size > gpu::PipelineStore::kEmptyBytes);
     app.shutdown();
 }
 
@@ -344,8 +350,33 @@ NXTEST(pipeline_cache_save_policy) {
     CHECK(!gpu::should_save_pipeline_cache("0", 0x10DEu));
 }
 
-// Runtime GPL cache handle is distinct from the persisted cache handle, and [nvn] pipeline_cache_save = 0 skips disk writes on real Vulkan.
-NXTEST(cache_handles_separated_and_opt_out_respected) {
+constexpr uint64_t kEmptyShaderKey = 0x51;
+
+// An empty compute shader, compiled through the pipeline cache under test.
+bool compile_empty_compute_shader() {
+    static const uint32_t words[] = {0x07230203, 0x00010000, 0, 5, 0, 0x00020011, 1, 0x0003000E, 0, 1, 0x0005000F, 5, 1, 0x6E69616D, 0,
+                                     0x00060010, 1, 17, 1, 1, 1, 0x00020013, 2, 0x00030021, 3, 2, 0x00050036, 2, 1, 0, 3, 0x000200F8, 4, 0x000100FD, 0x00010038};
+    const VkDevice device = gpu::vkdev();
+    VkShaderModuleCreateInfo module_info = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, sizeof words, words};
+    VkShaderModule module = VK_NULL_HANDLE;
+    if (vkCreateShaderModule(device, &module_info, nullptr, &module) != VK_SUCCESS) return false;
+    VkPipelineLayoutCreateInfo layout_info = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    vkCreatePipelineLayout(device, &layout_info, nullptr, &layout);
+    VkComputePipelineCreateInfo info = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    info.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, module, "main"};
+    info.layout = layout;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    const VkResult result = gpu::create_compute_pipeline(kEmptyShaderKey, info, &pipeline);
+    vkDestroyPipeline(device, pipeline, nullptr);
+    vkDestroyPipelineLayout(device, layout, nullptr);
+    vkDestroyShaderModule(device, module, nullptr);
+    return result == VK_SUCCESS;
+}
+
+// A compiled pipeline is in the cache file at once and the next session finds it there, a file of another format is started again, and
+// [nvn] pipeline_cache_save = 0 writes nothing.
+NXTEST(cache_file_is_restored_and_opt_out_respected) {
     TempDir td;
     const fs::path keys = td.path / "pipeline_keys.bin", cache = td.path / "pipeline_cache.bin";
     PrewarmConfig cfg(keys, cache);
@@ -356,46 +387,37 @@ NXTEST(cache_handles_separated_and_opt_out_respected) {
         }
         ~SaveCfg() { nxrt::config_set("nvn", "pipeline_cache_save", prev.c_str()); }
     };
-
+    App::Opts o;
+    o.width = 64;
+    o.height = 48;
+    std::error_code ec;
     {
         SaveCfg sc("0");
-        App::Opts o;
-        o.width = 64;
-        o.height = 48;
         App app;
         REQUIRE(app.init(o));
-        VkPipelineCache persisted = gpu::pipeline_cache_handle();
-        VkPipelineCache gpl = gpu::pipeline_library_cache_handle();
-        CHECK(persisted != VK_NULL_HANDLE);
-        CHECK(gpl != VK_NULL_HANDLE);
-        CHECK(persisted != gpl);
-        gpu::note_pipeline_created(5.0, "test-gpl", false);
-        CHECK(!gpu::pipeline_cache_dirty());
-        gpu::note_pipeline_created(5.0, "test-whole", true);
-        CHECK(!gpu::pipeline_cache_dirty());   // opted out by pipeline_cache_save = 0
-        gpu::pipeline_cache_save();
+        CHECK(compile_empty_compute_shader());
+        CHECK(!gpu::pipeline_is_cached(kEmptyShaderKey));
         app.shutdown();
-        std::error_code ec;
         CHECK(!fs::exists(cache, ec));
     }
-
+    SaveCfg sc("1");
     {
-        SaveCfg sc("1");
-        App::Opts o;
-        o.width = 64;
-        o.height = 48;
+        std::ofstream other_format(cache, std::ios::binary);
+        other_format << std::string(8 << 20, 'x');
+    }
+    {
         App app;
         REQUIRE(app.init(o));
-        CHECK(gpu::pipeline_cache_handle() != VK_NULL_HANDLE);
-        gpu::note_pipeline_created(5.0, "test-gpl", false);
-        CHECK(!gpu::pipeline_cache_dirty());   // non-persisted GPL part does not dirty disk cache
-        gpu::note_pipeline_created(5.0, "test-whole", true);
-        CHECK(gpu::pipeline_cache_dirty());
-        gpu::pipeline_cache_save();
-        CHECK(!gpu::pipeline_cache_dirty());
+        CHECK(!gpu::pipeline_is_cached(kEmptyShaderKey));
+        CHECK(compile_empty_compute_shader());
+        CHECK(gpu::pipeline_is_cached(kEmptyShaderKey));
         app.shutdown();
-        std::error_code ec;
-        CHECK(fs::exists(cache, ec));
-        CHECK(fs::file_size(cache, ec) > 0);
     }
+    const auto written = fs::file_size(cache, ec);
+    App app;
+    REQUIRE(app.init(o));
+    CHECK(gpu::pipeline_is_cached(kEmptyShaderKey));
+    CHECK(compile_empty_compute_shader());
+    app.shutdown();
+    CHECK_EQ(fs::file_size(cache, ec), written);                // found, so nothing was added
 }

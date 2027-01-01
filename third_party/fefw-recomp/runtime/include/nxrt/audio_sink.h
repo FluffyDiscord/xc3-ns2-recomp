@@ -68,6 +68,8 @@ void set_sink(std::shared_ptr<AudioSink> s);          // replaces the active sin
 // Never null. [audio] sink: auto (default: XAudio2 when it can open the default output device, else the null sink), xaudio2 (the same,
 // but a failure is a warning), paced (a simulated device), null (discard). With [audio] wav_dump set, the chosen sink is wrapped in
 // a WAV tee (make_wav_tee).
+// A new one of the kind [audio] sink names, closed. needs_device: the null sink instead when no output device can be opened now.
+std::shared_ptr<AudioSink> make_configured_sink(bool needs_device);
 std::shared_ptr<AudioSink> sink();
 std::shared_ptr<AudioSink> make_xaudio2_sink();       // src/services/audio_xaudio2.cpp; nullptr when XAudio2 is unavailable
 // A simulated device: consumes queued frames at the sample rate (times 1 + skew_ppm / 1e6) on the host clock, counts the times it

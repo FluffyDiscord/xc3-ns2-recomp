@@ -53,6 +53,7 @@
 #include "nxrt/runtime.h"
 #include "nxrt/timestep.h"
 #include "nxrt/tt.h"
+#include "extras/framegen_dlss.h"
 #include "extras/temporal.h"
 #include "menu_mouse.h"
 #include "play_engine.h"
@@ -224,6 +225,7 @@ struct G {
     bool loaded = false, started = false, load_ok = true;
 
     FrameLimiter limiter;
+    std::atomic<bool> capped_for_frame_gen{false};   // the cap is half the refresh rate: every game picture is shown with a generated one
     std::unique_ptr<Engine> engine;
     std::unique_ptr<PlaySource> source_owner;
     std::shared_ptr<hid::InputSource> source;
@@ -424,6 +426,7 @@ Game3dSettings hydrate_game3d_from_config() {
         for (char& c : fg) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         if (fg == "3" || fg == "fsr3" || fg == "fsr") r.frame_gen = "fsr3";
         else if (fg == "1" || fg == "dlss" || fg == "dlssg" || fg == "on") r.frame_gen = "dlss";
+        else if (fg == "framewarp" || fg == "warp") r.frame_gen = "framewarp";
         else r.frame_gen = "0";
     }
 
@@ -541,7 +544,18 @@ void apply_frame_cap(const Settings& s) {
         static const bool vsync_cap = config_get_bool("latency", "vsync_cap", true);
         if (cap <= 0 || (hz > 0 && cap >= hz)) cap = (vsync_cap && hz > 0) ? static_cast<double>(hz) * 0.9995 : 0;
     }
+    st.capped_for_frame_gen = extras::dlss_fg_available();
+    if (st.capped_for_frame_gen) {
+        // every game frame is shown twice: at half the refresh rate or more, pictures would queue behind the display
+        const float hz = st.window ? platform::display_refresh_hz() : 0.f;
+        const double shown_twice = static_cast<double>(hz) * 0.5 * 0.9995;
+        if (shown_twice > 0 && (cap <= 0 || cap > shown_twice)) cap = shown_twice;
+    }
     st.limiter.set_target_fps(cap);
+    const gfx::PresentMode mode = present_mode_for(s.display);
+    const bool waits_for_display = mode == gfx::PresentMode::Fifo || mode == gfx::PresentMode::FifoRelaxed;
+    const double display_hz = waits_for_display && st.window ? platform::display_refresh_hz() : 0.0;
+    st.limiter.set_display_hz(st.capped_for_frame_gen ? display_hz * 0.5 : display_hz);
     extras::lowlat_note_cap(cap);     // Reflex / Anti-Lag pace to the same cap (remembered for a renderer that is created later)
 }
 
@@ -552,6 +566,15 @@ void pre_frame(void*) {
     const int want = st.want_present.exchange(-1);
     if (st.renderer && want >= 0) st.renderer->set_present_mode(static_cast<gfx::PresentMode>(want));
     if (st.overlay) st.overlay->apply_present_pending();
+    const bool frame_gen_refused = st.capped_for_frame_gen && !extras::dlss_fg_available();
+    if (!frame_gen_refused) return;
+    Settings settings;
+    {
+        std::lock_guard<std::mutex> lk(st.mu);
+        settings = st.settings;
+    }
+    apply_frame_cap(settings);
+    if (st.renderer) st.renderer->set_present_mode(st.renderer->requested_present_mode());
 }
 
 bool key_sink(const char* name, bool down) {
@@ -633,7 +656,6 @@ void vib_sink(uint32_t slot, int hand, const hid::VibrationValue& v, void*) {
         if (!save_settings(st.path, st.settings, &err)) NXLOG_W(kTag, "cannot save %s: %s", st.path.c_str(), err.c_str());
         st.dirty = false;
     }
-    nvn::backend_flush_caches();                    // the pipeline cache; this path does not shut the back end down
     nxrt::log_flush();
     if (tt::enabled() && !tt::finished()) tt::end_run(code, verdict, message);     // writes result.json, then terminates
     TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code));
@@ -1890,6 +1912,9 @@ void frame_boundary_tick() {
         ll->sim_begin();
         ll->input_sample();
     }
+    // @invariant every frame gets the mouse motion of its own time: collected every 8 ms (keyboard_service), a 6 ms frame has none or twice
+    const bool on_pump_thread = std::this_thread::get_id() == st.pump_thread;
+    if (st.window && on_pump_thread) platform::pump_events();
 }
 
 FrameClock frame_clock() {

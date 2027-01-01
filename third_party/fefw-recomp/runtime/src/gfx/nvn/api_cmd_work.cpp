@@ -503,6 +503,9 @@ void nvnCommandBufferReportCounter(NVNcommandBuffer* cmd, NVNcounterType type, N
     p.type = static_cast<uint32_t>(type);
     p.address = address;
     cb->rec->emit(Op::ReportCounter, p);
+    const uint32_t bit = get_counter_bit(p.type);
+    cb->open_counters &= ~bit;
+    g_reported_counters.fetch_or(bit, std::memory_order_relaxed);
 }
 
 void nvnCommandBufferResetCounter(NVNcommandBuffer* cmd, NVNcounterType type) {
@@ -513,6 +516,7 @@ void nvnCommandBufferResetCounter(NVNcommandBuffer* cmd, NVNcounterType type) {
     p.type = static_cast<uint32_t>(type);
     p.address = 0;
     cb->rec->emit(Op::ResetCounter, p);
+    cb->open_counters |= get_counter_bit(p.type) & g_reported_counters.load(std::memory_order_relaxed);
 }
 
 void nvnCommandBufferReportValue(NVNcommandBuffer* cmd, uint32_t value, NVNbufferAddress address) {
@@ -544,6 +548,7 @@ void nvnCommandBufferFenceSync(NVNcommandBuffer* cmd, NVNsync* sync, NVNsyncCond
     P_Sync p = zeroed<P_Sync>();
     p.sync = s;
     cb->rec->hold(s);
+    cb->rec->fence_syncs.push_back(s);
     p.condition = static_cast<uint32_t>(condition);
     p.flags = static_cast<uint32_t>(flags);
     cb->rec->emit(Op::FenceSync, p);
