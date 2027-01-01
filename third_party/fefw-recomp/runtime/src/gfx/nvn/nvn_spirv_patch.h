@@ -127,6 +127,11 @@ bool spirv_add_xfb(const std::vector<uint32_t>& in, std::vector<uint32_t>& out, 
 bool spirv_can_scale_frag_image_atomic(const std::vector<uint32_t>& in);
 bool spirv_scale_frag_image_atomic(const std::vector<uint32_t>& in, std::vector<uint32_t>& out);
 
+// spirv_scale_gather_weights: a fragment shader that gathers texels and blends them itself by fract(uv * size + 0.5), where a uniform holds
+// the game's size of the texture (XC3's ambient occlusion). A scaled texture has other texels: stripes on slanted walls (#44, #53, #71).
+// Multiplies the size by the texture's render_scale. Same result at scale 1.
+bool spirv_scale_gather_weights(const std::vector<uint32_t>& in, std::vector<uint32_t>& out);
+
 // spirv_fix_switch_fallthrough: fixes a Maxwell-to-SPIR-V CFG structurizer bug in switch loops where the last
 // predicated case (typically case 0: `if (!flag) { pred = (sel != 0); if (!pred) { ... } }`) unconditionally
 // falls through into the `default:` merge block (`flag = false; out0 = 0; out1 = 0; ...`), wiping the outputs

@@ -324,6 +324,8 @@ static VkShaderModule create_module(const std::vector<uint32_t>& words, const ch
         if (logged.fetch_add(1) < 20)
             NXLOG_I(kTag, "frag_image_atomic_scale: patched fs %s to raw gl_FragCoord.xy", what ? what : "?");
     }
+    std::vector<uint32_t> with_scaled_weights;
+    if (spirv_scale_gather_weights(*code, with_scaled_weights)) code = &with_scaled_weights;
     static const bool init_outputs = config_get_bool("nvn", "init_outputs", true);
     std::vector<uint32_t> initialised;
     if (init_outputs && spirv_init_outputs(*code, initialised)) code = &initialised;
