@@ -2735,7 +2735,7 @@ def step_done_package(r, repo, install):
             r.log("  seeded pipeline_keys.bin: %d pipelines added (the prewarm builds them at start-up)" % seeded)
         unshadowed = unshadow_ini(install)
         if unshadowed:
-            r.log("  nxrt.ini: dropped " + ", ".join(unshadowed) + " (the F1 page owns those; see #57 / #73)")
+            r.log("  nxrt.ini: dropped " + ", ".join(unshadowed) + " (old defaults that override today's; see #57 / #73)")
     game = install / "game"
     if not r.dry:
         game.mkdir(parents=True, exist_ok=True)
@@ -2749,9 +2749,10 @@ def step_done_package(r, repo, install):
 
 # The template used to seed keys that the F1 page owns, and nxrt.ini wins over controls.ini (play.cpp merge_env), so
 # the player's choice was replaced on every launch: [hdr] mode = auto pinned HDR (#57), [gfx] window_width/height pinned
-# the window size (#73). New installs no longer get them. An nxrt.ini written by an older template still holds them, so
+# the window size (#73). [xc3] fps = 60 held updated installs at 60 fps after the default became the display's rate.
+# New installs no longer get them. An nxrt.ini written by an older template still holds them, so
 # setup drops each one while it still carries exactly the old default - a value the player set is left alone.
-SHADOWED_DEFAULTS = (("hdr", "mode", "auto"), ("gfx", "window_width", "1920"), ("gfx", "window_height", "1080"))
+SHADOWED_DEFAULTS = (("hdr", "mode", "auto"), ("gfx", "window_width", "1920"), ("gfx", "window_height", "1080"), ("xc3", "fps", "60"))
 
 
 def _shadowed_key(section, line):
@@ -2843,7 +2844,7 @@ def merge_pipeline_keys_into(dst, seed):
 
 
 def unshadow_ini(install):
-    """Drop the keys an older template seeded with their default, so the F1 page decides those settings again."""
+    """Drop the keys an older template seeded with their default, so today's default or the F1 page decides again."""
     ini = install / "nxrt.ini"
     if not ini.is_file():
         return []
