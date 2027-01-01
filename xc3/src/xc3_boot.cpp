@@ -3200,6 +3200,15 @@ static void set_compare_flags(Ctx* c, uint32_t lhs, uint32_t rhs) {
     c->V = ((lhs ^ rhs) & (lhs ^ diff)) >> 31;
 }
 
+// main+0x7c640 first collects the ids of the creatures to look at on its stack: 256 places, then the count, with no check for a full list
+// either. The 257th would overwrite the count. Here x12 is the place about to be written; it becomes the last one when the list is full.
+static void keep_candidate_list_in_bounds(Ctx* c, uint64_t, void*) {
+    constexpr uint64_t kPlaces = 256, kCount = 0x438;
+    if (c->x[12] < kPlaces) return;
+    c->x[12] = kPlaces - 1;
+    guest_store<uint64_t>(c->x[31] + kCount, kPlaces - 1);   // the game reads the count again and adds 1
+}
+
 // PopBudgetManager registration with all 192 slots taken (x8, the free count, is 0): the farthest idle spawner (no live actors, not
 // active, allowed or disabled) gives its slot to the incoming one when it is strictly farther. Active groups keep their handles.
 static void pop_register_full(Ctx* c, uint64_t, void*) {
@@ -3340,6 +3349,7 @@ static void arm_distances(uint64_t main_base) {
         nxrt::hook_add_inline(main_base + 0xcbb770, [](Ctx* c, uint64_t, void*) {
             set_compare_flags(c, static_cast<uint32_t>(c->x[11]), g_distances.enemy_budget + 1);
         });
+        nxrt::hook_add_inline(main_base + 0x7c70c, keep_candidate_list_in_bounds);
     }
     NXLOG_I("xc3", "distances: geometry %.2fx, enemies and NPCs %.2fx (budget %u), grass %.2fx", draw, enemy, g_distances.enemy_budget, grass);
 }

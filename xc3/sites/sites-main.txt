@@ -290,6 +290,7 @@ inline 710003c050
 inline 710056e7ac
 inline 710056e83c
 inline 71010305c8
+inline 710007c70c     # ids of the creatures to look at: 256 places, the last one is replaced when it is full
 # Enemy budget (70 enemies and NPCs on the console): the budget and the five compares that test it (flags recomputed).
 inline 7100cbb604
 inline 7100cbb690
