@@ -72,6 +72,7 @@ NXTEST(buttons_without_a_row_give_minus_one) {
 // Start 6), and its axes follow the SDL_GamepadAxis enum (the triggers are axes 4 and 5).
 
 NXTEST(poll_reports_the_first_press_on_a_virtual_gamepad) {
+    SDL_SetHint(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT, "0x045E/0x028E");   // the virtual pad below, so a connected controller is not taken for it
     PadCapture cap;
     if (!cap.open()) {
         nxtest::skip("the SDL gamepad subsystem did not start here");
