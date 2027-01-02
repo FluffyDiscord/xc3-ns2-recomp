@@ -343,3 +343,6 @@ midhook 7101017f2c    # the same loop for meshes with their own draw order
 midhook 71010f21fc    # joins the light lists of all cells of the view (xc3/src/xc3_native_scene.cpp)
 entryhook 7100fbb4b0  # the DLSS preset input size for a level (XC2 getPresetInputSize)
 inline 7101074f10     # the window step has the window object in x0: a 3D set above 1920x1080 needs level 6 there (arm_large_scene)
+inline 7101074f28     # the window step, output height against the window: an equal one counts as smaller for native (engine_scale)
+inline 7101074f38     # the same for the width
+entryhook 710108c3a0  # is the view's upscaler on: kept on for native at the table's size (engine_scale)

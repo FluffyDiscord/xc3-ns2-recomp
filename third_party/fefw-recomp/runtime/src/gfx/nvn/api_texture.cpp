@@ -278,7 +278,10 @@ const char* overflow_refusal(const MemoryPool& pool, const TextureBuilderInfo& i
     // [nvn] texture_overflow = 0: such a texture is not created (as before).
     static const bool on = nxrt::config_get_bool("nvn", "texture_overflow", true);
     if (!on) return "[nvn] texture_overflow is off";
-    if (!(pool.flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS)) return "the CPU can access the pool, so the storage must be the game's memory";
+    // With the game's own targets at the output's size (engine_scene_scaled) its pool of render targets is too small at 4K. It is CPU visible,
+    // but a compressible target's storage is only readable by the GPU.
+    const bool is_gpu_only_target = nxrt::gfx::tuning().engine_scene_scaled.load(std::memory_order_relaxed) && (info.flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE);
+    if (!(pool.flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) && !is_gpu_only_target) return "the CPU can access the pool, so the storage must be the game's memory";
     if (info.target == NVN_TEXTURE_TARGET_BUFFER) return "a buffer texture reads its texels from the pool's memory";
     return nullptr;
 }
