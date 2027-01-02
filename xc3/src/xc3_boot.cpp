@@ -1791,7 +1791,7 @@ static void arm_large_scene(uint64_t main_base, double scene, bool is_native, in
             g_out_share, table_w, table_h, kWindowStepLevel);
 }
 
-// [xc3] engine_scale = 1: the game builds its own 3D targets at the size [upscale] render_quality asks for, instead of the runtime scaling
+// [xc3] engine_scale = 1 (default): the game builds its own 3D targets at the size [upscale] render_quality asks for, instead of the runtime scaling
 // them afterwards. The game derives the 3D size from the output (3840x2160 docked) times 0.5 times a per-level factor of one table of
 // six floats in rodata (0.6667 0.6333 0.5833 0.5333 0.5 0.5 = 1280x720 ... 960x540; main+0x14ed0a4, and twice that at main+0x14ed08c).
 // Multiplying both by the scene scale gives 1920x1080 for native at a 1080p output, and every target of the 3D set (the half-size
@@ -1800,7 +1800,7 @@ static void arm_large_scene(uint64_t main_base, double scene, bool is_native, in
 // it draws without its upscaler, a black scene). The runtime keeps the targets made by the 3D set's code (recognised by the guest call
 // stack) at 1x, so any output size works. Only for game version 3.0.0: the tables are checked against the values above and left alone when they differ.
 static void arm_engine_scale(uint64_t main_base) {
-    if (!nxrt::config_get_bool("xc3", "engine_scale", false)) return;
+    if (!nxrt::config_get_bool("xc3", "engine_scale", true)) return;
     // ultrawide: the game's table is the output's own size (3440x1440), not 3840x2160. Its 3D set is a third of it at scale 1, as at 4K.
     const int ultrawide_w = nxrt::gfx::tuning().uw_base_w.load(std::memory_order_relaxed);
     const int ultrawide_h = nxrt::gfx::tuning().uw_base_h.load(std::memory_order_relaxed);
