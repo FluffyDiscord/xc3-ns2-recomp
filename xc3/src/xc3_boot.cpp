@@ -3057,6 +3057,15 @@ static void hold_view_still(::Ctx* c, uint64_t, void*) {
     c->v[1].f[0] = 0.0f;
 }
 
+// main+0x2f170 gives all effects (particles, trails, smoke) their camera for one of their passes. w3 = 1: the view's projection without the
+// picture's jitter. The game asks for that in every see-through pass, but the upscaler takes the jitter out of everything drawn before it, so
+// these effects wobbled by it. Only the pass after the upscaler, called from main+0x302b0, needs the projection without it.
+static int give_effects_jitter(::Ctx* c, uint64_t, void*) {
+    const bool is_after_upscaler = c->x[30] == g_main_base + 0x302b4;
+    if (!is_after_upscaler) c->x[3] = 0;
+    return 0;
+}
+
 // main+0xfccf98, in the update of render view x19 from its camera: s6 = the vertical field of view in degrees, s4 = the view's aspect. The
 // view builds its matrices and culling from them. View 0 is the screen's; the game's own camera keeps its field of view.
 static void update_screen_view(::Ctx* c, uint64_t, void*) {
@@ -3088,14 +3097,16 @@ static void arm_panini() {
 static void arm_screen_view(uint64_t main_base) {
     const bool is_300 = has_code({{main_base + 0xfccf00, 0xd503237fu}, {main_base + 0xfccf94, 0xbd41f906u}, {main_base + 0xfccf98, 0x529f46a8u},
                                   {main_base + 0xfccfb0, 0x1e3f08c6u}, {main_base + 0xfcd998, 0x2d400520u}, {main_base + 0xfcd99c, 0xf945a109u},
-                                  {main_base + 0xfee254, 0xb8366801u}, {main_base + 0x1467844, 0x1e240864u}});
+                                  {main_base + 0xfee254, 0xb8366801u}, {main_base + 0x1467844, 0x1e240864u}, {main_base + 0x2f200, 0x720002ffu},
+                                  {main_base + 0x2f21c, 0x9a881128u}, {main_base + 0x302b0, 0x97fffbb0u}});
     if (!is_300) {
-        NXLOG_W("xc3", "the screen's view: not the 3.0.0 code, no Panini projection and the game's jitter stays on");
+        NXLOG_W("xc3", "the screen's view: not the 3.0.0 code, no Panini projection, the game's jitter stays on and its effects miss it");
         return;
     }
     if (g_uw_w != 0) arm_panini();
     nxrt::hook_add_inline(main_base + 0xfccf98, update_screen_view);
     nxrt::hook_add_inline(main_base + 0xfcd99c, hold_view_still);
+    nxrt::hook_add_entry(main_base + 0x2f170, give_effects_jitter);
 }
 
 static void arm_xc3_ns2_ultrawide(uint64_t main_base) {
