@@ -63,6 +63,9 @@ help.
   at 60 until you do. F10 shows the counter.
 - **Low everywhere.** Lower `[upscale] render_quality` or the window size. `[gfx] log_fps = 1` shows frame time;
   `[nvn] replay_stats = 60` shows whether the cost is CPU (replay) or GPU.
+- **"Preparing shaders" before the game.** Normal at the first start and after a new graphics driver; it takes from one to several
+  minutes, depending on your processor. You can close the window: the next start goes on from there. If it comes back at every
+  start, check that the game can write `pipeline_cache.bin` in its folder, and send the log.
 - **Stutters.** Look for `hitch:` lines. Slow frames while loading a new area are texture uploads and shader pipeline
   compiles.
 

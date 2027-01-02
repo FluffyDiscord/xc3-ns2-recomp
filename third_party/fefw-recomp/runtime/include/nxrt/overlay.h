@@ -19,9 +19,19 @@ namespace nxrt::gfx {
 
 // Shader work outside the render thread. Each source publishes how many jobs are waiting or running; while there are some the overlay shows a
 // progress bar with the count. Any thread. [nvn] compile_note = false keeps it off.
-enum class ShaderWork { Parts, Pipelines, Preparation };
+enum class ShaderWork { Parts, Pipelines };
 void set_shader_backlog(ShaderWork source, int pending);
 int shader_backlog();                                // of all sources
+
+// The screen shown before the game starts while shaders are prepared (src/gfx/shader_screen.h): the whole picture. `seconds_left` below 0: not known yet.
+struct ShaderScreen {
+    uint64_t done = 0, total = 0;
+    double seconds_left = -1.0;
+    double time = 0.0;                               // since it came up
+    double end = 0.0;                                // since the last shader; the picture has closed at 2.8
+};
+void show_shader_screen(const ShaderScreen& screen); // any thread; stays until hide_shader_screen()
+void hide_shader_screen();
 
 // 3D ground navigation ribbon vertex & parameters (rendered by native Vulkan pass before ImGui, with depth occlusion).
 struct Ribbon3DVertex {

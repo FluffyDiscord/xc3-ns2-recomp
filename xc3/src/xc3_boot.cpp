@@ -63,6 +63,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -5646,7 +5647,7 @@ static void arm_ns2_mem_probe(uint64_t main_base) {
 // The release split (upstream's fefw_rt.dll / fefw_stub.cpp): the runtime and this boot code live in a DLL and
 // the player's exe only hands it the process. Built with XC3_RT_DLL the entry is exported under a C name so the
 // stub can find it; without the define this is still the exe entry it always was.
-// One black frame; the overlay draws its shader progress bar on top.
+// One black frame; the overlay draws the shader screen on top.
 static void present_progress_frame(nxrt::gfx::Renderer& renderer) {
     nxrt::gfx::FrameInfo frame;
     const bool began = renderer.begin_frame(&frame);
@@ -5666,8 +5667,88 @@ static void present_progress_frame(nxrt::gfx::Renderer& renderer) {
     renderer.end_frame();
 }
 
+// The screen of both preparation steps: one progress, one clock.
+class PrepareScreen {
+public:
+    // `done` and `total` count the work of both steps. Nothing is shown in the first moments: a few pipelines are ready before a picture is of use.
+    void update(nxrt::gfx::Renderer& renderer, uint64_t done, uint64_t total) {
+        const auto now = Clock::now();
+        if (marks_.empty()) started_ = now;
+        marks_.push_back({now, done});
+        while (marks_.size() > 2 && now - marks_[1].at >= std::chrono::seconds(15)) marks_.pop_front();
+        if (!is_shown_ && now - started_ < std::chrono::milliseconds(400)) return;
+        is_shown_ = true;
+        total_ = total;
+        show(renderer, done, get_seconds_left(done, total), 0);
+    }
+
+    // The flash at the end.
+    void finish(nxrt::gfx::Renderer& renderer) {
+        const auto ended = Clock::now();
+        for (double end = 0; is_shown_ && end < 2.8; end = seconds_since(ended)) {
+            nxrt::diag_progress();
+            nxrt::platform::pump_events(false, 0);
+            if (nxrt::platform::quit_requested()) break;
+            show(renderer, total_, 0, end);
+            std::this_thread::sleep_for(std::chrono::milliseconds(4));
+        }
+        nxrt::gfx::hide_shader_screen();
+    }
+
+private:
+    using Clock = std::chrono::steady_clock;
+    struct Mark {
+        Clock::time_point at;
+        uint64_t done;
+    };
+    static double seconds_since(Clock::time_point from) { return std::chrono::duration<double>(Clock::now() - from).count(); }
+
+    // From the speed of the last 15 seconds: the first shaders are much cheaper than the later ones.
+    double get_seconds_left(uint64_t done, uint64_t total) const {
+        const double seconds = std::chrono::duration<double>(marks_.back().at - marks_.front().at).count();
+        const uint64_t made = done > marks_.front().done ? done - marks_.front().done : 0;
+        if (seconds < 3.0 || made == 0 || done > total) return -1.0;
+        return static_cast<double>(total - done) * seconds / static_cast<double>(made);
+    }
+
+    void show(nxrt::gfx::Renderer& renderer, uint64_t done, double seconds_left, double end) {
+        nxrt::gfx::show_shader_screen({done, total_, seconds_left, seconds_since(started_), end});
+        present_progress_frame(renderer);
+    }
+
+    std::deque<Mark> marks_;
+    Clock::time_point started_;
+    uint64_t total_ = 0;
+    bool is_shown_ = false;
+};
+
+// Before the game starts: every recorded pipeline the cache file lacks (first start, new driver). In the game the same work takes minutes on a
+// few threads, and what is not ready is missing from the picture. `done_before`: programs run_shader_prepare has just done, so both steps share
+// one bar. False: the player closed the window.
+static bool run_pipeline_prepare(nxrt::gfx::Device& device, nxrt::gfx::Renderer& renderer, PrepareScreen& screen, uint64_t done_before) {
+    nxrt::nvn::PipelinePrepareResult result;
+    if (nxrt::config_get_bool("nvn", "prewarm_before_start", true)) {
+        const uint64_t recorded = nxrt::nvn::recorded_pipelines();
+        result = nxrt::nvn::prepare_pipelines([&](uint64_t done, uint64_t total) {
+            nxrt::diag_progress();
+            nxrt::platform::pump_events(false, 0);
+            if (nxrt::platform::quit_requested()) return false;
+            const uint64_t before = done_before + (std::max)(recorded, total) - total;      // with those of an earlier start that was stopped
+            screen.update(renderer, before + done, before + total);
+            return true;
+        });
+    }
+    if (!result.cancelled) screen.finish(renderer);
+    device.wait_idle();
+    if (result.total)
+        NXLOG_I("xc3", "pipelines before the start: %llu of %llu compiled (%llu failed) on %d threads in %.1f s%s", static_cast<unsigned long long>(result.built),
+                static_cast<unsigned long long>(result.total), static_cast<unsigned long long>(result.failed), result.threads, result.seconds,
+                result.cancelled ? ", stopped: the window was closed" : "");
+    return !result.cancelled && !nxrt::platform::quit_requested();
+}
+
 static bool run_shader_prepare(nxrt::gfx::Device& device, nxrt::gfx::Renderer& renderer, bool interactive, bool force, const std::string& programs_file,
-                               bool* cancelled = nullptr) {
+                               PrepareScreen* screen = nullptr, bool* cancelled = nullptr, uint64_t* programs_done = nullptr) {
     if (cancelled) *cancelled = false;
     nxrt::nvn::ShaderPrepareOptions o;
     o.programs_file = programs_file;
@@ -5715,6 +5796,8 @@ static bool run_shader_prepare(nxrt::gfx::Device& device, nxrt::gfx::Renderer& r
         const std::unique_ptr<nxrt::gfx::Overlay> overlay = nxrt::gfx::Overlay::create(context);
         if (overlay) overlay->install_on_renderer();
         std::thread worker(run_body);
+        const bool is_first_of_two = nxrt::config_get_bool("nvn", "prewarm_before_start", true) && nxrt::config_get_bool("nvn", "prewarm", true);
+        const uint64_t after = is_first_of_two ? nxrt::nvn::recorded_pipelines() : 0;   // run_pipeline_prepare follows, in the same bar
         {
             std::unique_lock<std::mutex> lk(mu);
             cv.wait_for(lk, std::chrono::milliseconds(5), [&] { return finished.load(std::memory_order_acquire); });
@@ -5725,18 +5808,18 @@ static bool run_shader_prepare(nxrt::gfx::Device& device, nxrt::gfx::Renderer& r
             if (nxrt::platform::quit_requested()) stop.store(true, std::memory_order_relaxed);
             const uint64_t d = done.load(std::memory_order_relaxed);
             const uint64_t t = total.load(std::memory_order_relaxed);
-            nxrt::gfx::set_shader_backlog(nxrt::gfx::ShaderWork::Preparation, static_cast<int>(t - d));
-            present_progress_frame(renderer);
+            if (t) screen->update(renderer, d, t + after);
             std::unique_lock<std::mutex> lk(mu);
-            cv.wait_for(lk, std::chrono::milliseconds(33), [&] { return finished.load(std::memory_order_acquire); });
+            cv.wait_for(lk, std::chrono::milliseconds(8), [&] { return finished.load(std::memory_order_acquire); });
         }
         worker.join();
-        nxrt::gfx::set_shader_backlog(nxrt::gfx::ShaderWork::Preparation, 0);
+        nxrt::gfx::hide_shader_screen();
         device.wait_idle();
         renderer.set_overlay_hook({});
     }
 
     if (cancelled) *cancelled = res.cancelled;
+    if (programs_done && !res.already_ready) *programs_done = res.programs;
     if (!ok) {
         if (interactive && res.error.rfind("cannot open ", 0) == 0) {
             NXLOG_I("xc3", "shader prepare: skipped (%s)", res.error.c_str());
@@ -5994,9 +6077,11 @@ int main(int argc, char **argv) {
             nxrt::shutdown();
             return ok ? 0 : 1;
         }
+        PrepareScreen prepare_screen;
+        uint64_t programs_done = 0;
         if (!headless && nxrt::config_get_bool("nvn", "auto_prepare", true)) {
             bool prep_cancelled = false;
-            run_shader_prepare(*gfx_device, *gfx_renderer, true, force_prepare, programs_file, &prep_cancelled);
+            run_shader_prepare(*gfx_device, *gfx_renderer, true, force_prepare, programs_file, &prepare_screen, &prep_cancelled, &programs_done);
             if (prep_cancelled || nxrt::platform::quit_requested()) {
                 nxrt::nvn::shutdown_backend();
                 gfx_renderer.reset();
@@ -6014,6 +6099,11 @@ int main(int argc, char **argv) {
         // The external boundary is ticked by an XC3 main hook (arm_frame_boundary); without it play mode keeps its own clock.
         po.external_frame_boundary = nxrt::config_get_bool("xc3", "frame_boundary", true);
         nxrt::play::start(po);
+        // after play::start: some shaders depend on the player's settings (HDR, deband)
+        if (!headless && !run_pipeline_prepare(*gfx_device, *gfx_renderer, prepare_screen, programs_done)) {
+            nxrt::log_flush();
+            std::_Exit(0);   // as when the window is closed in the game
+        }
         if (!headless) {
             xc3::nav::init(kMainBase);
             xc3::prompts::set_main_base(kMainBase);

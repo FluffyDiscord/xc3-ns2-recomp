@@ -4,6 +4,8 @@
 
 #include <atomic>
 #include <mutex>
+#include <optional>
+#include "shader_screen.h"
 #include <thread>
 #include <windows.h>
 #include <psapi.h>
@@ -187,12 +189,24 @@ void clear_imgui_input(ImGuiContext* ctx) {
 }  // namespace
 
 namespace {
-std::array<std::atomic<int>, 3> g_shader_backlog{};
+std::array<std::atomic<int>, 2> g_shader_backlog{};
+std::mutex g_shader_screen_mu;
+std::optional<ShaderScreen> g_shader_screen;       // g_shader_screen_mu: none while it is not shown
 inline ImU32 rgba_to_imu32(uint32_t rgba) {
     return IM_COL32((rgba >> 24) & 0xFF, (rgba >> 16) & 0xFF, (rgba >> 8) & 0xFF, rgba & 0xFF);
 }
 }
 void set_shader_backlog(ShaderWork source, int pending) { g_shader_backlog[static_cast<size_t>(source)].store(std::max(pending, 0), std::memory_order_relaxed); }
+
+void show_shader_screen(const ShaderScreen& screen) {
+    std::lock_guard<std::mutex> lk(g_shader_screen_mu);
+    g_shader_screen = screen;
+}
+
+void hide_shader_screen() {
+    std::lock_guard<std::mutex> lk(g_shader_screen_mu);
+    g_shader_screen.reset();
+}
 
 int shader_backlog() {
     int total = 0;
@@ -496,6 +510,7 @@ struct Overlay::Impl {
     int note_peak = 0;
     bool note_visible(double now_s);
     void draw_note(const FrameInfo& f);
+    ImFont* bold_font = nullptr;                      // null: the overlay font
     // The same progress in the window title ([nvn] compile_note_title, off by default).
     bool title_note_read = false;
     bool title_note_enabled = false;
@@ -859,6 +874,8 @@ std::unique_ptr<Overlay> Overlay::create(const Context& ctx, std::string* error)
             io.Fonts->AddFontDefaultVector();
             NXLOG_I(kTag, "overlay font: default vector fallback");
         }
+        if (const char* path = "C:\\Windows\\Fonts\\segoeuib.ttf"; std::filesystem::exists(path, ec) && !ec)
+            s.bold_font = io.Fonts->AddFontFromFileTTF(path, 0.0f);      // for the shader screen
     }
     ImGui::GetStyle().FontSizeBase = 18.0f;
     s.base_style = ImGui::GetStyle();
@@ -2024,17 +2041,22 @@ void Overlay::Impl::update_title_note() {
 void Overlay::draw(const FrameInfo& f) {
     Impl& s = *impl_;
     s.update_title_note();
+    std::optional<ShaderScreen> shader_screen;
+    {
+        std::lock_guard<std::mutex> lk(g_shader_screen_mu);
+        shader_screen = g_shader_screen;
+    }
     if (s.want_hide.exchange(false)) set_visible(false);   // the menu asked to close during the last frame (mu is not held here)
     if (s.want_picker_close.exchange(false) && s.picker_open.load(std::memory_order_relaxed)) toggle_picker();
     const bool p_open = s.picker_open.load(std::memory_order_relaxed);
     const bool counter_on = s.counter_show.load(std::memory_order_relaxed);
     const auto now = std::chrono::steady_clock::now();
     const double now_s = std::chrono::duration<double>(now.time_since_epoch()).count();
-    const bool note_on = s.note_visible(now_s) && (s.counter_in_shots.load(std::memory_order_relaxed) || !s.ctx.renderer->capture_pending());
+    const bool note_on = !shader_screen && s.note_visible(now_s) && (s.counter_in_shots.load(std::memory_order_relaxed) || !s.ctx.renderer->capture_pending());
     const bool ptr_on = s.ptr_show.load(std::memory_order_relaxed) && (s.ptr_in_shots.load(std::memory_order_relaxed) || !s.ctx.renderer->capture_pending());
     const bool kb_on = s.kb_poll();
     const bool hud_on = s.has_hud_cb.load(std::memory_order_relaxed);
-    if (!s.visible && !p_open && !counter_on && !note_on && !ptr_on && !kb_on && !hud_on) {
+    if (!s.visible && !p_open && !counter_on && !note_on && !ptr_on && !kb_on && !hud_on && !shader_screen) {
         s.last_frame = now;
         s.counter_was_on = false;
         return;
@@ -2062,7 +2084,7 @@ void Overlay::draw(const FrameInfo& f) {
     }
     // a screenshot leaves the counter out unless asked for; with the menu hidden there is then nothing to draw
     const bool show_counter = counter_on && (s.counter_in_shots.load(std::memory_order_relaxed) || !s.ctx.renderer->capture_pending());
-    if (!s.visible && !p_open && !show_counter && !note_on && !ptr_on && !kb_on && !hud_on) {
+    if (!s.visible && !p_open && !show_counter && !note_on && !ptr_on && !kb_on && !hud_on && !shader_screen) {
         s.last_frame = now;
         return;
     }
@@ -2228,6 +2250,10 @@ void Overlay::draw(const FrameInfo& f) {
     }
     if (show_counter) s.draw_counter(f, now_s);
     if (note_on) s.draw_note(f);
+    if (shader_screen) {
+        const ShaderScreenView view = {shader_screen->done, shader_screen->total, shader_screen->seconds_left, shader_screen->time, shader_screen->end};
+        draw_shader_screen(ImGui::GetForegroundDrawList(), s.bold_font ? s.bold_font : ImGui::GetFont(), io.DisplaySize, view);
+    }
     if (ptr_on) {   // a plain arrow, white with a dark outline, sized with the frame height
         const float k = std::max(1.f, static_cast<float>(f.extent.height) / 720.f);
         const float x = s.ptr_x.load(std::memory_order_relaxed), y = s.ptr_y.load(std::memory_order_relaxed);

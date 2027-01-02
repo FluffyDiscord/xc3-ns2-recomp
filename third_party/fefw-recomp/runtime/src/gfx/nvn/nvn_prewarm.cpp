@@ -89,6 +89,7 @@ std::map<ProgramShaders, int> g_programs;                    // g_mu: how many p
 std::unordered_map<uint64_t, int> g_lone_shaders;            // g_mu: how many programs without a vertex or a fragment stage have this shader: the game combines them
 bool g_lost_programs = false;                                // g_mu: the game gave programs back since the last release of unused pipelines
 int g_building = 0;                                          // g_mu: whole pipelines under way
+std::atomic<uint32_t> g_release_every{128};                  // pipelines between two releases of the stand-in shaders: every build waits for one
 std::vector<std::shared_ptr<Job>> g_built_ahead;             // g_mu: pipelines of the cache file that wait for a draw
 bool g_stand_ins_held = false;                               // g_mu: a build loaded stand-in shaders since the last release_stand_ins()
 std::shared_mutex g_stand_ins_mu;                            // shared by builds that read them, exclusive for release_stand_ins()
@@ -230,7 +231,7 @@ bool release_stand_ins() {
 void release_stand_ins_after_batch() {
     static std::atomic<uint32_t> compiled{0};
     const uint32_t count = compiled.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (count % 128 != 0) return;
+    if (count % g_release_every.load(std::memory_order_relaxed) != 0) return;
     const std::unique_lock<std::shared_mutex> lk(g_stand_ins_mu);
     release_stand_ins_locked();
 }
@@ -370,14 +371,19 @@ void build_compute(Job& j) {
     --g_building;
 }
 
-void worker_main(bool only_urgent) {
+// Background: for the whole session. OnlyUrgent: the same, without the queue. UntilEmpty: before the game runs, at full speed until the queue is empty.
+enum class Work { Background, OnlyUrgent, UntilEmpty };
+
+void worker_main(Work work) {
+    const bool only_urgent = work == Work::OnlyUrgent, until_empty = work == Work::UntilEmpty;
     log_set_thread_name("nvn-prewarm");
-    set_compile_thread_priority();
-    kernel::leave_render_core();
+    set_compile_thread_priority(!until_empty);
+    if (!until_empty) kernel::leave_render_core();
     for (;;) {
         std::shared_ptr<Job> j;
         {
             std::unique_lock<std::mutex> lk(g_mu);
+            if (until_empty && g_urgent.empty() && g_queue.empty()) return;
             g_cv.wait(lk, [only_urgent] { return g_stop || !g_urgent.empty() || (!only_urgent && !g_queue.empty()); });
             if (g_stop) return;
             auto& queue = g_urgent.empty() ? g_queue : g_urgent;
@@ -571,11 +577,66 @@ void prewarm_init() {
         const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
         const int64_t want = config_get_int("nvn", "prewarm_threads", std::clamp<int64_t>(hw / 4, 2, 4));
         const int64_t workers = std::max<int64_t>(1, want);
-        for (int64_t i = 0; i < workers; ++i) g_workers.emplace_back(worker_main, i == 0 && workers > 1);
+        for (int64_t i = 0; i < workers; ++i) g_workers.emplace_back(worker_main, i == 0 && workers > 1 ? Work::OnlyUrgent : Work::Background);
         g_reporter = std::thread(reporter_main);
         NXLOG_I(kTag, "prewarm: %zu recorded pipelines from %s, %zu worker threads; %zu are not in the cache file and are compiled now", g_recs.size(), g_path.c_str(),
                 g_workers.size(), g_queue.size());
     }
+}
+
+uint64_t prewarm_records_in_file() {
+    std::ifstream file(config_get_str("nvn", "pipeline_keys", "pipeline_keys.bin"), std::ios::binary);
+    file.seekg(16);
+    std::unordered_set<uint64_t> digests;                    // as load_file(): the file has some keys more than once
+    Rec r;
+    while (digests.size() < kMaxRecords && file.read(reinterpret_cast<char*>(&r), sizeof r)) {
+        normalise_xfb(r);
+        digests.insert(digest_of(find_asked(r)));
+    }
+    return digests.size();
+}
+
+nxrt::nvn::PipelinePrepareResult prewarm_finish(const std::function<bool(uint64_t done, uint64_t total)>& progress) {
+    nxrt::nvn::PipelinePrepareResult result;
+    if (!pipeline_cache_is_written()) return result;
+    prewarm_init();
+    const auto started = std::chrono::steady_clock::now();
+    uint64_t built_before = 0, failed_before = 0;
+    std::vector<std::thread> helpers;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        result.total = g_queue.size() + static_cast<size_t>(g_building);
+        if (!g_enabled || result.total == 0) return result;
+        built_before = g_stats.built;
+        failed_before = g_stats.failed;
+        const int hw = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
+        result.threads = static_cast<int>(std::min<uint64_t>(static_cast<uint64_t>(std::max(1, hw - 2)), result.total));
+        g_release_every.store(std::max(128u, 32u * static_cast<uint32_t>(result.threads)), std::memory_order_relaxed);
+        for (int i = 0; i < result.threads; ++i) helpers.emplace_back(worker_main, Work::UntilEmpty);
+    }
+    for (;;) {
+        uint64_t left = 0;
+        {
+            std::unique_lock<std::mutex> lk(g_mu);
+            const auto all_done = [] { return g_queue.empty() && g_building == 0; };
+            if (g_cv.wait_for(lk, std::chrono::milliseconds(8), all_done)) break;
+            left = g_queue.size() + static_cast<size_t>(g_building);
+        }
+        const bool go_on = !progress || progress(result.total - std::min(left, result.total), result.total);
+        if (go_on) continue;
+        result.cancelled = true;
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_queue.clear();                        // what is under way is finished and kept
+        publish_backlog_locked();
+        break;
+    }
+    for (std::thread& helper : helpers) helper.join();
+    g_release_every.store(128, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lk(g_mu);
+    result.built = g_stats.built - built_before;
+    result.failed = g_stats.failed - failed_before;
+    result.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+    return result;
 }
 
 uint64_t graphics_file_key(const GraphicsKey& key) {
