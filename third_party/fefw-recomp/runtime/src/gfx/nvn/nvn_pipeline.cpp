@@ -187,6 +187,7 @@ uint64_t pipeline_file_key(char kind, std::initializer_list<uint64_t> parts) {
 }
 
 bool pipeline_is_cached(uint64_t file_key) { return store().contains(file_key); }
+bool pipeline_cache_is_written() { return store().is_writable(); }
 
 bool GraphicsKey::operator==(const GraphicsKey& o) const { return std::memcmp(this, &o, sizeof *this) == 0; }
 // Word by word: byte by byte it was ~300 dependent multiplies a lookup, and the render thread looks up a key for most draws (~1,700 a

@@ -7450,7 +7450,10 @@ bool source_fits_output(Texture* src, Texture* dst, VkExtent3D se) {
     if (src_sc == 1.0f && out_sc == 1.0f && q_out_h == 0) return false;
     const float dst_want_est = (q_out_h > 0) ? (static_cast<float>(q_out_h) / static_cast<float>(dst->b.height))
                                              : (out_sc > 1.0f ? std::max(1.0f, std::min(out_sc, std::round(out_sc * 1080.0f) / static_cast<float>(dst->b.height))) : 1.0f);
-    if (src_sc == 1.0f && std::fabs(dst_want_est - 1.0f) < 0.01f) return false;
+    // Neither side is scaled: only a source of the window's own size fits ([xc3] engine_scale at native 4K and ultrawide). The pass would
+    // cost 13.7 ms a frame at native 4K and has nothing to enlarge.
+    if (src_sc == 1.0f && std::fabs(dst_want_est - 1.0f) < 0.01f)
+        return se.width == static_cast<uint32_t>(dst->b.width) && se.height == static_cast<uint32_t>(dst->b.height);
     const uint32_t est_w = static_cast<uint32_t>(std::lround(static_cast<double>(dst->b.width) * dst_want_est));
     return se.width == est_w || src_sc >= 1.99f;
 }

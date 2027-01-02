@@ -166,6 +166,7 @@ uint64_t pipeline_file_key(char kind, std::initializer_list<uint64_t> parts);
 uint64_t graphics_file_key(const GraphicsKey& key);                  // the same in every run
 uint64_t compute_file_key(const ShaderInfo* shader);
 bool pipeline_is_cached(uint64_t file_key);
+bool pipeline_cache_is_written();                                         // finished pipelines go to the cache file, so the next start has them
 VkResult create_graphics_pipeline(uint64_t file_key, const VkGraphicsPipelineCreateInfo& gi, VkPipeline* out, bool only_from_file = false);     // VK_PIPELINE_COMPILE_REQUIRED
 VkResult create_compute_pipeline(uint64_t file_key, const VkComputePipelineCreateInfo& ci, VkPipeline* out);
 void note_pipeline_created(double ms, const char* what);             // counters
@@ -180,6 +181,8 @@ bool should_save_pipeline_cache(const std::string& mode, uint32_t vendor_id);
 struct PipeUpgrade;
 std::shared_lock<std::shared_mutex> use_stand_in_shaders();               // held while a build reads the words or modules of stand-in shaders
 void prewarm_init();                                                      // loads the key file, queues the keys that are not compiled yet (idempotent)
+uint64_t prewarm_records_in_file();                                       // nvn_backend.h: recorded_pipelines
+nxrt::nvn::PipelinePrepareResult prewarm_finish(const std::function<bool(uint64_t done, uint64_t total)>& progress);   // nvn_backend.h: prepare_pipelines
 void prewarm_record(const GraphicsKey& key);                              // a draw used this key (built, linked or waiting for its parts)
 size_t prewarm_program(const ShaderInfo* const stages[6]);                // a program got its shaders: its recorded pipelines go first in line (how many it has)
 void prewarm_program_bound(const ShaderInfo* const stages[6]);            // a command buffer uses the program: its compute pipeline is made

@@ -2003,6 +2003,10 @@ bool prepare_shaders(const ShaderPrepareOptions& o, ShaderPrepareResult* r) {
     if (!be::gpu::active()) { out = ShaderPrepareResult{}; out.error = "the graphics back end is not running"; return false; }
     return be::gpu::gpl_prepare(o, &out);
 }
+uint64_t recorded_pipelines() { return be::gpu::prewarm_records_in_file(); }
+PipelinePrepareResult prepare_pipelines(const std::function<bool(uint64_t done, uint64_t total)>& progress) {
+    return be::gpu::active() ? be::gpu::prewarm_finish(progress) : PipelinePrepareResult{};
+}
 bool backend_installed() { return be::gpu::active(); }
 
 void backend_trace_next_frame() {

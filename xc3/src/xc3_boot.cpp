@@ -63,6 +63,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -1726,7 +1727,83 @@ static bool xc3_lock_render_size() {
     return on;
 }
 
-// [xc3] engine_scale = 1: the game builds its own 3D targets at the size [upscale] render_quality asks for, instead of the runtime scaling
+// The game works in a 3840x2160 table: its 3D set is 1280x720 times the scene scale at the top level, its upscaler's output is made by
+// f_7100fbb4b0 (main+0xfbb4b0) for a level, and the game then upscales that output to the window itself with a compute pass (the window
+// step, f_7101074e90). At level 7 (the console's 2x preset) the pass is taken only when the output is exactly half of the window object
+// (1920x1080); at any other level when it is smaller. A 3D set bigger than 1920x1080 (quality, balanced at 4K) needs an output bigger
+// than itself, so the output is 0.8 of the table (3072x1728, the game's own 4th display size) and the window step is shown level 6 (the
+// game sets level 7 again every frame). FSR3 then makes 3D -> 3072x1728 and the game's pass 3072x1728 -> window, as on the console.
+// Native has an output of its own size instead: at 1440p smaller than the table, at 4K and ultrawide the whole table. The window step is only
+// taken for an output smaller than the window, so for an equal one its two compares are answered as smaller. The game also turns its upscaler
+// off for an output of the table's size (keep_upscaler_on).
+static constexpr double kLargeOutShare = 0.8;
+static constexpr int32_t kWindowStepLevel = 6;
+
+// Before b.cs at main+0x1074f28 (height) and main+0x1074f38 (width): C and Z = the output is as big as the window.
+static void take_window_step_at_equal_size(::Ctx* c, uint64_t, void*) {
+    if (c->C && c->Z) c->C = 0;
+}
+
+// main+0x108c3a0(x0 = view): is the upscaler of this view on? The flag (+632 of the view's target set) is made with the 3D set as "the upscaler's
+// output is not the table's size", so native at 4K and ultrawide reads as off: the tone mapping then draws straight to the window and the
+// window step covers it with the upscaler's output, which nothing filled (a black scene under the menus). Same as XC1's main+0x84d230.
+static int32_t g_table_w = 0, g_table_h = 0;
+static int keep_upscaler_on(::Ctx* c, uint64_t, void*) {
+    const uint64_t view = c->x[0];
+    if (!view || !nxrt::mem::is_mapped(view + 0x1914, 0x14)) return 0;
+    const uint64_t upscaler = *reinterpret_cast<const uint64_t*>(view + 0x1920);
+    const int32_t* output = reinterpret_cast<const int32_t*>(view + 0x1914);
+    if (!upscaler || output[0] != g_table_w || output[1] != g_table_h) return 0;
+    c->x[0] = 1;
+    return 1;
+}
+
+static void native_scene_output_remake(::Ctx* c, uint64_t, void*);
+
+static void arm_large_scene(uint64_t main_base, double scene, bool is_native, int table_w, int table_h) {
+    static int32_t g_3d_w = 0, g_3d_h = 0;
+    static double g_out_share = kLargeOutShare;
+    const auto round_up_to_4 = [](double length) { return static_cast<int32_t>((static_cast<unsigned>(std::ceil(length - 1e-3)) + 3u) & ~3u); };
+    g_3d_w = round_up_to_4(table_w * scene / 3.0);
+    g_3d_h = round_up_to_4(table_h * scene / 3.0);
+    if (is_native) g_out_share = scene / 3.0;
+    nxrt::hook_add_entry(main_base + 0xfbb4b0ull, [](::Ctx* c, uint64_t, void*) -> int {   // f_7100fbb4b0: getPresetInputSize(dlss, out, level, base w, base h)
+        const uint64_t out = c->x[1];
+        const int32_t base_w = static_cast<int32_t>(c->x[3]), base_h = static_cast<int32_t>(c->x[4]);
+        if (!out || !nxrt::mem::is_mapped(out, 8) || base_w < g_3d_w || base_h < g_3d_h) return 0;
+        const int32_t ow = static_cast<int32_t>((static_cast<unsigned>(std::ceil(base_w * g_out_share - 1e-3)) + 3u) & ~3u);
+        const int32_t oh = static_cast<int32_t>((static_cast<unsigned>(std::ceil(base_h * g_out_share - 1e-3)) + 3u) & ~3u);
+        if (ow < g_3d_w || oh < g_3d_h) return 0;
+        std::memcpy(reinterpret_cast<void*>(out), &ow, 4);
+        std::memcpy(reinterpret_cast<void*>(out + 4), &oh, 4);
+        static int n = 0;
+        if (n++ < 4) NXLOG_I("xc3", "large scene: the upscaler's output for level %d is %dx%d (3D set %dx%d)", static_cast<int>(c->x[2]), ow, oh, g_3d_w, g_3d_h);
+        return 1;
+    });
+    // main+0x1074f10, in the window step (f_7101074e90, x20 = the upscaler, x22 = the view): x0 = the window object, right after it is fetched.
+    nxrt::hook_add_inline(main_base + 0x1074f10ull, [](::Ctx* c, uint64_t, void*) {
+        const uint64_t window = c->x[0], upscaler = c->x[20], view = c->x[22];
+        if (!window || !upscaler || !view || !nxrt::mem::is_mapped(window + 172, 8) || !nxrt::mem::is_mapped(upscaler + 40, 8) || !nxrt::mem::is_mapped(view + 6416, 4)) return;
+        const uint64_t target = *reinterpret_cast<const uint64_t*>(upscaler + 40);
+        if (!target || !nxrt::mem::is_mapped(target + 172, 8)) return;
+        const int32_t out_w = *reinterpret_cast<const int32_t*>(target + 172), window_w = *reinterpret_cast<const int32_t*>(window + 172);
+        int32_t& level = *reinterpret_cast<int32_t*>(view + 6416);
+        if (level == 7 && out_w * 2 != window_w) level = kWindowStepLevel;
+    });
+    if (is_native) {
+        // as in arm_native_scene: the 3D set has the size the output was first noted with, so the game would keep its 8x8 stand-in
+        nxrt::hook_add_inline(main_base + 0x10749acull, native_scene_output_remake);
+        nxrt::hook_add_inline(main_base + 0x1074f28ull, take_window_step_at_equal_size);
+        nxrt::hook_add_inline(main_base + 0x1074f38ull, take_window_step_at_equal_size);
+        g_table_w = table_w;
+        g_table_h = table_h;
+        nxrt::hook_add_entry(main_base + 0x108c3a0ull, keep_upscaler_on);
+    }
+    NXLOG_I("xc3", "large scene: 3D set %dx%d, the upscaler's output is %.3f of the table %dx%d, the window step runs as level %d", g_3d_w, g_3d_h,
+            g_out_share, table_w, table_h, kWindowStepLevel);
+}
+
+// [xc3] engine_scale = 1 (default): the game builds its own 3D targets at the size [upscale] render_quality asks for, instead of the runtime scaling
 // them afterwards. The game derives the 3D size from the output (3840x2160 docked) times 0.5 times a per-level factor of one table of
 // six floats in rodata (0.6667 0.6333 0.5833 0.5333 0.5 0.5 = 1280x720 ... 960x540; main+0x14ed0a4, and twice that at main+0x14ed08c).
 // Multiplying both by the scene scale gives 1920x1080 for native at a 1080p output, and every target of the 3D set (the half-size
@@ -1735,12 +1812,12 @@ static bool xc3_lock_render_size() {
 // it draws without its upscaler, a black scene). The runtime keeps the targets made by the 3D set's code (recognised by the guest call
 // stack) at 1x, so any output size works. Only for game version 3.0.0: the tables are checked against the values above and left alone when they differ.
 static void arm_engine_scale(uint64_t main_base) {
-    if (!nxrt::config_get_bool("xc3", "engine_scale", false)) return;
+    if (!nxrt::config_get_bool("xc3", "engine_scale", true)) return;
+    // ultrawide: the game's table is the output's own size (3440x1440), not 3840x2160. Its 3D set is a third of it at scale 1, as at 4K.
     const int ultrawide_w = nxrt::gfx::tuning().uw_base_w.load(std::memory_order_relaxed);
-    if (ultrawide_w > 0) {
-        NXLOG_W("xc3", "engine_scale: the ultrawide resolution table is in use (%d wide); its 3D sizes are left to the runtime", ultrawide_w);
-        return;
-    }
+    const int ultrawide_h = nxrt::gfx::tuning().uw_base_h.load(std::memory_order_relaxed);
+    const bool is_ultrawide = ultrawide_w > 0 && ultrawide_h > 0;
+    const int table_w = is_ultrawide ? ultrawide_w : 3840, table_h = is_ultrawide ? ultrawide_h : 2160;
     const nxrt::RenderQualityMode* m = nxrt::render_quality_mode(nxrt::config_get_str("upscale", "render_quality", "").c_str());
     double scene = 1.0, out = 1.0;
     int out_h = 1080;
@@ -1751,12 +1828,23 @@ static void arm_engine_scale(uint64_t main_base) {
         if (h >= 720 && h <= 4320) out_h = h;
     }
     if (m) nxrt::render_quality_scales(*m, out_h, &scene, &out);
-    const bool lock = xc3_lock_render_size();
+    if (m && is_ultrawide && m->share > 0.0) scene = 3.0 * m->share;
+    const bool has_quality = m && m->share > 0.0;
+    const bool lock = xc3_lock_render_size() || (is_ultrawide && has_quality);
     if (scene == 1.0 && !lock) return;
     // The game's DLSS output is 1920x1080 whatever the real output (the runtime scales that set up), and a 3D set above its output is not drawn.
+    // Above 1.5 (1920x1080 at the game's 3840x2160 table) the 3D set is bigger than the output the game's own preset makes (f_7100fbb4b0 at
+    // level 7: half of the window object), so the upscaler's output is made bigger instead, as XC2 does with getPresetInputSize: see
+    // arm_large_scene. A set bigger than the table (native above 4K) is left to the runtime.
+    static bool g_port_large = false;
+    const bool is_native = m && m->share >= 0.99;
     if (scene > 1.5 + 1e-3) {
-        NXLOG_W("xc3", "engine_scale: render quality %s asks for a 3D size above the game's own 1920x1080 output set (scene scale %.3f): left to the runtime", m ? m->key : "?", scene);
-        return;
+        const double largest_scene = 3.0 * (is_native ? 1.0 : kLargeOutShare);
+        if (scene > largest_scene + 1e-3) {
+            NXLOG_W("xc3", "engine_scale: render quality %s asks for a 3D size the game's upscaler output should not hold (scene scale %.3f): left to the runtime", m ? m->key : "?", scene);
+            return;
+        }
+        g_port_large = true;
     }
     static const float kLadder[6] = {2.0f / 3.0f, 0.6333333f, 0.5833333f, 0.5333333f, 0.5f, 0.5f};
     struct Table { uint64_t off; float mul; };
@@ -1781,8 +1869,10 @@ static void arm_engine_scale(uint64_t main_base) {
     nxrt::gfx::tuning().engine_3d_pc_lo.store(main_base + 0x1080d00ull, std::memory_order_relaxed);   // f_7101080d00: makes the 3D set
     nxrt::gfx::tuning().engine_3d_pc_hi.store(main_base + 0x1081a00ull, std::memory_order_relaxed);
     nxrt::gfx::tuning().engine_scene_scaled.store(true, std::memory_order_relaxed);
+    nxrt::gfx::tuning().engine_half_is_output_size.store(std::fabs(scene - 3.0) < 1e-3, std::memory_order_relaxed);
+    if (g_port_large) arm_large_scene(main_base, scene, is_native, table_w, table_h);
     NXLOG_I("xc3", "engine_scale: the game's 3D ladder is scaled by %.3f%s: top level %.0fx%.0f", scene, lock ? " and locked to its top level" : "",
-            3840.0 * 0.5 * kLadder[0] * scene, 2160.0 * 0.5 * kLadder[0] * scene);
+            table_w * 0.5 * kLadder[0] * scene, table_h * 0.5 * kLadder[0] * scene);
 }
 
 // [upscale] render_quality = native: the game's 3D scene is held at its upscaler's output size every frame (1720x720 at 3440x1440,
@@ -3051,8 +3141,12 @@ static void arm_ns2_camera_aspect(uint64_t main_base, float aspect) {
 // main+0xfcd99c, in the update of a render view: s0, s1 = how far it moves the next picture, in parts of a pixel, from the game's DLSS or its own
 // table. Only upscalers that gather pictures need that.
 static void hold_view_still(::Ctx* c, uint64_t, void*) {
-    const bool is_jitter_wanted = nxrt::gfx::tuning().upscaler_wants_jitter.load(std::memory_order_relaxed);
-    if (is_jitter_wanted) return;
+    // Jitter only helps a picture that a temporal upscaler gathers: a frame that no upscaler evaluated (the game's own native path, a
+    // loading screen) shows the same shift as a tremble of the whole picture. The last evaluation is the guide: within 100 ms of it.
+    nxrt::gfx::Tuning& tuning = nxrt::gfx::tuning();
+    const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    const bool is_gathering = now - tuning.last_temporal_eval_ns.load(std::memory_order_relaxed) < 100'000'000;
+    if (tuning.upscaler_wants_jitter.load(std::memory_order_relaxed) && is_gathering) return;
     c->v[0].f[0] = 0.0f;
     c->v[1].f[0] = 0.0f;
 }
@@ -3172,6 +3266,15 @@ static void set_compare_flags(Ctx* c, uint32_t lhs, uint32_t rhs) {
     c->Z = diff == 0 ? 1u : 0u;
     c->C = lhs >= rhs ? 1u : 0u;
     c->V = ((lhs ^ rhs) & (lhs ^ diff)) >> 31;
+}
+
+// main+0x7c640 first collects the ids of the creatures to look at on its stack: 256 places, then the count, with no check for a full list
+// either. The 257th would overwrite the count. Here x12 is the place about to be written; it becomes the last one when the list is full.
+static void keep_candidate_list_in_bounds(Ctx* c, uint64_t, void*) {
+    constexpr uint64_t kPlaces = 256, kCount = 0x438;
+    if (c->x[12] < kPlaces) return;
+    c->x[12] = kPlaces - 1;
+    guest_store<uint64_t>(c->x[31] + kCount, kPlaces - 1);   // the game reads the count again and adds 1
 }
 
 // PopBudgetManager registration with all 192 slots taken (x8, the free count, is 0): the farthest idle spawner (no live actors, not
@@ -3342,6 +3445,7 @@ static void arm_distances(uint64_t main_base) {
         nxrt::hook_add_inline(main_base + 0xcbb770, [](Ctx* c, uint64_t, void*) {
             set_compare_flags(c, static_cast<uint32_t>(c->x[11]), g_distances.enemy_budget + 1);
         });
+        nxrt::hook_add_inline(main_base + 0x7c70c, keep_candidate_list_in_bounds);
     }
     NXLOG_I("xc3", "distances: geometry %.2fx, enemies and NPCs %.2fx (budget %u), grass %.2fx", draw, enemy, g_distances.enemy_budget, grass);
 }
@@ -5600,7 +5704,7 @@ static void arm_ns2_mem_probe(uint64_t main_base) {
 // The release split (upstream's fefw_rt.dll / fefw_stub.cpp): the runtime and this boot code live in a DLL and
 // the player's exe only hands it the process. Built with XC3_RT_DLL the entry is exported under a C name so the
 // stub can find it; without the define this is still the exe entry it always was.
-// One black frame; the overlay draws its shader progress bar on top.
+// One black frame; the overlay draws the shader screen on top.
 static void present_progress_frame(nxrt::gfx::Renderer& renderer) {
     nxrt::gfx::FrameInfo frame;
     const bool began = renderer.begin_frame(&frame);
@@ -5620,8 +5724,88 @@ static void present_progress_frame(nxrt::gfx::Renderer& renderer) {
     renderer.end_frame();
 }
 
+// The screen of both preparation steps: one progress, one clock.
+class PrepareScreen {
+public:
+    // `done` and `total` count the work of both steps. Nothing is shown in the first moments: a few pipelines are ready before a picture is of use.
+    void update(nxrt::gfx::Renderer& renderer, uint64_t done, uint64_t total) {
+        const auto now = Clock::now();
+        if (marks_.empty()) started_ = now;
+        marks_.push_back({now, done});
+        while (marks_.size() > 2 && now - marks_[1].at >= std::chrono::seconds(15)) marks_.pop_front();
+        if (!is_shown_ && now - started_ < std::chrono::milliseconds(400)) return;
+        is_shown_ = true;
+        total_ = total;
+        show(renderer, done, get_seconds_left(done, total), 0);
+    }
+
+    // The flash at the end.
+    void finish(nxrt::gfx::Renderer& renderer) {
+        const auto ended = Clock::now();
+        for (double end = 0; is_shown_ && end < 2.8; end = seconds_since(ended)) {
+            nxrt::diag_progress();
+            nxrt::platform::pump_events(false, 0);
+            if (nxrt::platform::quit_requested()) break;
+            show(renderer, total_, 0, end);
+            std::this_thread::sleep_for(std::chrono::milliseconds(4));
+        }
+        nxrt::gfx::hide_shader_screen();
+    }
+
+private:
+    using Clock = std::chrono::steady_clock;
+    struct Mark {
+        Clock::time_point at;
+        uint64_t done;
+    };
+    static double seconds_since(Clock::time_point from) { return std::chrono::duration<double>(Clock::now() - from).count(); }
+
+    // From the speed of the last 15 seconds: the first shaders are much cheaper than the later ones.
+    double get_seconds_left(uint64_t done, uint64_t total) const {
+        const double seconds = std::chrono::duration<double>(marks_.back().at - marks_.front().at).count();
+        const uint64_t made = done > marks_.front().done ? done - marks_.front().done : 0;
+        if (seconds < 3.0 || made == 0 || done > total) return -1.0;
+        return static_cast<double>(total - done) * seconds / static_cast<double>(made);
+    }
+
+    void show(nxrt::gfx::Renderer& renderer, uint64_t done, double seconds_left, double end) {
+        nxrt::gfx::show_shader_screen({done, total_, seconds_left, seconds_since(started_), end});
+        present_progress_frame(renderer);
+    }
+
+    std::deque<Mark> marks_;
+    Clock::time_point started_;
+    uint64_t total_ = 0;
+    bool is_shown_ = false;
+};
+
+// Before the game starts: every recorded pipeline the cache file lacks (first start, new driver). In the game the same work takes minutes on a
+// few threads, and what is not ready is missing from the picture. `done_before`: programs run_shader_prepare has just done, so both steps share
+// one bar. False: the player closed the window.
+static bool run_pipeline_prepare(nxrt::gfx::Device& device, nxrt::gfx::Renderer& renderer, PrepareScreen& screen, uint64_t done_before) {
+    nxrt::nvn::PipelinePrepareResult result;
+    if (nxrt::config_get_bool("nvn", "prewarm_before_start", true)) {
+        const uint64_t recorded = nxrt::nvn::recorded_pipelines();
+        result = nxrt::nvn::prepare_pipelines([&](uint64_t done, uint64_t total) {
+            nxrt::diag_progress();
+            nxrt::platform::pump_events(false, 0);
+            if (nxrt::platform::quit_requested()) return false;
+            const uint64_t before = done_before + (std::max)(recorded, total) - total;      // with those of an earlier start that was stopped
+            screen.update(renderer, before + done, before + total);
+            return true;
+        });
+    }
+    if (!result.cancelled) screen.finish(renderer);
+    device.wait_idle();
+    if (result.total)
+        NXLOG_I("xc3", "pipelines before the start: %llu of %llu compiled (%llu failed) on %d threads in %.1f s%s", static_cast<unsigned long long>(result.built),
+                static_cast<unsigned long long>(result.total), static_cast<unsigned long long>(result.failed), result.threads, result.seconds,
+                result.cancelled ? ", stopped: the window was closed" : "");
+    return !result.cancelled && !nxrt::platform::quit_requested();
+}
+
 static bool run_shader_prepare(nxrt::gfx::Device& device, nxrt::gfx::Renderer& renderer, bool interactive, bool force, const std::string& programs_file,
-                               bool* cancelled = nullptr) {
+                               PrepareScreen* screen = nullptr, bool* cancelled = nullptr, uint64_t* programs_done = nullptr) {
     if (cancelled) *cancelled = false;
     nxrt::nvn::ShaderPrepareOptions o;
     o.programs_file = programs_file;
@@ -5669,6 +5853,8 @@ static bool run_shader_prepare(nxrt::gfx::Device& device, nxrt::gfx::Renderer& r
         const std::unique_ptr<nxrt::gfx::Overlay> overlay = nxrt::gfx::Overlay::create(context);
         if (overlay) overlay->install_on_renderer();
         std::thread worker(run_body);
+        const bool is_first_of_two = nxrt::config_get_bool("nvn", "prewarm_before_start", true) && nxrt::config_get_bool("nvn", "prewarm", true);
+        const uint64_t after = is_first_of_two ? nxrt::nvn::recorded_pipelines() : 0;   // run_pipeline_prepare follows, in the same bar
         {
             std::unique_lock<std::mutex> lk(mu);
             cv.wait_for(lk, std::chrono::milliseconds(5), [&] { return finished.load(std::memory_order_acquire); });
@@ -5679,18 +5865,18 @@ static bool run_shader_prepare(nxrt::gfx::Device& device, nxrt::gfx::Renderer& r
             if (nxrt::platform::quit_requested()) stop.store(true, std::memory_order_relaxed);
             const uint64_t d = done.load(std::memory_order_relaxed);
             const uint64_t t = total.load(std::memory_order_relaxed);
-            nxrt::gfx::set_shader_backlog(nxrt::gfx::ShaderWork::Preparation, static_cast<int>(t - d));
-            present_progress_frame(renderer);
+            if (t) screen->update(renderer, d, t + after);
             std::unique_lock<std::mutex> lk(mu);
-            cv.wait_for(lk, std::chrono::milliseconds(33), [&] { return finished.load(std::memory_order_acquire); });
+            cv.wait_for(lk, std::chrono::milliseconds(8), [&] { return finished.load(std::memory_order_acquire); });
         }
         worker.join();
-        nxrt::gfx::set_shader_backlog(nxrt::gfx::ShaderWork::Preparation, 0);
+        nxrt::gfx::hide_shader_screen();
         device.wait_idle();
         renderer.set_overlay_hook({});
     }
 
     if (cancelled) *cancelled = res.cancelled;
+    if (programs_done && !res.already_ready) *programs_done = res.programs;
     if (!ok) {
         if (interactive && res.error.rfind("cannot open ", 0) == 0) {
             NXLOG_I("xc3", "shader prepare: skipped (%s)", res.error.c_str());
@@ -5948,9 +6134,11 @@ int main(int argc, char **argv) {
             nxrt::shutdown();
             return ok ? 0 : 1;
         }
+        PrepareScreen prepare_screen;
+        uint64_t programs_done = 0;
         if (!headless && nxrt::config_get_bool("nvn", "auto_prepare", true)) {
             bool prep_cancelled = false;
-            run_shader_prepare(*gfx_device, *gfx_renderer, true, force_prepare, programs_file, &prep_cancelled);
+            run_shader_prepare(*gfx_device, *gfx_renderer, true, force_prepare, programs_file, &prepare_screen, &prep_cancelled, &programs_done);
             if (prep_cancelled || nxrt::platform::quit_requested()) {
                 nxrt::nvn::shutdown_backend();
                 gfx_renderer.reset();
@@ -5968,6 +6156,11 @@ int main(int argc, char **argv) {
         // The external boundary is ticked by an XC3 main hook (arm_frame_boundary); without it play mode keeps its own clock.
         po.external_frame_boundary = nxrt::config_get_bool("xc3", "frame_boundary", true);
         nxrt::play::start(po);
+        // after play::start: some shaders depend on the player's settings (HDR, deband)
+        if (!headless && !run_pipeline_prepare(*gfx_device, *gfx_renderer, prepare_screen, programs_done)) {
+            nxrt::log_flush();
+            std::_Exit(0);   // as when the window is closed in the game
+        }
         if (!headless) {
             xc3::nav::init(kMainBase);
             xc3::prompts::set_main_base(kMainBase);

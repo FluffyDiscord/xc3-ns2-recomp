@@ -63,6 +63,9 @@ help.
   at 60 until you do. F10 shows the counter.
 - **Low everywhere.** Lower `[upscale] render_quality` or the window size. `[gfx] log_fps = 1` shows frame time;
   `[nvn] replay_stats = 60` shows whether the cost is CPU (replay) or GPU.
+- **"Preparing shaders" before the game.** Normal at the first start and after a new graphics driver; it takes from one to several
+  minutes, depending on your processor. You can close the window: the next start goes on from there. If it comes back at every
+  start, check that the game can write `pipeline_cache.bin` in its folder, and send the log.
 - **Stutters.** Look for `hitch:` lines. Slow frames while loading a new area are texture uploads and shader pipeline
   compiles.
 
@@ -77,6 +80,7 @@ help.
   `tools/shader/patch_ds_samplers.py`.
 - **Rows of black lines or flickering with DLSS** (#58). Check the NVIDIA app first: *Graphics -> Global settings (or this game's profile) -> DLSS Override - Model presets*. A forced model ("Latest", M or L) takes priority over the one the game asks for, and models M and L draw black lines; the same thing was found on the sibling XC2 project (its issue #74, RTX 5080 at 4K) and went away once the override was cleared. Set it to "Use the game's setting" for `xc3_boot.exe` (a per-application profile works when the global override must stay on). If the lines remain, send the play log: the `dlss: DLSS: mode ...` lines show the mode and the model (`model preset K` is what the game asks for when a native-size input was seen), and `outside every mode's range` lines show a render size DLSS did not take.
 - **DLSS drops back to the built-in upscaler** (#63). `Exceeded VRAM budget` from Streamline means the card's video memory is full (4K on 6-8 GB cards); lower `[upscale] render_quality` or the output size. The log line `nvn.pool: vram: used / total` shows how close it is.
+- **A black 3D scene, or lighting that looks wrong, since this update**: the game now builds its 3D picture at the chosen size itself. Put `engine_scale = 0` under `[xc3]` in `nxrt.ini` to go back to the old way, and tell us your card, output size and render quality.
 - **FSR 3 option does nothing**: `amd_fidelityfx_loader_vk.dll` and `amd_fidelityfx_upscaler_vk.dll` must be in
   `upscalers\fsr3` beside the exe. The launcher can download them.
 

@@ -24,6 +24,7 @@ struct Tuning {
     std::atomic<int> anisotropy{0};        // 0 = what the game's samplers ask for; 2, 4, 8, 16 = at least this much on every filtering sampler
     std::atomic<float> lod_bias{0.0f};     // added to the LOD bias of every sampler (negative = sharper)
     std::atomic<float> upscale_lod_bias{0.0f};   // automatic negative mip bias from temporal upscaler (material samplers only, issue #79)
+    std::atomic<int64_t> last_temporal_eval_ns{0};   // steady_clock time of the last evaluation of a temporal upscaler (DLSS, FSR 3, TAAU): a game module jitters its camera only while pictures are gathered
     std::atomic<bool> upscaler_wants_jitter{true};   // false: the upscaler gathers no pictures, so a game module may hold its camera still
     std::atomic<bool> deband{true};        // SDR: the tone map adds one step of the 8-bit picture as noise (read when its shader module is made)
     std::atomic<int> shadow_map_scale{1};  // the game module's shadow resolution: square DEPTH16 maps of 512 or more are made this many times larger
@@ -34,6 +35,7 @@ struct Tuning {
     std::atomic<uint64_t> supersample_pc{0};
     std::atomic<float> supersample{1.0f};
 std::atomic<uint64_t> engine_3d_pc_lo{0}, engine_3d_pc_hi{0};   // guest code range whose texture creations are the game's own 3D targets (see engine_scene_scaled)
+std::atomic<bool> engine_half_is_output_size{false};   // engine_scene_scaled with a 3D set of the whole table: its half-size targets have the size of the stock output set
 std::atomic<bool> engine_scene_scaled{false};   // true when the game module has scaled the game's own 3D ladder: the scene scale of [upscale] render_quality is then 1.0x here (the output scale stays)
     std::atomic<float> engine_scene_share{0.0f};   // > 0: the game module holds the game's 3D scene at this share of the output base size; the runtime scales it to the output size exactly
     std::atomic<int> uw_base_w{0};                          // when > 0, game table slot [1] width (e.g. 3440) for ultrawide [upscale] render_quality scaling

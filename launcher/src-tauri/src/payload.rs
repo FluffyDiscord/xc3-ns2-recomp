@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The package's payload folders. The launcher never updates itself and never contacts a server: a new release is a new
-//! package the player unpacks. This only knows which folders make up the payload, so the start-up layout check can tell a
-//! flat package from one the engine has moved into <install>/app.
+//! The package's payload folders. A new release is a new package: the player unpacks it, or the launcher installs it itself
+//! (update.rs, from the GitHub release, like XC2). This only knows which folders make up the payload, so the start-up layout
+//! check can tell a flat package from one the engine has moved into <install>/app.
 
 use std::fs;
 use std::path::Path;

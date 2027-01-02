@@ -29,6 +29,11 @@ const DUMP_ERRORS = {
   'That folder does not exist or cannot be read.': 'setup.err.unreadable',
   'Setup finished. Press Play.': 'setup.doneMsg',
   'Paused. Set up continues where it stopped.': 'setup.pausedMsg',
+  'Update cancelled.': 'about.cancelled',
+  Installing: 'about.step.installing',
+  'Checking whether the game has to be built again': 'about.step.checkingRebuild',
+  'Checking the download': 'about.step.verifying',
+  Unpacking: 'about.step.unpacking',
 };
 export function dumpText(s) {
   const key = DUMP_ERRORS[s];
@@ -73,4 +78,16 @@ export function fileDetail(d) {
     return t('settings.files.missingIn', { what, dirs: m[2] });
   }
   return s;
+}
+
+/** A phase line of the updater (update.rs); the download line is rebuilt so its numbers follow the language. */
+export function updText(s) {
+  const m = (s && s.message) || '';
+  const fixed = dumpText(m);
+  if (fixed !== m) return fixed;
+  const dl = /^Downloading (.+) \((\d+) of (\d+) MiB\)$/.exec(m);
+  if (dl) return t('about.step.downloading', { asset: dl[1], done: dl[2], total: dl[3] });
+  const inst = /^Version (.+) is installed\. Restart the launcher to use it\.$/.exec(m);
+  if (inst) return t('about.installed', { version: inst[1] });
+  return m;
 }

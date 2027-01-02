@@ -25,6 +25,7 @@
 
 #include <nxrt/input.h>
 #include <nxrt/log.h>
+#include <nxrt/memory.h>
 #include <nxrt/play.h>
 #include <nxrt/tex_patch.h>
 
@@ -353,6 +354,62 @@ inline bool confirm_swap(const nxrt::play::LivePadConfig &pcfg) {
     return resolve_style(pcfg) != kStyleSwitch;
 }
 
+// The game's battle state, for the face buttons. A battle-state object at main+0x1b27ec8 (a pointer to it) holds 0 in the field and while an
+// enemy only hunts the party, and 3 from the moment the arts palette is on screen until it is gone (+0x90 and +0xb8 both, found by comparing
+// memory in the field and in fights, 99.4 % of 770 polls agreeing with the palette on screen). Outside a fight the pad answers the printed
+// letters; in a fight it answers the console's diamond, because the arts palette sits on the diamond's positions. The flag is held for 400 ms
+// after it drops so that a chain of fights does not flip the mapping between them. Game 3.0.0 only, like the rest of this file.
+inline std::atomic<uint64_t> g_main_base{0};
+inline std::atomic<int64_t> g_battle_seen_ns{0};
+constexpr uint64_t kBattleObjSlot = 0x1b27ec8ull;
+constexpr uint64_t kBattleStateOff = 0x90ull;
+
+// The battle HUD (the arts diamond, gauges, chain attack...) loads BC7 textures that the game frees after the fight. They are alive as soon as the diamond is
+// on screen, which is earlier than the fight flag below (the target is selected and the weapons are out, nobody attacks yet). Found by size and an FNV-1a
+// hash of their first 4096 bytes of tiled storage, like the atlases: each of them is in two fights and in none of three field snapshots of the live texture
+// registry. Measured against the palette on screen: 24 alive within a second of it appearing, 0 within a second of its going. The watcher counts them.
+struct BattleTex {
+    uint32_t w, h;
+    uint64_t hash;
+};
+constexpr BattleTex kBattleTex[] = {
+    {1000, 600, 0x4f5d4a62717e7819ull}, {544, 544, 0xa450e2ec472579daull}, {864, 432, 0x12f4dd6d486426d1ull}, {1536, 256, 0x2570cee4cd131361ull},
+    {720, 272, 0x5dd5daa16687d114ull},  {1280, 144, 0xde21a91380f43531ull}, {640, 360, 0x1ffa84b45a3a2355ull}, {1000, 200, 0xab9ba88399069f61ull},
+    {976, 232, 0x1363435d8e18ea2dull},  {472, 472, 0x79abf3f24658186aull},  {416, 328, 0x752152d4a6ef2a97ull}, {768, 160, 0x703830f7cea8e13dull},
+    {384, 384, 0x597bd7d8c99eb917ull},  {1360, 96, 0x06b2fb12766bc307ull},  {336, 336, 0x19ec7a602174663bull}, {1280, 88, 0xff52973566cf027bull},
+    {320, 320, 0x29a6b14c942adf89ull},  {296, 296, 0x7b813a8824b2c43aull},  {304, 304, 0x5a3b947e040ee8b3ull}, {1152, 128, 0x5278dc56d286e563ull},
+    {272, 272, 0x07b52bbd7d0f9271ull},  {528, 144, 0x52e6af28d2a75a61ull},  {504, 160, 0xbdb2689ed40b3b81ull}, {488, 144, 0xf683b86483f64062ull},
+};
+constexpr int kBattleTexOn = 6;    // this many alive: the battle HUD is up
+constexpr int kBattleTexOff = 1;   // this few: it is gone
+inline std::atomic<bool> g_tex_battle{false};
+
+inline bool battle_flag_raw() {
+    if (g_tex_battle.load(std::memory_order_relaxed)) return true;
+    const uint64_t mb = g_main_base.load(std::memory_order_relaxed);
+    if (!mb) return false;
+    uint64_t obj = 0;
+    if (!nxrt::mem::is_mapped(mb + kBattleObjSlot, sizeof obj)) return false;
+    std::memcpy(&obj, reinterpret_cast<const void *>(mb + kBattleObjSlot), sizeof obj);
+    if (obj < 0x10000ull || !nxrt::mem::is_mapped(obj + kBattleStateOff, 1)) return false;
+    uint8_t v = 0;
+    std::memcpy(&v, reinterpret_cast<const void *>(obj + kBattleStateOff), 1);
+    return v != 0;
+}
+
+inline bool in_battle() {
+    const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (battle_flag_raw()) {
+        g_battle_seen_ns.store(now, std::memory_order_relaxed);
+        return true;
+    }
+    const int64_t seen = g_battle_seen_ns.load(std::memory_order_relaxed);
+    return seen != 0 && now - seen < 400'000'000;
+}
+
+// The answer the pad mapping and the icons share: the letters of the pad outside a fight, the console's diamond in one.
+inline bool confirm_swap_now(const nxrt::play::LivePadConfig &pcfg) { return confirm_swap(pcfg) && !in_battle(); }
+
 inline const char *style_name(Style s) {
     switch (s) {
         case kStyleXbox: return "Xbox";
@@ -554,9 +611,27 @@ inline void start_watcher() {
             std::this_thread::sleep_for(std::chrono::milliseconds(250));
             if (detail::g_stop.load(std::memory_order_relaxed)) break;
             ++tick;
+            {
+                int alive = 0;
+                for (const detail::BattleTex &b : detail::kBattleTex) {
+                    if (!nxrt::gfx::texture_find_by_hash(detail::kNvnFormatBptcUnorm, b.w, b.h, b.hash, 4096).empty()) ++alive;
+                }
+                const bool was = detail::g_tex_battle.load(std::memory_order_relaxed);
+                const bool now = was ? alive > detail::kBattleTexOff : alive >= detail::kBattleTexOn;
+                if (now != was) {
+                    detail::g_tex_battle.store(now, std::memory_order_relaxed);
+                    NXLOG_I(detail::kTag, "battle HUD textures %s (%d of %zu alive)", now ? "up" : "gone", alive,
+                            sizeof detail::kBattleTex / sizeof detail::kBattleTex[0]);
+                }
+            }
             const nxrt::play::LivePadConfig pcfg = nxrt::play::live_pad_config();
             const detail::Style style = detail::resolve_style(pcfg);
-            const bool label_abxy = detail::confirm_swap(pcfg);
+            const bool label_abxy = detail::confirm_swap_now(pcfg);
+            {
+                static int last_battle = -1;
+                const int b = detail::in_battle() ? 1 : 0;
+                if (b != last_battle) { last_battle = b; NXLOG_I(detail::kTag, "battle stance %d: the pad answers the %s", b, b ? "console's diamond" : "printed letters"); }
+            }
             if (static_cast<int>(style) != last_logged_style) {
                 last_logged_style = static_cast<int>(style);
                 NXLOG_I(detail::kTag, "active prompt style -> %s (req=%d, label_abxy=%d)",

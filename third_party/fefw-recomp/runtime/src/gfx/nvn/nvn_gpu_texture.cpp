@@ -808,6 +808,10 @@ const QualityScales& quality_scales() {
                 r.scene = static_cast<float>(std::max(sh, sw));   // a line below the share, and DLSS refuses the picture
                 r.out = static_cast<float>(static_cast<double>(r.out_h) / static_cast<double>(r.base_out_h));
             }
+            if (nxrt::gfx::tuning().engine_scene_scaled.load(std::memory_order_relaxed)) {
+                NXLOG_I(kTag, "render quality %s: the game builds its 3D targets at scene scale %.3f itself, NVN keeps them at 1.000", r.key, static_cast<double>(r.scene));
+                r.scene = 1.0f;
+            }
             hold_scene_at_output(r);
             NXLOG_I(kTag, "render quality %s at ultrawide %dx%d (dlss base %dx%d, scene base %dx%d): scene scale %.3f, output scale %.3f ([upscale] render_quality)",
                     r.key, uw_w, uw_h, r.base_out_w, r.base_out_h, r.base_scene_w, r.base_scene_h,
@@ -980,6 +984,11 @@ float attachment_scale(const Texture& t) {
     const QualityScales& qs = quality_scales();
     const int out_min = (!has_cfg_out_min && qs.set) ? qs.base_out_w : cfg_out_min;
     const TextureBuilderInfo& b = t.b;
+    // Effects (volumetrics, blurs, shadow masks) make their half-size targets outside the code engine_3d recognises. At native 4K they are
+    // 1920x1080, the size of the stock output set, which the output scale would double: four times the pixels for the same picture.
+    const bool is_half_of_engine_scene = gfx::tuning().engine_half_is_output_size.load(std::memory_order_relaxed) &&
+                                         b.width == qs.base_out_w && b.height == qs.base_out_h;
+    if (is_half_of_engine_scene) return 1.0f;
     const bool compressed = !t.fmt || t.fmt->compressed;
     const int blk_w = t.fmt ? t.fmt->block_w : 1;
     const int blk_h = t.fmt ? t.fmt->block_h : 1;

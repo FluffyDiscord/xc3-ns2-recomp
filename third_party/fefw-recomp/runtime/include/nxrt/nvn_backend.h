@@ -128,6 +128,20 @@ struct ShaderPrepareResult {
 };
 bool prepare_shaders(const ShaderPrepareOptions& o, ShaderPrepareResult* r);
 
+// Compiles the recorded pipelines (the key file, [nvn] pipeline_keys) that are not in the cache file yet, on nearly all hardware threads, and
+// returns when they are done. For the time before the game runs: later the same work happens on a few background threads and draws are left
+// out until theirs is ready. Call it after the play settings are in force (they change some shaders). Does nothing when the prewarm is off or
+// the cache file is not written (the work would come back at every start). `progress` runs on the calling thread many times a second;
+// returning false stops, and the next start goes on from there.
+struct PipelinePrepareResult {
+    uint64_t total = 0, built = 0, failed = 0;
+    int threads = 0;
+    double seconds = 0;
+    bool cancelled = false;
+};
+uint64_t recorded_pipelines();                                    // how many the key file has: for a progress bar before prepare_pipelines
+PipelinePrepareResult prepare_pipelines(const std::function<bool(uint64_t done, uint64_t total)>& progress);
+
 struct BackendStats {
     uint64_t submits = 0, lists_replayed = 0, draws = 0, draws_skipped = 0, dispatches = 0, clears = 0, copies = 0, presents = 0;
     uint64_t passes = 0, pass_breaks = 0, pipelines_created = 0, pipeline_cache_hits = 0, descriptor_sets = 0;

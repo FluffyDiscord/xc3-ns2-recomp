@@ -291,6 +291,7 @@ inline 710003c050
 inline 710056e7ac
 inline 710056e83c
 inline 71010305c8
+inline 710007c70c     # ids of the creatures to look at: 256 places, the last one is replaced when it is full
 # Enemy budget (70 enemies and NPCs on the console): the budget and the five compares that test it (flags recomputed).
 inline 7100cbb604
 inline 7100cbb690
@@ -343,3 +344,8 @@ entryhook 7100fc2f10  # records the scene: the workers' rows, light grid and pla
 midhook 7101017c9c    # draws the instances of a mesh that blends into the ground (xc3/src/xc3_blended_objects.cpp)
 midhook 7101017f2c    # the same loop for meshes with their own draw order
 midhook 71010f21fc    # joins the light lists of all cells of the view (xc3/src/xc3_native_scene.cpp)
+entryhook 7100fbb4b0  # the DLSS preset input size for a level (XC2 getPresetInputSize)
+inline 7101074f10     # the window step has the window object in x0: a 3D set above 1920x1080 needs level 6 there (arm_large_scene)
+inline 7101074f28     # the window step, output height against the window: an equal one counts as smaller for native (engine_scale)
+inline 7101074f38     # the same for the width
+entryhook 710108c3a0  # is the view's upscaler on: kept on for native at the table's size (engine_scale)

@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Xenoblade Chronicles DE Recomp",
+  "productName": "Xenoblade Chronicles 3 Recomp",
   "version": "0.0.4",
   "identifier": "local.xc3.launcher",
   "build": {
@@ -13,7 +13,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "Xenoblade Chronicles DE Recomp",
+        "title": "Xenoblade Chronicles 3 Recomp",
         "width": 1080,
         "height": 900,
         "minWidth": 860,

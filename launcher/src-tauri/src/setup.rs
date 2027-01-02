@@ -297,6 +297,20 @@ fn run_manifest_check(py: &Path, engine: &Path, repo: &Path, game_dir: &Path, se
     parse_manifest_gate_json(&String::from_utf8_lossy(&out.stdout))
 }
 
+/// Read-only package manifest check for `update::rebuild_needed`. Returns `None` when the package tools are absent.
+pub fn check_package_manifest_readonly(install: &Path, game_dir: &Path) -> Option<ManifestGate> {
+    // the payload lives in <install>/app once the install has been migrated; --repo must name that folder, or the engine
+    // reads a checkout instead of the package (#92 phase 2)
+    let app = crate::payload_root(install);
+    let tools = app.join("tools");
+    let py = package_python(&tools);
+    let engine = engine_script_for_repo(&app);
+    if !py.is_file() || !engine.is_file() {
+        return None;
+    }
+    run_manifest_check(&py, &engine, &app, game_dir, false)
+}
+
 /// Package manifest gate: checks whether an already-built package install matches the current package's lift, link
 /// (ABI + stub + synced runtime DLLs), and shader/prefill inputs. Checkout builds and not-yet-built installs pass
 /// through unchanged. Cached across repeated `setup_status` polls and invalidated after setup or update runs.
